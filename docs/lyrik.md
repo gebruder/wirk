@@ -418,8 +418,13 @@ with the full text saved where the run cannot read it. A line longer than a
 page shows as much of it as fits, cut between characters, and the next
 page starts at the line after it.
 
-The sign-off summary states the envelope on its `envelope` line, and the
-summary's sha256 is on the sign-off's `permission_approved` row. Each command
+The sign-off summary states the envelope on its `envelope` line, with the
+runtime its commands run under named the way an approval card names it
+(`runtime: gVisor (runsc)`, `runtime: Kata Containers (kata), a virtual
+machine`), asked of the container runtime when the summary is built; a runtime
+that is not registered is named with why (`gVisor (runsc), not available here:
+runsc is not registered with the container runtime`). The summary's sha256 is
+on the sign-off's `permission_approved` row. Each command
 still gets its own `permission_approved` row, with `approved_by`
 `lyrik-signoff` and `approved_via` `{"kind":"grant","grant":"lyrik:signoff:<sha256>"}`,
 the action key of the sign-off's own row, then its `assistant_tool_calls` and

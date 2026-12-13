@@ -21,6 +21,9 @@ tagged.
 
 ### Changed
 
+- The Lyrik sign-off's `envelope` line names the runtime its commands run
+  under, as an approval card does (`runtime: gVisor (runsc)`), and why it cannot
+  run there when it is not registered (`the_envelope_line_names_the_runtime`).
 - `read_file` takes `offset` (the line to start at, from 1) and `limit` (the
   most lines), as integers or strings of digits. A file over 45,000 bytes comes
   back in pages under that size, each naming the lines shown, the file's line

@@ -451,6 +451,10 @@ pub async fn run(
             .map(|c| c.walks);
         let sandbox_for_summary = super::load_sandbox_config(&super::config().data_dir)?;
         let exec_refusal = super::lyrik_walks::exec_refusal(sandbox_for_summary.mode);
+        let runtime = match exec_refusal {
+            None => Some(runtime_in_words(sandbox_for_summary.mode).await),
+            Some(_) => None,
+        };
         let walk_models = match walks.as_deref() {
             Some(walks) => {
                 let base = pin_llm_config(&pin);
@@ -467,6 +471,7 @@ pub async fn run(
             walks.as_deref(),
             &walk_models,
             exec_refusal,
+            runtime.as_deref(),
             &super::lyrik_walks::TargetProfile::detect(
                 target,
                 fix_inputs.functionality.test_command.as_deref(),
@@ -884,6 +889,7 @@ fn signoff_summary(
     walks: Option<&[String]>,
     walk_models: &[(String, String)],
     exec_refusal: Option<&str>,
+    runtime: Option<&str>,
     profile: &super::lyrik_walks::TargetProfile,
     limits: Option<wirken_audit::SandboxLimits>,
 ) -> String {
@@ -965,7 +971,7 @@ fn signoff_summary(
         (
             "envelope",
             if enveloped {
-                ENVELOPE_LINE.to_string()
+                envelope_line(runtime)
             } else {
                 String::new()
             },
@@ -4740,9 +4746,31 @@ struct AgentWalkSession<'a> {
 const STOPPED_AT_CEILING: &str = "the run reached its ceiling";
 /// The envelope as the sign-off summary states it. The sign-off is
 /// what approves an `exec` inside it, so this is the text signed.
-const ENVELOPE_LINE: &str = "each exec runs in the sandbox with the target read-only, the \
-     walk's own staging directory writable, other walks' staging hidden and no network; \
-     this sign-off approves every exec inside it";
+const ENVELOPE_SCOPE: &str = "each exec runs in the sandbox with the target read-only, the \
+     walk's own staging directory writable, other walks' staging hidden and no network";
+const ENVELOPE_APPROVES: &str = "this sign-off approves every exec inside it";
+
+/// The sign-off's `envelope` line: the scope, the runtime the commands
+/// run under named as an approval card names it, and what the sign-off
+/// approves.
+fn envelope_line(runtime: Option<&str>) -> String {
+    match runtime {
+        Some(runtime) => format!("{ENVELOPE_SCOPE}; runtime: {runtime}; {ENVELOPE_APPROVES}"),
+        None => format!("{ENVELOPE_SCOPE}; {ENVELOPE_APPROVES}"),
+    }
+}
+
+/// The runtime `exec` under `mode` runs under, in words, as the
+/// approval card puts it ("gVisor (runsc)"), asked of the container
+/// runtime now, with why it cannot run there when it cannot.
+async fn runtime_in_words(mode: wirken_agent::sandbox::SandboxMode) -> String {
+    let status = wirken_agent::sandbox::runtime_status(mode).await;
+    let words = status.runtime_words();
+    match (status.available, status.reason) {
+        (false, Some(reason)) => format!("{words}, not available here: {reason}"),
+        _ => words,
+    }
+}
 /// `step` on the `LlmRequest` and `LlmResponse` rows of a replay.
 const REPLAY_STEP: &str = "replay";
 
@@ -8448,6 +8476,7 @@ mod tests {
             Some(&walks),
             &[],
             None,
+            Some("gVisor (runsc)"),
             &super::super::lyrik_walks::TargetProfile {
                 git: true,
                 ..Default::default()
@@ -8478,7 +8507,12 @@ mod tests {
         );
         // A per-walk run with exec states the envelope the sign-off
         // approves, and no longer says each command is asked again.
-        assert_eq!(lines[7], format!("  envelope {}", super::ENVELOPE_LINE));
+        assert_eq!(
+            lines[7],
+            "  envelope each exec runs in the sandbox with the target read-only, the walk's own \
+             staging directory writable, other walks' staging hidden and no network; runtime: \
+             gVisor (runsc); this sign-off approves every exec inside it"
+        );
         assert_eq!(
             lines[8],
             "  Anything outside the envelope is still asked; nothing leaves this host but \
@@ -8515,6 +8549,7 @@ mod tests {
                 Some(&walks),
                 &[],
                 None,
+                Some("gVisor (runsc)"),
                 &Default::default(),
                 limits,
             )
@@ -8606,6 +8641,7 @@ mod tests {
             Some(&walks),
             &[],
             super::super::lyrik_walks::exec_refusal(wirken_agent::sandbox::SandboxMode::Off),
+            None,
             &Default::default(),
             None,
         );
@@ -8646,6 +8682,7 @@ mod tests {
             Some(&walks),
             &[],
             super::super::lyrik_walks::exec_refusal(wirken_agent::sandbox::SandboxMode::ExecOnly),
+            None,
             &Default::default(),
             None,
         );
@@ -8658,6 +8695,25 @@ mod tests {
         );
         assert!(!summary.contains("  envelope"), "{summary}");
         assert!(!summary.contains("git log"), "{summary}");
+    }
+
+    /// The envelope line names the runtime between the scope and what
+    /// the sign-off approves, and carries why it cannot run when it
+    /// cannot.
+    #[test]
+    fn the_envelope_line_names_the_runtime() {
+        let line = super::envelope_line(Some("Kata Containers (kata), a virtual machine"));
+        assert!(
+            line.ends_with(
+                "no network; runtime: Kata Containers (kata), a virtual machine; this sign-off \
+                 approves every exec inside it"
+            ),
+            "{line}"
+        );
+        let unavailable = super::envelope_line(Some(
+            "gVisor (runsc), not available here: runsc is not registered with the container runtime",
+        ));
+        assert!(unavailable.contains("runtime: gVisor (runsc), not available here: runsc"));
     }
 
     #[test]

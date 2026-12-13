@@ -156,9 +156,12 @@ fn the_summary_states_the_envelope_for_a_per_walk_run() {
     let model = ScriptedModel::start(vec![]);
     let s = scene(&model);
     let shown = run_on_terminal(&s, RUN, "n\n");
+    // The runtime is named as the approval card names it. Where runsc
+    // is not registered the words say so after it, before what the
+    // sign-off approves.
     let envelope = "  envelope each exec runs in the sandbox with the target read-only, the \
                     walk's own staging directory writable, other walks' staging hidden and no \
-                    network; this sign-off approves every exec inside it";
+                    network; runtime: gVisor (runsc)";
     let (at, question) = (
         shown.find(envelope),
         shown.find("Sign off this run? [y/N]: "),
@@ -166,6 +169,14 @@ fn the_summary_states_the_envelope_for_a_per_walk_run() {
     assert!(
         at.is_some() && at < question,
         "missing the envelope line before the question in:\n{shown}"
+    );
+    let line = &shown[at.unwrap()..question.unwrap()];
+    assert!(
+        line.lines()
+            .next()
+            .unwrap()
+            .ends_with("; this sign-off approves every exec inside it"),
+        "{line}"
     );
     assert!(
         !shown.contains("Each exec command is asked again"),
