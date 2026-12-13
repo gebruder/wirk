@@ -627,12 +627,19 @@ rules is not re-judged against rules that postdate it.
 | --- | --- | --- |
 | `v1` | Base tools, MCP definitions, wasm skill definitions, the phase tools, filtered by the per-skill permission profile. | `spawn_subagent`, so a configured sub-agent ceiling was outside the attestation, and the `restrict_tools` clamp, so a child's narrowed tool set was outside it too. |
 | `v2` | Everything `v1` covers, plus `spawn_subagent` when a ceiling is configured, plus the `restrict_tools` clamp. One builder produces both the offered set and the recomputation. | |
+| `v3` | Everything `v2` covers, with `read_file` taking `offset` and `limit`. | |
 
 Rows written before the version field existed read as `v1`, which is what they
 are. Nothing rewrites a stored row. A clean verify over `v1` rows is a
 narrower claim than one over `v2` rows, and the difference is exactly the
 sub-agent ceiling and clamp; the report prints a `tools_hash v1 rows` count
 when any are covered.
+
+A `v1` or `v2` session was offered the path-only `read_file`, and its hashes
+are recomputed over that definition. A read in such a session is re-executed
+the way that tool ran: the whole file, cut at 64,000 bytes, with any `offset`
+or `limit` ignored. A read in a session with no request row, one whose model
+calls a child process made, verifies when either tool reproduces it.
 
 #### Sub-agent sessions and `--with-parent`
 

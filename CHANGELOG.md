@@ -10,6 +10,18 @@ tagged.
 
 ## [Unreleased]
 
+### Changed
+
+- `read_file` takes `offset` (the line to start at, from 1) and `limit` (the
+  most lines), as integers or strings of digits. A file over 45,000 bytes comes
+  back in pages under that size, each naming the lines shown, the file's line
+  count and size, and the next page's offset, where a whole-file read was cut
+  at 64,000 bytes. New sessions record `tools_hash_version` `v3`;
+  `wirken sessions verify` checks earlier rows against the path-only
+  `read_file` ([audit-cli.md](docs/audit-cli.md#what-a-tools_hash-attests),
+  `tool_read_pages_a_large_file`,
+  `a_v2_row_verifies_against_the_path_only_read_file`).
+
 ## [3.6.7] - 2026-12-12
 
 ### Operator notes

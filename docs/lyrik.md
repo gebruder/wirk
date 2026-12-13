@@ -407,6 +407,17 @@ in another walk's staging directory except for the record files
 `staging/index.json` lists (its `findings/*.json` and `rejections/*.json`).
 Each refusal is a `skill_permission_denied` row.
 
+`read_file` takes `offset`, the line to start at counting from 1, and
+`limit`, the most lines to return. A file over 45,000 bytes comes back one
+page at a time, each under that size and opening with a line naming the
+lines shown, the file's line count and size, and the offset of the next
+page, so a walk reads a file of any size without `exec`. The size keeps a
+page below what a child process on a plan sign-in keeps out of its context:
+it was seen holding back results of 51,341 bytes and up behind a preview,
+with the full text saved where the run cannot read it. A line longer than a
+page shows as much of it as fits, cut between characters, and the next
+page starts at the line after it.
+
 The sign-off summary states the envelope on its `envelope` line, and the
 summary's sha256 is on the sign-off's `permission_approved` row. Each command
 still gets its own `permission_approved` row, with `approved_by`
