@@ -168,6 +168,22 @@ fn floor_char_boundary(s: &str, i: usize) -> usize {
     i
 }
 
+/// `read_file` as it was before paging: the whole file, cut at 64,000
+/// bytes with a marker. Kept so `sessions verify` re-executes a read
+/// recorded under that tool the way it ran.
+pub fn legacy_whole_file(content: &str) -> String {
+    const LEGACY_CAP: usize = 64_000;
+    if content.len() <= LEGACY_CAP {
+        return content.to_string();
+    }
+    let mut out = content
+        .get(..floor_char_boundary(content, LEGACY_CAP))
+        .unwrap_or_default()
+        .to_string();
+    out.push_str("\n... (truncated)");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +368,20 @@ mod tests {
         ] {
             assert!(PageRequest::from_args(&bad).is_err(), "{bad} was accepted");
         }
+    }
+
+    #[test]
+    fn the_legacy_read_cuts_at_64000_bytes_on_a_character_boundary() {
+        let small = "a".repeat(64_000);
+        assert_eq!(legacy_whole_file(&small), small);
+        let big = "a".repeat(70_000);
+        let out = legacy_whole_file(&big);
+        assert_eq!(out.len(), 64_016);
+        assert!(out.ends_with("\n... (truncated)"));
+        // A character straddling byte 64,000 is dropped whole.
+        let straddle = "a".repeat(63_999) + "€" + &"b".repeat(10);
+        let out = legacy_whole_file(&straddle);
+        assert!(out.starts_with(&"a".repeat(63_999)));
+        assert_eq!(out.len(), 63_999 + "\n... (truncated)".len());
     }
 }

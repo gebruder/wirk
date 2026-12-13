@@ -3936,7 +3936,7 @@ impl Agent {
                     model: self.llm.config().model.clone(),
                     request_id: request_id.clone(),
                     tools_hash,
-                    tools_hash_version: wirken_audit::ToolsHashVersion::V2,
+                    tools_hash_version: wirken_audit::ToolsHashVersion::V3,
                     messages_hash,
                     agent_id: self.audited_agent_id(),
                     credential_id: self.api_key_credential.clone(),
@@ -4350,7 +4350,7 @@ impl Agent {
                     model: self.llm.config().model.clone(),
                     request_id: request_id.clone(),
                     tools_hash,
-                    tools_hash_version: wirken_audit::ToolsHashVersion::V2,
+                    tools_hash_version: wirken_audit::ToolsHashVersion::V3,
                     messages_hash,
                     agent_id: self.audited_agent_id(),
                     credential_id: self.api_key_credential.clone(),
@@ -6727,12 +6727,21 @@ impl Agent {
         // can still produce the same tool surface.
         // Both recomputation shapes, built once. Each LlmRequest row
         // says which it was written under; see `snapshot_tool_defs_for`.
+        let tool_defs_v3 = self
+            .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V3)
+            .await;
         let tool_defs_v2 = self
             .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V2)
             .await;
         let tool_defs_v1 = self
             .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V1)
             .await;
+        // The version of the last turn request seen, which says which
+        // `read_file` the model was offered and so which one ran the
+        // reads that follow it. `None` before any: a session whose model
+        // calls write no request row (a child process's) says nothing,
+        // and a read there verifies against either tool.
+        let mut offered: Option<wirken_audit::ToolsHashVersion> = None;
         let mut tools_hash_v1_rows = 0usize;
         let mut tools_hash_unrecomputable_rows = 0usize;
         let mut policy_refused_rows = 0usize;
@@ -6856,7 +6865,10 @@ impl Agent {
                             // Re-execute and compare. The arguments live
                             // on the prior AssistantToolCalls event; we
                             // need to find them.
-                            match self.tools.execute(tool_name, &args).await {
+                            match self
+                                .reexecute_as_offered(tool_name, &args, offered, output)
+                                .await
+                            {
                                 Ok(result) => {
                                     if &result.output == output {
                                         events_verified += 1;
@@ -6882,10 +6894,16 @@ impl Agent {
                         events_unverifiable += 1;
                     }
                 }
-                wirken_audit::SessionEvent::LlmRequest { purpose, .. } if !purpose.is_turn() => {
+                wirken_audit::SessionEvent::LlmRequest {
+                    purpose,
+                    tools_hash_version,
+                    ..
+                } if !purpose.is_turn() => {
                     // A call made alongside the conversation, not a
                     // turn of it: there is no conversation state to
-                    // replay it against.
+                    // replay it against. Its version still says which
+                    // `read_file` the agent offered.
+                    offered = Some(*tools_hash_version);
                     events_unverifiable += 1;
                 }
                 wirken_audit::SessionEvent::LlmRequest {
@@ -6894,6 +6912,7 @@ impl Agent {
                     messages_hash,
                     ..
                 } => {
+                    offered = Some(*tools_hash_version);
                     // Legacy sessions without a recorded
                     // SystemPromptSet cannot be verified
                     // because the prompt at hash time is unknown.
@@ -6912,6 +6931,7 @@ impl Agent {
                     // choice comes before `fit`, which sizes the
                     // context against the same tool defs.
                     let current_tool_defs = match tools_hash_version {
+                        wirken_audit::ToolsHashVersion::V3 => &tool_defs_v3,
                         wirken_audit::ToolsHashVersion::V2 => &tool_defs_v2,
                         wirken_audit::ToolsHashVersion::V1 => {
                             tools_hash_v1_rows += 1;
@@ -7043,8 +7063,45 @@ impl Agent {
             None => Vec::new(),
         };
         match version {
-            wirken_audit::ToolsHashVersion::V2 => self.build_turn_tool_defs(mcp_defs).into_inner(),
-            wirken_audit::ToolsHashVersion::V1 => self.snapshot_tool_defs_v1(mcp_defs),
+            wirken_audit::ToolsHashVersion::V3 => self.build_turn_tool_defs(mcp_defs).into_inner(),
+            wirken_audit::ToolsHashVersion::V2 => crate::tool::with_path_only_read_file(
+                self.build_turn_tool_defs(mcp_defs).into_inner(),
+            ),
+            wirken_audit::ToolsHashVersion::V1 => {
+                crate::tool::with_path_only_read_file(self.snapshot_tool_defs_v1(mcp_defs))
+            }
+        }
+    }
+
+    /// Re-execute a recorded deterministic call with the tool the model
+    /// was offered when it made it. A `read_file` under a `V1` or `V2`
+    /// request ran as the path-only tool, whole file cut at 64,000 bytes,
+    /// any `offset` or `limit` ignored, and is re-run that way. With no
+    /// request seen, the current tool runs first and the path-only one
+    /// only when the current one does not reproduce `recorded`.
+    async fn reexecute_as_offered(
+        &self,
+        tool_name: &str,
+        args: &str,
+        offered: Option<wirken_audit::ToolsHashVersion>,
+        recorded: &str,
+    ) -> Result<crate::tool::ToolResult, AgentError> {
+        if tool_name != "read_file" {
+            return self.tools.execute(tool_name, args).await;
+        }
+        match offered {
+            Some(v) if v.read_file_path_only() => self.tools.read_file_legacy(args).await,
+            Some(_) => self.tools.execute(tool_name, args).await,
+            None => {
+                let current = self.tools.execute(tool_name, args).await;
+                match &current {
+                    Ok(r) if r.output == recorded => current,
+                    _ => match self.tools.read_file_legacy(args).await {
+                        Ok(r) if r.output == recorded => Ok(r),
+                        _ => current,
+                    },
+                }
+            }
         }
     }
 
@@ -7528,7 +7585,7 @@ pub fn side_call_request(
         model: config.model.clone(),
         request_id: request_id.to_string(),
         tools_hash: compute_tools_hash(tools),
-        tools_hash_version: wirken_audit::ToolsHashVersion::V2,
+        tools_hash_version: wirken_audit::ToolsHashVersion::V3,
         messages_hash: compute_messages_hash(messages),
         agent_id,
         credential_id,

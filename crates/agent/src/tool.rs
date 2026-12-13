@@ -1375,6 +1375,36 @@ impl ToolRegistry {
         }
     }
 
+    /// `read_file` as it ran before it took `offset` and `limit`: the
+    /// whole file, cut at 64,000 bytes, with any other argument ignored.
+    /// `sessions verify` re-executes a read recorded under that tool with
+    /// this, so the comparison is against what the tool then returned.
+    pub async fn read_file_legacy(&self, arguments: &str) -> Result<ToolResult, AgentError> {
+        let args: serde_json::Value = serde_json::from_str(arguments)
+            .map_err(|e| AgentError::Tool(format!("invalid arguments: {e}")))?;
+        let path_str = args["path"]
+            .as_str()
+            .ok_or_else(|| AgentError::Tool("missing 'path' argument".into()))?
+            .to_string();
+        let dir = self.workspace_dir.clone();
+        let path_for_err = path_str.clone();
+        let result = tokio::task::spawn_blocking(move || dir.read_to_string(&path_str))
+            .await
+            .map_err(|e| AgentError::Tool(format!("read_file join: {e}")))?;
+        Ok(match result {
+            Ok(content) => ToolResult {
+                output: crate::read_page::legacy_whole_file(&content),
+                success: true,
+                sandbox: None,
+            },
+            Err(e) => ToolResult {
+                output: format!("Error reading {path_for_err}: {e}"),
+                success: false,
+                sandbox: None,
+            },
+        })
+    }
+
     async fn write_file(&self, args: &serde_json::Value) -> Result<ToolResult, AgentError> {
         let path_str = args["path"]
             .as_str()
@@ -2636,6 +2666,43 @@ pub fn read_file_def() -> ToolDef {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Most lines to return; a page also stops at its size limit"
+                }
+            },
+            "required": ["path"]
+        }),
+    }
+}
+
+/// `defs` with the paged `read_file` definition put back to the path-only
+/// one. Only a definition identical to [`read_file_def`] is replaced, so
+/// a tool from elsewhere that shares the name is left as it is.
+pub fn with_path_only_read_file(mut defs: Vec<ToolDef>) -> Vec<ToolDef> {
+    let paged = read_file_def();
+    for d in &mut defs {
+        if d.name == paged.name
+            && d.description == paged.description
+            && d.parameters == paged.parameters
+        {
+            *d = read_file_def_path_only();
+        }
+    }
+    defs
+}
+
+/// The `read_file` definition before it took `offset` and `limit`.
+/// `sessions verify` recomputes a `tools_hash` recorded before the
+/// change over this, so an older session verifies against the tool set
+/// it was offered.
+pub fn read_file_def_path_only() -> ToolDef {
+    ToolDef {
+        name: "read_file".into(),
+        description: "Read the contents of a file.".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file to read"
                 }
             },
             "required": ["path"]

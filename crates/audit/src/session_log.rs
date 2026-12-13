@@ -328,6 +328,9 @@ pub enum ApprovalSource {
 ///   wasm, `spawn_subagent` when a ceiling is configured, the phase
 ///   tools, the `restrict_tools` clamp, and the per-skill profile
 ///   filter.
+/// - `V3`: what `V2` covers, with `read_file` taking `offset` and
+///   `limit`. `V1` and `V2` rows were offered the path-only `read_file`
+///   and are recomputed over it.
 ///
 /// `Default` is `V1` so a row written before this field existed reads
 /// back as the rules it was actually written under. Nothing upgrades
@@ -340,6 +343,16 @@ pub enum ToolsHashVersion {
     V1,
     /// One builder, covering exactly the offered set.
     V2,
+    /// `V2` with the paged `read_file`.
+    V3,
+}
+
+impl ToolsHashVersion {
+    /// Whether the session was offered the path-only `read_file`, the
+    /// one that returned a whole file cut at 64,000 bytes.
+    pub fn read_file_path_only(self) -> bool {
+        matches!(self, Self::V1 | Self::V2)
+    }
 }
 
 /// A tool server a child process said it has, on

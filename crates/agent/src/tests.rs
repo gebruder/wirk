@@ -9680,7 +9680,7 @@ mod verify {
             request_id,
             messages_hash,
             tools_hash,
-            wirken_audit::ToolsHashVersion::V2,
+            wirken_audit::ToolsHashVersion::V3,
         )
     }
 
@@ -9829,7 +9829,7 @@ mod verify {
 
     async fn agent_snapshot_tools(agent: &Agent) -> Vec<crate::tool::ToolDef> {
         agent
-            .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V2)
+            .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V3)
             .await
     }
 
@@ -10019,6 +10019,263 @@ mod verify {
                 report.tools_hash_v1_rows, 1,
                 "and the report must say the attestation was the narrower one",
             );
+        });
+    }
+
+    /// A `read_file` call and its recorded result.
+    fn seed_read(
+        log: &dyn SessionLog,
+        session: &str,
+        id: &str,
+        args: serde_json::Value,
+        output: &str,
+    ) {
+        let h = log.handle_for(SessionId::new(session));
+        log.append(
+            &h,
+            TrustLevel::System,
+            SessionEvent::AssistantToolCalls {
+                calls: vec![ToolCallRecord {
+                    id: id.into(),
+                    name: "read_file".into(),
+                    arguments: args.to_string(),
+                }],
+                agent_id: "test-agent".into(),
+                adapter_id: None,
+                sender_id: None,
+                text: None,
+                reasoning: None,
+                step: None,
+            },
+        )
+        .unwrap();
+        log.append(
+            &h,
+            TrustLevel::Tool,
+            SessionEvent::ToolResult {
+                call_id: id.into(),
+                tool_name: "read_file".into(),
+                output: output.into(),
+                success: true,
+                agent_id: "test-agent".into(),
+                adapter_id: None,
+                sender_id: None,
+                sandbox: None,
+            },
+        )
+        .unwrap();
+    }
+
+    /// A row recorded before `read_file` took `offset` and `limit`
+    /// verifies: its `tools_hash` is recomputed over the path-only
+    /// definition it was offered.
+    #[test]
+    fn a_v2_row_verifies_against_the_path_only_read_file() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (agent, log, _tmp) = fresh_agent_and_log();
+            let session = "verify-test";
+            let v2_tools = agent
+                .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V2)
+                .await;
+            let v3_tools = agent_snapshot_tools(&agent).await;
+            assert_ne!(
+                compute_tools_hash(&v2_tools),
+                compute_tools_hash(&v3_tools),
+                "the paged read_file must change the hash, or this proves nothing",
+            );
+            let read_file = v2_tools.iter().find(|d| d.name == "read_file").unwrap();
+            assert!(read_file.parameters["properties"].get("offset").is_none());
+
+            seed_system_prompt(&*log, session, "sys");
+            seed_user_message(&*log, session, "hello");
+            let mut conv = Conversation::new(100_000);
+            conv.set_system_prompt("sys");
+            conv.add_user_message("hello");
+            let engine = ContextEngine::for_model(&LlmConfig::ollama("test"));
+            let messages_hash = hash_after_fit(&engine, &conv, &v2_tools);
+            seed_llm_request_versioned(
+                &*log,
+                session,
+                "req-1",
+                messages_hash,
+                compute_tools_hash(&v2_tools),
+                wirken_audit::ToolsHashVersion::V2,
+            );
+            seed_assistant_message(&*log, session, "hi");
+
+            let report = agent.verify().await.unwrap();
+            assert!(
+                report.events_divergent.is_empty(),
+                "a v2 row must verify against the read_file it was offered: {:?}",
+                report.events_divergent,
+            );
+        });
+    }
+
+    /// The same row marked `v3` is held to the paged definition, so an
+    /// old hash cannot pass for a new row.
+    #[test]
+    fn a_v3_row_over_the_path_only_read_file_diverges() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (agent, log, _tmp) = fresh_agent_and_log();
+            let session = "verify-test";
+            let v2_tools = agent
+                .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V2)
+                .await;
+            seed_system_prompt(&*log, session, "sys");
+            seed_user_message(&*log, session, "hello");
+            let mut conv = Conversation::new(100_000);
+            conv.set_system_prompt("sys");
+            conv.add_user_message("hello");
+            let v3_tools = agent_snapshot_tools(&agent).await;
+            let engine = ContextEngine::for_model(&LlmConfig::ollama("test"));
+            let messages_hash = hash_after_fit(&engine, &conv, &v3_tools);
+            seed_llm_request_versioned(
+                &*log,
+                session,
+                "req-1",
+                messages_hash,
+                compute_tools_hash(&v2_tools),
+                wirken_audit::ToolsHashVersion::V3,
+            );
+            let report = agent.verify().await.unwrap();
+            assert!(
+                report
+                    .events_divergent
+                    .iter()
+                    .any(|d| d.kind == "tools_hash"),
+                "{:?}",
+                report.events_divergent,
+            );
+        });
+    }
+
+    /// A read of a large file recorded under the path-only tool came back
+    /// whole and cut at 64,000 bytes, with `offset` ignored. Verify
+    /// re-runs it that way, so the row verifies.
+    #[test]
+    fn a_read_under_the_path_only_tool_re_executes_as_it_ran() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (agent, log, tmp) = fresh_agent_and_log();
+            let session = "verify-test";
+            let content: String = (0..2000)
+                .map(|i| format!("{i:06} {}\n", "y".repeat(60)))
+                .collect();
+            std::fs::write(tmp.path().join("big.c"), &content).unwrap();
+            let recorded = crate::read_page::legacy_whole_file(&content);
+            assert!(recorded.ends_with("... (truncated)"));
+
+            seed_user_message(&*log, session, "read it");
+            seed_llm_request_versioned(
+                &*log,
+                session,
+                "req-1",
+                HashHex("00".repeat(32)),
+                HashHex("00".repeat(32)),
+                wirken_audit::ToolsHashVersion::V2,
+            );
+            seed_read(
+                &*log,
+                session,
+                "c1",
+                serde_json::json!({"path": "big.c", "offset": "70", "limit": "400"}),
+                &recorded,
+            );
+
+            let report = agent.verify().await.unwrap();
+            assert!(
+                !report
+                    .events_divergent
+                    .iter()
+                    .any(|d| d.kind == "tool_result"),
+                "{:?}",
+                report.events_divergent,
+            );
+        });
+    }
+
+    /// Under a `v3` request the same recorded output is not what the tool
+    /// returns, and the row diverges.
+    #[test]
+    fn a_whole_file_read_recorded_under_v3_diverges() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (agent, log, tmp) = fresh_agent_and_log();
+            let session = "verify-test";
+            let content: String = (0..2000)
+                .map(|i| format!("{i:06} {}\n", "y".repeat(60)))
+                .collect();
+            std::fs::write(tmp.path().join("big.c"), &content).unwrap();
+
+            seed_user_message(&*log, session, "read it");
+            seed_llm_request_versioned(
+                &*log,
+                session,
+                "req-1",
+                HashHex("00".repeat(32)),
+                HashHex("00".repeat(32)),
+                wirken_audit::ToolsHashVersion::V3,
+            );
+            seed_read(
+                &*log,
+                session,
+                "c1",
+                serde_json::json!({"path": "big.c"}),
+                &crate::read_page::legacy_whole_file(&content),
+            );
+
+            let report = agent.verify().await.unwrap();
+            assert!(
+                report
+                    .events_divergent
+                    .iter()
+                    .any(|d| d.kind == "tool_result"),
+                "{:?}",
+                report.events_divergent,
+            );
+        });
+    }
+
+    /// A session with no request row (a child process's) does not say
+    /// which tool ran: a read verifies when either one reproduces it, and
+    /// diverges when neither does.
+    #[test]
+    fn a_read_with_no_request_row_verifies_against_either_tool() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (agent, log, tmp) = fresh_agent_and_log();
+            let session = "verify-test";
+            let content: String = (0..2000)
+                .map(|i| format!("{i:06} {}\n", "y".repeat(60)))
+                .collect();
+            std::fs::write(tmp.path().join("big.c"), &content).unwrap();
+            let args = serde_json::json!({"path": "big.c"});
+            let paged =
+                crate::read_page::page("big.c", &content, crate::read_page::PageRequest::default())
+                    .unwrap();
+
+            seed_user_message(&*log, session, "read it");
+            seed_read(&*log, session, "c1", args.clone(), &paged);
+            seed_read(
+                &*log,
+                session,
+                "c2",
+                args.clone(),
+                &crate::read_page::legacy_whole_file(&content),
+            );
+            seed_read(&*log, session, "c3", args, "neither");
+
+            let report = agent.verify().await.unwrap();
+            let diverged: Vec<_> = report
+                .events_divergent
+                .iter()
+                .filter(|d| d.kind == "tool_result")
+                .collect();
+            assert_eq!(diverged.len(), 1, "{diverged:?}");
+            assert_eq!(diverged[0].expected, "neither");
         });
     }
 

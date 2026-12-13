@@ -171,7 +171,7 @@ async fn tools(factory: &AgentFactory, agent: &str, session_id: &str) -> Value {
         return json!({ "busy": true });
     };
     let defs = guard
-        .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V2)
+        .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V3)
         .await;
     let skills: Vec<String> = guard.skills().iter().map(|s| s.name.clone()).collect();
     drop(guard);

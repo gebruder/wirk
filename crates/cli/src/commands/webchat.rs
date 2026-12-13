@@ -7266,7 +7266,7 @@ pub async fn capabilities_snapshot(
         }
     };
     let tools: Vec<Value> = guard
-        .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V2)
+        .snapshot_tool_defs_for(wirken_audit::ToolsHashVersion::V3)
         .await
         .into_iter()
         .map(|t| {
