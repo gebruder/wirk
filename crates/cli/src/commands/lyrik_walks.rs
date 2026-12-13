@@ -508,6 +508,10 @@ pub struct TargetProfile {
     /// in the walk's text. `None` when it gives it, or when the run did
     /// not say; the text then names the sandbox being off.
     pub exec_refusal: Option<&'static str>,
+    /// The files the run is scoped to
+    /// ([`super::lyrik_coverage::scoped_files`]). Empty when its
+    /// `scope.include` names none.
+    pub scoped_files: Vec<super::lyrik_coverage::ScopedFile>,
 }
 
 /// What the place `exec` runs was found to have, asked once before the
@@ -569,6 +573,7 @@ impl TargetProfile {
             sandbox: SandboxFacts::default(),
             walk_tool_rounds: None,
             exec_refusal: None,
+            scoped_files: Vec::new(),
         }
     }
 
@@ -847,7 +852,27 @@ fn run_section(
          - A harness or test this walk would place in the project's test tree goes \
          under `.lyrik/state/runs/<run-id>/staging/{walk_name}/harness/` instead. \
          Promoting it into the test tree is an operator step after the run.\n\
-         {exec_lines}\n"
+         {exec_lines}\n{}",
+        scope_lines(&profile.scoped_files)
+    )
+}
+
+/// What a walk in a run scoped to files is told about its coverage of
+/// them. Empty when the run names no file.
+fn scope_lines(files: &[super::lyrik_coverage::ScopedFile]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    format!(
+        "- This run is scoped to {}. The runner records which of their lines your \
+         `read_file` calls show. When your turn ends with lines of them unread, it sends \
+         you those lines to read, within your tool rounds. A file larger than one page \
+         comes back in pages; pass `offset` and `limit` to read a range.\n",
+        files
+            .iter()
+            .map(|f| format!("`{}` ({} lines)", f.path, f.lines))
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 
@@ -1321,6 +1346,8 @@ pub fn continuation_prompt(walk_name: &str, run_id: &str, kept: &[String]) -> St
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnEnd {
     pub response_len: usize,
+    /// Model calls the turn made: the tool rounds it used.
+    pub rounds: usize,
     /// Each refused call, as `tool (approval key)`.
     pub skipped: Vec<String>,
     /// The final reply's stop reason, as the audit row names it.
@@ -1351,6 +1378,8 @@ pub struct WalkTurns {
     pub truncations: Vec<usize>,
     /// Continuation turns sent.
     pub continuations: u32,
+    /// Turns sent because the walk ended with scoped lines unread.
+    pub coverage_continuations: u32,
     /// Findings staged when the walk stopped.
     pub findings_staged: usize,
 }
@@ -1363,6 +1392,9 @@ pub trait WalkSession {
         &mut self,
         prompt: String,
     ) -> impl std::future::Future<Output = std::result::Result<TurnEnd, TurnFailure>> + Send;
+
+    /// Hold the next turns to `rounds` tool rounds.
+    fn limit_rounds(&mut self, _rounds: usize) {}
 }
 
 /// Run a walk: send the first prompt and, while a reply ends at the
@@ -1373,50 +1405,82 @@ pub trait WalkSession {
 /// continuation reads is current. A turn that fails ends the walk; what
 /// it staged before failing is still counted, because the runner
 /// aggregates staged records whatever the last reply was.
+///
+/// In a run scoped to files, `gaps` returns the scoped lines the walk's
+/// `read_file` calls have not shown, read off the chain after every
+/// turn. When a turn ends with some, and the walk's turns have used
+/// fewer than `rounds` tool rounds between them, the runner sends a turn
+/// that lists them, held to the rounds left. It stops when nothing is
+/// unread, the rounds are spent, or a coverage turn read none of the
+/// lines it was sent: the outcome does not rest on the model.
+#[allow(clippy::too_many_arguments)]
 pub async fn drive_walk_turns(
     walk_name: &str,
     run_id: &str,
     first_prompt: String,
     cap: u32,
+    rounds: usize,
     session: &mut (impl WalkSession + Send),
     mut staged: impl FnMut() -> Vec<String> + Send,
+    mut gaps: impl FnMut() -> Vec<super::lyrik_coverage::Gap> + Send,
 ) -> WalkTurns {
     let mut prompt = first_prompt;
     let mut skipped = Vec::new();
     let mut truncations = Vec::new();
     let mut continuations = 0;
+    let mut coverage_continuations = 0;
+    let mut used = 0usize;
+    let mut sent_gaps: Option<Vec<super::lyrik_coverage::Gap>> = None;
     loop {
         let end = session.send(prompt).await;
         let kept = staged();
         let end = match end {
             Ok(end) => end,
-            Err(failure) => {
+            Err(mut failure) => {
                 skipped.extend(failure.skipped.iter().cloned());
+                // A coverage turn held to the rounds left that used them
+                // reached the walk's own limit.
+                if sent_gaps.is_some() && failure.tool_rounds.is_some() {
+                    failure.tool_rounds = Some(rounds);
+                }
                 return WalkTurns {
                     last: Err(failure),
                     skipped,
                     truncations,
                     continuations,
+                    coverage_continuations,
                     findings_staged: kept.len(),
                 };
             }
         };
+        used += end.rounds;
         skipped.extend(end.skipped.iter().cloned());
         let cut_off = end.stop_reason.as_deref() == Some("max_tokens");
         if cut_off {
             truncations.push(kept.len());
         }
-        if !cut_off || continuations >= cap {
+        if cut_off && continuations < cap {
+            continuations += 1;
+            prompt = continuation_prompt(walk_name, run_id, &kept);
+            continue;
+        }
+        let unread = gaps();
+        let progressed = sent_gaps.as_ref().is_none_or(|sent| *sent != unread);
+        if unread.is_empty() || used >= rounds || !progressed {
             return WalkTurns {
                 last: Ok(end),
                 skipped,
                 truncations,
                 continuations,
+                coverage_continuations,
                 findings_staged: kept.len(),
             };
         }
-        continuations += 1;
-        prompt = continuation_prompt(walk_name, run_id, &kept);
+        coverage_continuations += 1;
+        let left = rounds - used;
+        session.limit_rounds(left);
+        prompt = super::lyrik_coverage::coverage_prompt(walk_name, run_id, &unread, left);
+        sent_gaps = Some(unread);
     }
 }
 
@@ -1550,6 +1614,7 @@ mod tests {
             match end {
                 Ok(stop) => Ok(TurnEnd {
                     response_len: 10,
+                    rounds: 5,
                     skipped: vec!["exec (shell:sh)".to_string()],
                     stop_reason: Some(stop.to_string()),
                 }),
@@ -1590,13 +1655,135 @@ mod tests {
             "r1",
             "first prompt".to_string(),
             cap,
+            60,
             session,
             || {
                 write_staged_index(run_dir, RUN_REL).unwrap();
                 staged_finding_ids(run_dir, RUN_REL, "sink-walk")
             },
+            Vec::new,
         )
         .await
+    }
+
+    /// A walk in a run scoped to one file: each turn uses the rounds it
+    /// is given and reads the lines it is given into the shared
+    /// coverage, which the runner reads back after the turn.
+    /// One scripted turn: the rounds it uses, the lines it reads, and
+    /// whether it ends or stops at the round limit.
+    type ReadingTurn = (usize, Option<(usize, usize)>, std::result::Result<(), ()>);
+
+    struct Reading {
+        turns: Vec<ReadingTurn>,
+        coverage: std::sync::Arc<std::sync::Mutex<super::super::lyrik_coverage::Coverage>>,
+        prompts: Vec<String>,
+        limits: Vec<usize>,
+    }
+
+    impl WalkSession for Reading {
+        async fn send(&mut self, prompt: String) -> std::result::Result<TurnEnd, TurnFailure> {
+            self.prompts.push(prompt);
+            let (rounds, read, end) = self.turns.remove(0);
+            if let Some((a, b)) = read {
+                self.coverage.lock().unwrap().record("f.php", a, b);
+            }
+            match end {
+                Ok(()) => Ok(TurnEnd {
+                    response_len: 1,
+                    rounds,
+                    skipped: Vec::new(),
+                    stop_reason: Some("end_turn".into()),
+                }),
+                Err(()) => Err(TurnFailure {
+                    reason: "round limit".into(),
+                    tool_rounds: self.limits.last().copied(),
+                    skipped: Vec::new(),
+                }),
+            }
+        }
+
+        fn limit_rounds(&mut self, rounds: usize) {
+            self.limits.push(rounds);
+        }
+    }
+
+    async fn drive_reading(turns: Vec<ReadingTurn>, rounds: usize) -> (WalkTurns, Reading) {
+        let files = vec![super::super::lyrik_coverage::ScopedFile {
+            path: "f.php".into(),
+            lines: 100,
+        }];
+        let coverage = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        let mut session = Reading {
+            turns,
+            coverage: coverage.clone(),
+            prompts: Vec::new(),
+            limits: Vec::new(),
+        };
+        let out = drive_walk_turns(
+            "sink-walk",
+            "r1",
+            "first prompt".to_string(),
+            2,
+            rounds,
+            &mut session,
+            Vec::new,
+            move || {
+                let c: &super::super::lyrik_coverage::Coverage = &coverage.lock().unwrap();
+                c.gaps(&files)
+            },
+        )
+        .await;
+        (out, session)
+    }
+
+    /// A walk that ends with scoped lines unread is sent them, held to
+    /// the rounds its turns have left; once it has read them it ends.
+    #[tokio::test]
+    async fn a_walk_is_sent_the_scoped_lines_it_left_unread() {
+        let (out, s) = drive_reading(
+            vec![(12, Some((1, 40)), Ok(())), (3, Some((41, 100)), Ok(()))],
+            60,
+        )
+        .await;
+        assert_eq!(out.coverage_continuations, 1);
+        assert!(out.last.is_ok());
+        assert_eq!(s.limits, vec![48]);
+        assert!(
+            s.prompts[1].contains("`f.php` lines 41-100 (60 lines)"),
+            "{}",
+            s.prompts[1]
+        );
+        assert!(
+            s.prompts[1].contains("48 tool round(s) left"),
+            "{}",
+            s.prompts[1]
+        );
+    }
+
+    /// A coverage turn that reads none of the lines it was sent ends the
+    /// walk: the runner does not ask again for the same lines.
+    #[tokio::test]
+    async fn a_coverage_turn_that_reads_nothing_ends_the_walk() {
+        let (out, s) = drive_reading(vec![(5, Some((1, 10)), Ok(())), (2, None, Ok(()))], 60).await;
+        assert_eq!(out.coverage_continuations, 1);
+        assert_eq!(s.prompts.len(), 2);
+    }
+
+    /// A walk whose turns used every round gets no coverage turn.
+    #[tokio::test]
+    async fn no_coverage_turn_when_the_rounds_are_spent() {
+        let (out, s) = drive_reading(vec![(60, Some((1, 10)), Ok(()))], 60).await;
+        assert_eq!(out.coverage_continuations, 0);
+        assert_eq!(s.prompts.len(), 1);
+    }
+
+    /// A coverage turn that uses the rounds left reports the walk's own
+    /// limit, not the rounds it was held to.
+    #[tokio::test]
+    async fn a_coverage_turn_at_the_limit_reports_the_walks_limit() {
+        let (out, _) =
+            drive_reading(vec![(50, Some((1, 10)), Ok(())), (10, None, Err(()))], 60).await;
+        assert_eq!(out.last.unwrap_err().tool_rounds, Some(60));
     }
 
     /// A reply cut off at the output limit does not end the walk: what
@@ -2352,6 +2539,33 @@ mod tests {
             let reason = exec_refusal(mode).unwrap_or_else(|| panic!("{mode:?} runs exec"));
             assert!(reason.contains(says), "{mode:?}: {reason}");
         }
+    }
+
+    /// In a run scoped to files the walk is told which, and that the
+    /// runner sends back lines it leaves unread; otherwise nothing.
+    #[test]
+    fn a_walk_in_a_scoped_run_is_told_its_reads_are_tracked() {
+        let profile = TargetProfile {
+            scoped_files: vec![super::super::lyrik_coverage::ScopedFile {
+                path: "src/big.c".into(),
+                lines: 300,
+            }],
+            ..Default::default()
+        };
+        let text = wrap_for_target("sink-walk", "r1", None, true, &profile, "body\n");
+        assert!(
+            text.contains("- This run is scoped to `src/big.c` (300 lines). The runner records"),
+            "{text}"
+        );
+        let plain = wrap_for_target(
+            "sink-walk",
+            "r1",
+            None,
+            true,
+            &TargetProfile::default(),
+            "body\n",
+        );
+        assert!(!plain.contains("This run is scoped to"), "{plain}");
     }
 
     /// A walk refused `exec` is told why, and its skill does not grant it.

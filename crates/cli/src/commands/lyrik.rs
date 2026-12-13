@@ -1914,6 +1914,10 @@ async fn dispatch_via_agent_runtime(
     target_profile.walk_tool_rounds =
         Some(super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.walk_tool_rounds());
     target_profile.exec_refusal = exec_refusal;
+    // The files the run is scoped to, by name in `scope.include`: each
+    // walk's coverage of them is tracked and its gaps sent back to it.
+    target_profile.scoped_files =
+        super::lyrik_coverage::scoped_files(target, &scope_include(config));
     // Ask the sandbox what it has before the walks are staged, so a
     // walk's text offers no interpreter the image lacks. Only where a
     // command can run at all: with the sandbox on and a terminal.
@@ -2377,6 +2381,7 @@ async fn dispatch_via_agent_runtime(
                 "truncations": o.truncations.len(),
                 "kept_at_truncation": o.truncations,
                 "continuations": o.continuations,
+                "coverage_continuations": o.coverage_continuations,
                 "claims_registered": claims("registered"),
                 "registered_as_distinct": claims("registered_distinct"),
                 "refused_at_registration": claims("refused"),
@@ -2402,7 +2407,25 @@ async fn dispatch_via_agent_runtime(
     for line in walk_summary_lines(&walk_summary) {
         println!("{line}");
     }
+    // What the walks read of the files the run is scoped to.
+    let scope_coverage = scope_coverage_record(walk_outcomes.iter().flatten());
+    for entry in &scope_coverage {
+        audit.emit("lyrik.scope.coverage", entry.clone())?;
+        println!(
+            "scope coverage: {} ({} lines): {} read by some walk; unread by every walk: {}",
+            entry["file"].as_str().unwrap_or(""),
+            entry["lines"],
+            entry["lines_read_by_any_walk"],
+            ranges_words(&entry["unread_by_every_walk"])
+        );
+    }
     let mut extras = extras.clone();
+    if !scope_coverage.is_empty() {
+        extras.insert(
+            "scope_coverage".into(),
+            serde_json::Value::Array(scope_coverage),
+        );
+    }
     if !walk_summary.is_empty() {
         extras.insert(
             "walk_summary".into(),
@@ -4589,6 +4612,12 @@ pub(super) struct WalkOutcome {
     pub truncations: Vec<usize>,
     /// Continuation turns the runner sent after a cut-off reply.
     pub continuations: u32,
+    /// Turns the runner sent because the walk ended with scoped lines
+    /// unread.
+    pub coverage_continuations: u32,
+    /// What the walk read of each scoped file. Empty when the run is
+    /// scoped to none.
+    pub coverage: Vec<WalkFileCoverage>,
     /// On the child route: what the walk's turns came to as estimates,
     /// with the child's own count and cost figure. `None` on every
     /// other route.
@@ -4607,6 +4636,8 @@ impl WalkOutcome {
             findings_staged: 0,
             truncations: Vec::new(),
             continuations: 0,
+            coverage_continuations: 0,
+            coverage: Vec::new(),
             child_cost: None,
         }
     }
@@ -4760,6 +4791,181 @@ fn envelope_line(runtime: Option<&str>) -> String {
     }
 }
 
+/// The entries of the run config's `scope.include`, as written.
+fn scope_include(config: &serde_json::Value) -> Vec<String> {
+    config
+        .pointer("/scope/include")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What one walk's `read_file` calls have shown of the run's scoped
+/// files, read off the run's chain: each call of the walk's to a scoped
+/// file, paired with its result by call id. Read again after each turn
+/// from where the last read stopped.
+struct ChainCoverage {
+    log: Arc<dyn wirken_audit::SessionLog>,
+    handle: wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+    walk: String,
+    target: PathBuf,
+    files: Vec<super::lyrik_coverage::ScopedFile>,
+    next_seq: u64,
+    pending: std::collections::HashMap<String, String>,
+    coverage: super::lyrik_coverage::Coverage,
+}
+
+impl ChainCoverage {
+    fn refresh(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        let Ok(rows) = self.log.get_since(&self.handle, self.next_seq) else {
+            return;
+        };
+        for row in rows {
+            self.next_seq = row.seq + 1;
+            match row.event {
+                wirken_audit::SessionEvent::AssistantToolCalls { calls, step, .. }
+                    if step.as_deref() == Some(self.walk.as_str()) =>
+                {
+                    for call in calls.into_iter().filter(|c| c.name == "read_file") {
+                        let called = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                            .ok()
+                            .and_then(|a| a.get("path")?.as_str().map(str::to_string));
+                        if let Some(called) = called {
+                            let path = super::lyrik_coverage::normalize(&called, &self.target);
+                            if self.files.iter().any(|f| f.path == path) {
+                                self.pending.insert(call.id, called);
+                            }
+                        }
+                    }
+                }
+                wirken_audit::SessionEvent::ToolResult {
+                    call_id,
+                    output,
+                    success,
+                    ..
+                } => {
+                    let Some(called) = self.pending.remove(&call_id) else {
+                        continue;
+                    };
+                    let path = super::lyrik_coverage::normalize(&called, &self.target);
+                    let Some(file) = self.files.iter().find(|f| f.path == path) else {
+                        continue;
+                    };
+                    if let Some((lo, hi)) =
+                        super::lyrik_coverage::lines_shown(&called, &output, success, file.lines)
+                    {
+                        self.coverage.record(&path, lo, hi);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// What the walk read of each scoped file, for its outcome.
+    fn record(&self) -> Vec<WalkFileCoverage> {
+        self.files
+            .iter()
+            .map(|f| WalkFileCoverage {
+                path: f.path.clone(),
+                lines: f.lines,
+                read: self.coverage.intervals(&f.path),
+            })
+            .collect()
+    }
+}
+
+/// Per scoped file: its line count, the lines some walk read, the
+/// ranges no walk read, and each walk's own reads and coverage turns.
+/// Empty when the run is scoped to no file.
+fn scope_coverage_record<'a>(
+    outcomes: impl Iterator<Item = &'a WalkOutcome> + Clone,
+) -> Vec<serde_json::Value> {
+    let mut files: Vec<(String, usize)> = Vec::new();
+    for o in outcomes.clone() {
+        for f in &o.coverage {
+            if !files.iter().any(|(p, _)| *p == f.path) {
+                files.push((f.path.clone(), f.lines));
+            }
+        }
+    }
+    files
+        .into_iter()
+        .map(|(path, lines)| {
+            let mut any = super::lyrik_coverage::Coverage::default();
+            let walks: Vec<serde_json::Value> = outcomes
+                .clone()
+                .filter_map(|o| {
+                    let f = o.coverage.iter().find(|f| f.path == path)?;
+                    for &(a, b) in &f.read {
+                        any.record(&path, a, b);
+                    }
+                    Some(serde_json::json!({
+                        "walk": o.walk_name,
+                        "lines_read": f.read.iter().map(|(a, b)| b - a + 1).sum::<usize>(),
+                        "read": f.read,
+                        "coverage_continuations": o.coverage_continuations,
+                    }))
+                })
+                .collect();
+            let unread = any
+                .gaps(&[super::lyrik_coverage::ScopedFile {
+                    path: path.clone(),
+                    lines,
+                }])
+                .into_iter()
+                .flat_map(|g| g.ranges)
+                .collect::<Vec<_>>();
+            serde_json::json!({
+                "file": path,
+                "lines": lines,
+                "lines_read_by_any_walk": any.lines_read(&path),
+                "unread_by_every_walk": unread,
+                "walks": walks,
+            })
+        })
+        .collect()
+}
+
+/// `[[a, b], ...]` as `a-b, ...`, or `none`.
+fn ranges_words(ranges: &serde_json::Value) -> String {
+    let words: Vec<String> = ranges
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r.get(0)?.as_u64()?, r.get(1)?.as_u64()?)))
+        .map(|(a, b)| {
+            if a == b {
+                a.to_string()
+            } else {
+                format!("{a}-{b}")
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        "none".to_string()
+    } else {
+        words.join(", ")
+    }
+}
+
+/// One walk's reads of one scoped file.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct WalkFileCoverage {
+    pub path: String,
+    pub lines: usize,
+    /// The lines read, as inclusive ranges.
+    pub read: Vec<(usize, usize)>,
+}
+
 /// The runtime `exec` under `mode` runs under, in words, as the
 /// approval card puts it ("gVisor (runsc)"), asked of the container
 /// runtime now, with why it cannot run there when it cannot.
@@ -4809,6 +5015,7 @@ impl super::lyrik_walks::WalkSession for AgentWalkSession<'_> {
             // steps it skipped.
             Ok(r) => Ok(super::lyrik_walks::TurnEnd {
                 response_len: r.response.len(),
+                rounds: self.agent.last_turn_rounds(),
                 skipped: skipped_calls(&r.denials),
                 stop_reason: self.agent.last_stop_reason(),
             }),
@@ -4830,6 +5037,10 @@ impl super::lyrik_walks::WalkSession for AgentWalkSession<'_> {
                 skipped,
             }),
         }
+    }
+
+    fn limit_rounds(&mut self, rounds: usize) {
+        self.agent.set_max_tool_rounds(rounds);
     }
 }
 
@@ -4999,12 +5210,25 @@ async fn dispatch_walks_concurrent(
         let walk_seed_suffix_t = walk_seed_suffix.replace("<walk>", &walk_name);
         let ceiling_hit_t = ceiling_hit.clone();
         let code_revision_t = code_revision.clone();
+        let scoped_files_t = profile.scoped_files.clone();
 
         let h = tokio::spawn(async move {
             // Permit drops on task exit (success or panic) so a
             // failed walk does not starve later walks of capacity.
             let _permit = sem_handle.acquire_owned().await.expect("semaphore closed");
 
+            // The walk's reads of the scoped files, read off the run's
+            // chain, which every walk of the run shares.
+            let chain_coverage = Arc::new(std::sync::Mutex::new(ChainCoverage {
+                handle: session_log_t.handle_for(wirken_audit::SessionId::new(agent_id_t.clone())),
+                log: session_log_t.clone(),
+                walk: walk_name.clone(),
+                target: target_t.clone(),
+                files: scoped_files_t,
+                next_seq: 0,
+                pending: Default::default(),
+                coverage: Default::default(),
+            }));
             let mut local_agent = match Agent::new_with_sandbox(
                 agent_id_t.clone(),
                 target_t.clone(),
@@ -5058,11 +5282,13 @@ async fn dispatch_walks_concurrent(
             // so another walk reading it sees this walk's records.
             let run_rel = format!(".lyrik/state/runs/{run_id_t}");
             let run_dir_t = target_t.join(&run_rel);
+            let gaps_coverage = chain_coverage.clone();
             let turns = super::lyrik_walks::drive_walk_turns(
                 &walk_name,
                 &run_id_t,
                 prompt,
                 continuations_cap,
+                walk_tool_rounds,
                 &mut AgentWalkSession {
                     agent: &mut local_agent,
                     walk_name: &walk_name,
@@ -5072,8 +5298,18 @@ async fn dispatch_walks_concurrent(
                     let _ = super::lyrik_walks::write_staged_index(&run_dir_t, &run_rel);
                     super::lyrik_walks::staged_finding_ids(&run_dir_t, &run_rel, &walk_name)
                 },
+                move || {
+                    let mut c = gaps_coverage.lock().unwrap_or_else(|e| e.into_inner());
+                    c.refresh();
+                    c.coverage.gaps(&c.files)
+                },
             )
             .await;
+            let coverage = {
+                let mut c = chain_coverage.lock().unwrap_or_else(|e| e.into_inner());
+                c.refresh();
+                c.record()
+            };
             let (status, response_len) = match turns.last {
                 Ok(end) => (WalkStatus::TurnEnded, end.response_len),
                 Err(super::lyrik_walks::TurnFailure {
@@ -5106,6 +5342,8 @@ async fn dispatch_walks_concurrent(
                 findings_staged: turns.findings_staged,
                 truncations: turns.truncations,
                 continuations: turns.continuations,
+                coverage_continuations: turns.coverage_continuations,
+                coverage,
                 child_cost: plan_source_t
                     .child
                     .is_some()

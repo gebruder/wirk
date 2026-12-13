@@ -212,12 +212,28 @@ never sees a credential.
 
 A sample is at [`lyrik.example.json`](lyrik.example.json).
 
-**`scope`**: `include` and `exclude` glob lists. The runner does not read
-them; the keys it reads are `phases`, `mode`, `scanner`, `walks`,
-`max_concurrent_walks` and `walks_dir`. The single-call skill text tells the
-model to honour them, to treat the whole workspace as in scope when they are
-absent, and to skip `.git/` and `.lyrik/` regardless (`skills/lyrik/SKILL.md`);
-the staged walk prompts do not mention them (`crates/cli/src/commands/lyrik_walks.rs`).
+**`scope`**: `include` and `exclude` glob lists. The single-call skill text
+tells the model to honour them, to treat the whole workspace as in scope when
+they are absent, and to skip `.git/` and `.lyrik/` regardless
+(`skills/lyrik/SKILL.md`). The runner reads one thing from them: the files
+`include` names, for scoped-file coverage, below.
+
+**Scoped-file coverage.** An `include` entry with no glob character (`*`, `?`,
+`[`, `{`) that names a regular text file of the target, not under `.git/` or
+`.lyrik/`, scopes the run to that file. In a per-walk run the runner records,
+for each walk, which lines of the scoped files its `read_file` calls showed:
+it reads the walk's calls and their results off the run's chain after every
+turn, and takes the lines from each result's page header, or the whole file
+for a result that came back whole. When a walk's turn ends with scoped lines
+unread, and its turns have used fewer than `walk_tool_rounds` between them, the
+runner sends it a turn that lists the unread ranges, held to the rounds left.
+It stops when nothing is unread, the rounds are spent, or a coverage turn read
+none of the lines it was sent. The staged walk is told the run is scoped and
+that this happens; the installed walk text is not changed. Each walk's
+`walk_summary` entry counts its `coverage_continuations`, and `findings.json`
+carries `scope_coverage` ([below](#carried-outside-the-schema)); each file's
+line is also printed and written to the per-run log as `lyrik.scope.coverage`
+(`crates/cli/src/commands/lyrik_coverage.rs`, `lyrik_scope_coverage.rs`).
 
 **`phases`**: provider and model pins keyed by phase name. The runner
 resolves the run pin from `phases.framing`, else `phases.score`, else
@@ -1779,16 +1795,21 @@ without a marker and exits zero.
 
 ### Carried outside the schema
 
-Thirteen additions sit outside the schema contract. The validator tolerates unknown
+Fourteen additions sit outside the schema contract. The validator tolerates unknown
 keys, so they do not change `schema_version`, and a later minor release may
 change them:
 
 - `walk_summary`, a top-level array with one entry per walk: `walk`,
   `findings_staged`, `truncations`, `kept_at_truncation`, `continuations`,
-  `claims_registered`, `registered_as_distinct`, `refused_at_registration`,
+  `coverage_continuations`, `claims_registered`, `registered_as_distinct`, `refused_at_registration`,
   `refused_at_aggregation`, `completed`, `incomplete_at_tool_rounds` for a
   walk stopped at the tool round limit, and `stopped_at_cost_ceiling` with
   `ceiling_reached` for a walk stopped at any of the run's ceilings.
+- `scope_coverage`, a top-level array present when the run is scoped to files,
+  one entry per scoped file: `file`, `lines`, `lines_read_by_any_walk`,
+  `unread_by_every_walk` (inclusive line ranges) and `walks`, each with `walk`,
+  `lines_read`, `read` (ranges) and `coverage_continuations`. See
+  scoped-file coverage under [the run config](#the-run-config-configjson).
 - `carried` on a finding the run carried from the ledger (`from_run`, `record`,
   `evidence`, `commit`), and a top-level `carried` with the `count` and the
   keys; the funnel's `merged.carried` is the same count. See

@@ -19,6 +19,14 @@ tagged.
   that executes ([lyrik.md](docs/lyrik.md#the-exec-envelope),
   `walk_exec_is_refused_under_exec_only`).
 
+### Added
+
+- A Lyrik run scoped to files (`scope.include` entries that name files) tracks
+  which lines of them each walk's `read_file` calls showed. A walk that ends with
+  scoped lines unread is sent them and reads on within `walk_tool_rounds`;
+  `findings.json` carries `scope_coverage` per file
+  ([lyrik.md](docs/lyrik.md#the-run-config-configjson), `lyrik_scope_coverage.rs`).
+
 ### Changed
 
 - The Lyrik sign-off's `envelope` line names the runtime its commands run
