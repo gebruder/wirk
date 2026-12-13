@@ -3,8 +3,9 @@
 //! record is marked `not_executed` and counted in the funnel.
 //!
 //! Driven through the binary on a pseudo-terminal with a scripted
-//! model, and needs Docker and the default sandbox image, since the
-//! point is a command that did run beside ones that did not. The
+//! model, and needs Docker with `runsc` registered and the default
+//! sandbox image, since the point is a command that did run beside ones
+//! that did not, and a Lyrik run runs `exec` only under gVisor or Kata. The
 //! commands that did not are the ones a walk cited in a real run with
 //! no `exec` row behind them.
 
@@ -58,8 +59,8 @@ fn a_cited_command_with_no_exec_row_is_marked_not_executed() {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
-    if !docker {
-        eprintln!("skipping: Docker or debian:bookworm-slim is not available on this host");
+    if !docker || !common::runsc_registered() {
+        eprintln!("skipping: Docker, runsc or debian:bookworm-slim is not available on this host");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -80,6 +81,8 @@ fn a_cited_command_with_no_exec_row_is_marked_not_executed() {
         "{\"args\": [\"--allow-write\", \"/\"]}\n",
     )
     .unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
     let walk = data.join("lyrik/walks/sink-walk");
     std::fs::create_dir_all(&walk).unwrap();
     std::fs::write(

@@ -450,11 +450,20 @@ tool that is not there with what to use in its place (`grep -rn` for `rg`,
 `read_file` for `grep` and `jq`, `list_files` for `find`), and is told when
 the shell does not expand braces, without being shown the form.
 
-With sandbox `mode: off`, `exec` is not available in a run: an approved
-command such as `cargo test` would run the target's build scripts on the host
-with the host's network. The run's skills do not grant it, so a call is
-refused by the tool gate and recorded on the chain, and the step is skipped.
-The sign-off summary, each staged walk and the run's output say so.
+A run's `exec` runs only under sandbox `mode: gvisor` or `mode: kata`. Its
+commands are built from the target: harnesses, proofs of concept and test
+suites, some of which crash on purpose. Under gVisor (runsc) or Kata the
+container has a kernel of its own between those commands and the host's.
+Under `exec-only`, Docker's default runtime (runc), a container shares the
+host's kernel, so a crashing proof of concept crashes on the host and the
+host's crash reporting sees it; `landlock` runs the command on the host's
+kernel and `off` on the host itself. Under any of those three `exec` is not
+available in a run: the run's skills do not grant it, so a call is refused by
+the tool gate and recorded on the chain, and the step is skipped, as a denied
+command is. Replays and the fix step's arms do not run. The sign-off
+summary's `exec` line, each staged walk and the run's output say so and why
+(`exec_refusal`, `crates/cli/src/commands/lyrik_walks.rs`;
+`lyrik_exec_sandbox_only.rs`).
 
 Dedup on the merged output: findings sharing `(location.file,
 location.line_start)` collapse to one; `framing` becomes the sorted unique
@@ -1297,7 +1306,8 @@ its own `permission_approved` row on the session log, approved by
 answer and what ran under it. In the `toy-slotcopy` run each of the three
 findings had one plan of 14 commands. The step prints the command words it
 uses (`mkdir`, `git archive`, `tar`, `cp`, `git apply`, `diff`) before the
-first prompt. Nothing is written into the project's tree. With the sandbox off no
+first prompt. Nothing is written into the project's tree. Without a sandbox mode
+that runs `exec` (`gvisor` or `kata`, [the exec envelope](#the-exec-envelope)) no
 replay runs, so no finding is confirmed and the run records
 `lyrik.fix.none_confirmed`; `lyrik.fix.skipped` is written per finding when
 findings were confirmed and `exec` is unavailable. The audit log carries
@@ -1546,7 +1556,7 @@ defaults (512 MB of memory, 256 processes, 300 s a command). Raise them in the
 data directory's `sandbox.json` (operator-only; a target cannot set them):
 
 ```json
-{ "mode": "exec-only", "memory_mb": 2048, "pids_limit": 1024, "timeout_secs": 300 }
+{ "mode": "gvisor", "memory_mb": 2048, "pids_limit": 1024, "timeout_secs": 300 }
 ```
 
 Non-default limits appear in the sign-off banner and on the audit rows. See
@@ -1970,9 +1980,9 @@ binary with a scripted model doing what a steered model would.
   check use only the git commands above; an fsmonitor hook and a clean filter
   set in the target's `.git/config` stay unrun.
   `lyrik_provenance_runs_nothing_the_repo_configures.rs`.
-- **`exec` only in the sandbox.** With sandbox `mode: off` a run's agents get
-  no `exec`. With the sandbox on, each command goes to the operator first.
-  `lyrik_exec_sandbox_only.rs`.
+- **`exec` only under gVisor or Kata.** Under sandbox `mode: exec-only`,
+  `landlock` or `off` a run's agents get no `exec`. Under `gvisor` or `kata`,
+  each command goes to the operator first. `lyrik_exec_sandbox_only.rs`.
 - **Operator sign-off on the chain.** Without `--bench` nothing reaches the
   model until the operator signs off at a terminal; the answer is on the
   signed chain, bound to the summary shown. A `bench_mode` key in the assessed

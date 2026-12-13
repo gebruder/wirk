@@ -72,8 +72,9 @@ fn run(run: &str, harness: &str) -> Option<Outcome> {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
-    if !has_image {
-        eprintln!("skipping: Docker or {image} is not available on this host");
+    // A Lyrik run runs `exec` only under gVisor or Kata.
+    if !has_image || !common::runsc_registered() {
+        eprintln!("skipping: Docker, runsc or {image} is not available on this host");
         return None;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -98,7 +99,7 @@ fn run(run: &str, harness: &str) -> Option<Outcome> {
     .unwrap();
     std::fs::write(
         data.join("sandbox.json"),
-        format!(r#"{{"image": "{image}"}}"#),
+        format!(r#"{{"mode": "gvisor", "image": "{image}"}}"#),
     )
     .unwrap();
 

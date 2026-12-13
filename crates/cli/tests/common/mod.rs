@@ -123,6 +123,19 @@ impl ScriptedModel {
 
 /// The `wirken` binary under test, pointed at `data_dir`, with stdin
 /// closed so no approval gate attaches.
+/// Whether Docker answers and has `runsc` registered: a `wirken lyrik
+/// run` runs `exec` only under gVisor or Kata, so a test that runs a
+/// command in one needs it.
+#[allow(dead_code)]
+pub fn runsc_registered() -> bool {
+    std::process::Command::new("docker")
+        .args(["info", "--format", "{{json .Runtimes}}"])
+        .output()
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("\"runsc\"")
+        })
+}
+
 pub fn wirken(data_dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wirken"));
     cmd.env("WIRKEN_DATA_DIR", data_dir)

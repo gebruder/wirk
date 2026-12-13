@@ -9,7 +9,9 @@
 //! not expand braces is named.
 //!
 //! Driven through the binary on a pseudo-terminal with a scripted
-//! model. The case that runs a command needs Docker and the default
+//! model, with the sandbox in `gvisor` mode: a Lyrik run gives its
+//! agents `exec` only under gVisor or Kata. The case that runs a
+//! command needs Docker with `runsc` registered and the default
 //! sandbox image, and says so when it skips.
 
 mod common;
@@ -60,6 +62,7 @@ fn scene(model: &ScriptedModel) -> Scene {
         )
         .unwrap();
     }
+    std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
     let pin = serde_json::json!({
         "provider": "ollama", "model": "scripted", "base_url": model.base_url,
     });
@@ -176,8 +179,8 @@ fn the_summary_states_the_envelope_for_a_per_walk_run() {
 #[test]
 fn a_signed_off_walk_runs_exec_inside_the_envelope_without_asking() {
     const RUN: &str = "envelope";
-    if !docker_has("debian:bookworm-slim") {
-        eprintln!("skipping: Docker or debian:bookworm-slim is not available on this host");
+    if !docker_has("debian:bookworm-slim") || !common::runsc_registered() {
+        eprintln!("skipping: Docker, runsc or debian:bookworm-slim is not available on this host");
         return;
     }
     let staging = format!(".lyrik/state/runs/{RUN}/staging");
@@ -267,8 +270,8 @@ fn a_signed_off_walk_runs_exec_inside_the_envelope_without_asking() {
 #[test]
 fn a_walk_is_told_what_the_sandbox_lacks_before_it_starts() {
     const RUN: &str = "sandbox-facts";
-    if !docker_has("debian:bookworm-slim") {
-        eprintln!("skipping: Docker or debian:bookworm-slim is not available on this host");
+    if !docker_has("debian:bookworm-slim") || !common::runsc_registered() {
+        eprintln!("skipping: Docker, runsc or debian:bookworm-slim is not available on this host");
         return;
     }
     let model = ScriptedModel::start(vec![
@@ -341,8 +344,8 @@ fn a_walk_is_told_what_the_sandbox_lacks_before_it_starts() {
 #[test]
 fn a_bench_run_at_a_terminal_still_asks_before_each_command() {
     const RUN: &str = "bench-asks";
-    if !docker_has("debian:bookworm-slim") {
-        eprintln!("skipping: Docker or debian:bookworm-slim is not available on this host");
+    if !docker_has("debian:bookworm-slim") || !common::runsc_registered() {
+        eprintln!("skipping: Docker, runsc or debian:bookworm-slim is not available on this host");
         return;
     }
     let model = ScriptedModel::start(vec![

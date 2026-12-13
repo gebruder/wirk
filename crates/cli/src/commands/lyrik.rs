@@ -450,7 +450,7 @@ pub async fn run(
             .context("parse walks config")?
             .map(|c| c.walks);
         let sandbox_for_summary = super::load_sandbox_config(&super::config().data_dir)?;
-        let exec_available = sandbox_for_summary.mode != wirken_agent::sandbox::SandboxMode::Off;
+        let exec_refusal = super::lyrik_walks::exec_refusal(sandbox_for_summary.mode);
         let walk_models = match walks.as_deref() {
             Some(walks) => {
                 let base = pin_llm_config(&pin);
@@ -466,7 +466,7 @@ pub async fn run(
             &pin,
             walks.as_deref(),
             &walk_models,
-            exec_available,
+            exec_refusal,
             &super::lyrik_walks::TargetProfile::detect(
                 target,
                 fix_inputs.functionality.test_command.as_deref(),
@@ -527,8 +527,10 @@ pub async fn run(
     // Said once for the run: without a terminal no walk step can be
     // approved, and each refused one is recorded with this reason.
     if !super::oauth_scope::stdin_is_tty()
-        && super::load_sandbox_config(&super::config().data_dir)?.mode
-            != wirken_agent::sandbox::SandboxMode::Off
+        && super::lyrik_walks::exec_refusal(
+            super::load_sandbox_config(&super::config().data_dir)?.mode,
+        )
+        .is_none()
     {
         eprintln!(
             "  exec: {NO_TERMINAL_FOR_APPROVAL}; every command that needs approval is refused"
@@ -881,10 +883,11 @@ fn signoff_summary(
     pin: &PhasePin,
     walks: Option<&[String]>,
     walk_models: &[(String, String)],
-    exec_available: bool,
+    exec_refusal: Option<&str>,
     profile: &super::lyrik_walks::TargetProfile,
     limits: Option<wirken_audit::SandboxLimits>,
 ) -> String {
+    let exec_available = exec_refusal.is_none();
     let head = match (&provenance.sha, provenance.dirty) {
         (Some(sha), Some(false)) => format!("HEAD {sha}, tracked files unchanged"),
         (Some(sha), Some(true)) => format!("HEAD {sha}, tracked files changed"),
@@ -926,10 +929,9 @@ fn signoff_summary(
     // A per-walk run's walks and replays run `exec` inside the
     // envelope; the single call has no walk to scope it to.
     let enveloped = exec_available && walks.is_some();
-    let exec_line = if exec_available {
-        exec_line
-    } else {
-        "unavailable: the sandbox is off, so a command would run on the host".to_string()
+    let exec_line = match exec_refusal {
+        None => exec_line,
+        Some(reason) => format!("unavailable: {reason}"),
     };
     let mut lines = vec![format!(
         "Lyrik {LYRIK_VERSION} run {} on {}",
@@ -1868,11 +1870,13 @@ async fn dispatch_via_agent_runtime(
     //
     // Signed under this process's staging root
     // ([`wirken_agent::bundled_skills::stage_sign_skill_dir`]).
-    // `exec` only in the sandbox. With it off, an approved command
-    // would run on the host with the host's network, so the run's
-    // skills do not grant it and a call to it is refused.
-    let exec_available =
-        super::load_sandbox_config(&cfg.data_dir)?.mode != wirken_agent::sandbox::SandboxMode::Off;
+    // `exec` only under gVisor or Kata. Anywhere else an approved
+    // command, built from the target, would run on the host's kernel or
+    // on the host, so the run's skills do not grant it and a call to it
+    // is refused.
+    let exec_refusal =
+        super::lyrik_walks::exec_refusal(super::load_sandbox_config(&cfg.data_dir)?.mode);
+    let exec_available = exec_refusal.is_none();
     let lyrik_staged_dir = stage_lyrik_skill(&run_dir, run_id, scoring, exec_available)
         .context("stage Lyrik skill")?;
     let lyrik_staged_loaded = wirken_agent::SkillLoader::load_dir(&lyrik_staged_dir)
@@ -1903,6 +1907,7 @@ async fn dispatch_via_agent_runtime(
     // has.
     target_profile.walk_tool_rounds =
         Some(super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.walk_tool_rounds());
+    target_profile.exec_refusal = exec_refusal;
     // Ask the sandbox what it has before the walks are staged, so a
     // walk's text offers no interpreter the image lacks. Only where a
     // command can run at all: with the sandbox on and a terminal.
@@ -4246,8 +4251,8 @@ async fn trace_line(
             "the command is not `python3`, with or without `-I`, and one harness path",
         );
     };
-    if sandbox.mode == wirken_agent::sandbox::SandboxMode::Off {
-        return untraced("the sandbox is off");
+    if let Some(reason) = super::lyrik_walks::exec_refusal(sandbox.mode) {
+        return untraced(reason);
     }
     let mut mounts = envelope_for(target, run_id, walks, walk, "harness").mounts;
     if !target.join(&harness_dir).is_dir() {
@@ -4876,10 +4881,11 @@ async fn dispatch_walks_concurrent(
             (!commands.is_empty()).then(|| format!("{w}: {}", commands.join(", ")))
         })
         .collect();
-    if !asks.is_empty() && sandbox.mode == wirken_agent::sandbox::SandboxMode::Off {
+    let exec_refusal = super::lyrik_walks::exec_refusal(sandbox.mode);
+    if let (false, Some(reason)) = (asks.is_empty(), exec_refusal) {
         eprintln!(
-            "  exec is not available in this run: the sandbox is off, so these commands \
-             are refused and skipped: {}",
+            "  exec is not available in this run ({reason}); these commands are refused \
+             and skipped: {}",
             asks.join("; ")
         );
     } else if !asks.is_empty() {
@@ -8441,7 +8447,7 @@ mod tests {
             &pin,
             Some(&walks),
             &[],
-            true,
+            None,
             &super::super::lyrik_walks::TargetProfile {
                 git: true,
                 ..Default::default()
@@ -8508,7 +8514,7 @@ mod tests {
                 &pin,
                 Some(&walks),
                 &[],
-                true,
+                None,
                 &Default::default(),
                 limits,
             )
@@ -8599,7 +8605,7 @@ mod tests {
             &pin,
             Some(&walks),
             &[],
-            false,
+            super::super::lyrik_walks::exec_refusal(wirken_agent::sandbox::SandboxMode::Off),
             &Default::default(),
             None,
         );
@@ -8609,6 +8615,48 @@ mod tests {
             ),
             "{summary}"
         );
+        assert!(!summary.contains("git log"), "{summary}");
+    }
+
+    /// Under exec-only the summary says exec is unavailable and why,
+    /// lists no command and states no envelope.
+    #[test]
+    fn signoff_summary_says_exec_is_unavailable_under_exec_only() {
+        let provenance = super::super::lyrik_git::Provenance {
+            sha: None,
+            dirty: None,
+            unavailable: Some("not a git work tree".into()),
+        };
+        let pin = super::PhasePin {
+            provider: "ollama".into(),
+            model: "m".into(),
+            base_url: "http://localhost:11434/v1".into(),
+            context_window: None,
+            max_tokens: None,
+            plan_entry: None,
+            plan_child: false,
+        };
+        let walks = vec!["sink-walk".to_string()];
+        let summary = super::signoff_summary(
+            "r1",
+            std::path::Path::new("/t"),
+            &provenance,
+            &super::Scoring::inline(),
+            &pin,
+            Some(&walks),
+            &[],
+            super::super::lyrik_walks::exec_refusal(wirken_agent::sandbox::SandboxMode::ExecOnly),
+            &Default::default(),
+            None,
+        );
+        assert!(
+            summary.contains(
+                "  exec     unavailable: the sandbox mode is exec-only, Docker's default \
+                 runtime (runc)"
+            ),
+            "{summary}"
+        );
+        assert!(!summary.contains("  envelope"), "{summary}");
         assert!(!summary.contains("git log"), "{summary}");
     }
 

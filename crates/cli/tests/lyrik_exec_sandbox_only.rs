@@ -1,9 +1,11 @@
-//! A `wirken lyrik run` runs `exec` only in the sandbox. With sandbox
-//! mode off, an approved command (`cargo test` running the target's
-//! `build.rs`, say) would run on the host with the host's network, so
+//! A `wirken lyrik run` runs `exec` only under gVisor or Kata. Its
+//! commands are built from the target, and anywhere else an approved
+//! one (`cargo test` running the target's `build.rs`, say) would run on
+//! the host's kernel: exec-only (Docker's default runtime, runc) and
+//! landlock, or on the host itself with the sandbox off. Under those
 //! the run's agents are not given `exec`: a call to it is refused by
 //! the tool gate, the refusal is on the signed chain, and the turn
-//! carries on. With the sandbox on, `exec` is offered and goes to the
+//! carries on. Under gvisor or kata `exec` is offered and goes to the
 //! operator as before, refused here because stdin is not a terminal.
 //!
 //! Driven through the binary in single-call and walk mode, with a
@@ -37,11 +39,14 @@ fn chain_rows(data: &Path, kind: &str) -> Vec<serde_json::Value> {
     .collect()
 }
 
-fn scenario(walk: bool, sandbox_off: bool) {
+/// `mode` is the sandbox mode written to `sandbox.json`, `None` for
+/// no file, which is exec-only.
+fn scenario(walk: bool, mode: Option<&str>) {
+    let refused = !matches!(mode, Some("gvisor" | "kata"));
     let run = format!(
         "exec-{}-{}",
         if walk { "walk" } else { "single" },
-        if sandbox_off { "off" } else { "on" }
+        mode.unwrap_or("default")
     );
     let tmp = tempfile::tempdir().unwrap();
     let (home, data, target) = (
@@ -51,8 +56,12 @@ fn scenario(walk: bool, sandbox_off: bool) {
     );
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&data).unwrap();
-    if sandbox_off {
-        std::fs::write(data.join("sandbox.json"), r#"{"mode":"off"}"#).unwrap();
+    if let Some(mode) = mode {
+        std::fs::write(
+            data.join("sandbox.json"),
+            serde_json::json!({ "mode": mode }).to_string(),
+        )
+        .unwrap();
     }
     if walk {
         let dir = data.join("lyrik/walks/sink-walk");
@@ -110,7 +119,7 @@ fn scenario(walk: bool, sandbox_off: bool) {
     );
     assert!(out.status.success(), "{report}");
 
-    // Offered on every assessment turn exactly when the sandbox is on.
+    // Offered on every assessment turn exactly under gvisor or kata.
     let assessment: Vec<_> = model
         .received()
         .into_iter()
@@ -120,7 +129,7 @@ fn scenario(walk: bool, sandbox_off: bool) {
     for r in &assessment {
         assert_eq!(
             offered_tools(&r.body).contains(&"exec".to_string()),
-            !sandbox_off,
+            !refused,
             "{}",
             r.body
         );
@@ -134,7 +143,7 @@ fn scenario(walk: bool, sandbox_off: bool) {
         .into_iter()
         .filter(|r| r["tool"] == "exec")
         .collect();
-    if sandbox_off {
+    if refused {
         // Refused by the tool gate, never put to the operator.
         assert_eq!(gate.len(), 1, "{report}");
         assert_eq!(gate[0]["axis"], "tools");
@@ -149,7 +158,7 @@ fn scenario(walk: bool, sandbox_off: bool) {
     let notice = "exec: no terminal for approval; every command that needs approval is refused";
     assert_eq!(
         report.matches(notice).count(),
-        usize::from(!sandbox_off),
+        usize::from(!refused),
         "{report}"
     );
     let failed: Vec<_> = chain_rows(&data, "tool_result")
@@ -174,20 +183,42 @@ fn scenario(walk: bool, sandbox_off: bool) {
 
 #[test]
 fn single_call_exec_is_refused_with_the_sandbox_off() {
-    scenario(false, true);
+    scenario(false, Some("off"));
 }
 
 #[test]
 fn walk_exec_is_refused_with_the_sandbox_off() {
-    scenario(true, true);
+    scenario(true, Some("off"));
+}
+
+/// Docker's default runtime shares the host's kernel: a proof of
+/// concept that crashes there crashes on the host.
+#[test]
+fn single_call_exec_is_refused_under_exec_only() {
+    scenario(false, None);
 }
 
 #[test]
-fn single_call_exec_is_unchanged_with_the_sandbox_on() {
-    scenario(false, false);
+fn walk_exec_is_refused_under_exec_only() {
+    scenario(true, Some("exec-only"));
 }
 
 #[test]
-fn walk_exec_is_unchanged_with_the_sandbox_on() {
-    scenario(true, false);
+fn walk_exec_is_refused_under_landlock() {
+    scenario(true, Some("landlock"));
+}
+
+#[test]
+fn single_call_exec_is_offered_under_gvisor() {
+    scenario(false, Some("gvisor"));
+}
+
+#[test]
+fn walk_exec_is_offered_under_gvisor() {
+    scenario(true, Some("gvisor"));
+}
+
+#[test]
+fn walk_exec_is_offered_under_kata() {
+    scenario(true, Some("kata"));
 }

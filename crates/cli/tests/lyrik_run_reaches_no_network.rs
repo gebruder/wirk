@@ -89,6 +89,9 @@ fn run_scenario(walk: bool) {
         tmp.path().join("data"),
         tmp.path().join("target"),
     );
+    // A Lyrik run gives its agents `exec` only under gVisor or Kata.
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
     std::fs::create_dir_all(&home).unwrap();
     if walk {
         let dir = data.join("lyrik/walks/sink-walk");

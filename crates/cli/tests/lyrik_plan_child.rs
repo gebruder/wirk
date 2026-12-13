@@ -52,6 +52,9 @@ fn run_pinned(
 ) -> Run {
     let tmp = tempfile::tempdir().unwrap().keep();
     let (home, data, target) = (tmp.join("home"), tmp.join("data"), tmp.join("target"));
+    // A Lyrik run gives its agents `exec` only under gVisor or Kata.
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
     std::fs::create_dir_all(&home).unwrap();
     for walk in ["sink-walk", "chain-walk"] {
         let dir = data.join("lyrik/walks").join(walk);

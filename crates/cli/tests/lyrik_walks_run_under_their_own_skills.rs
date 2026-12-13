@@ -55,6 +55,9 @@ fn a_refused_exec_is_skipped_and_writes_stay_under_lyrik() {
         tmp.path().join("data"),
         tmp.path().join("target"),
     );
+    // A Lyrik run gives its agents `exec` only under gVisor or Kata.
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
     // The walk body, where `lyrik` reads walks from.
     let walk = data.join("lyrik/walks/sink-walk");
     std::fs::create_dir_all(&walk).unwrap();
@@ -221,6 +224,9 @@ fn a_walk_stopped_at_the_round_limit_reports_its_refused_calls() {
         tmp.path().join("data"),
         tmp.path().join("target"),
     );
+    // A Lyrik run gives its agents `exec` only under gVisor or Kata.
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
     let walk = data.join("lyrik/walks/sink-walk");
     std::fs::create_dir_all(&walk).unwrap();
     std::fs::write(
@@ -291,6 +297,9 @@ fn model_call_rows_name_the_walk_they_were_made_for() {
         tmp.path().join("data"),
         tmp.path().join("target"),
     );
+    // A Lyrik run gives its agents `exec` only under gVisor or Kata.
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
     let walk = data.join("lyrik/walks/sink-walk");
     std::fs::create_dir_all(&walk).unwrap();
     std::fs::write(
@@ -363,6 +372,9 @@ fn a_walks_round_limit_is_the_operators_setting() {
             tmp.path().join("data"),
             tmp.path().join("target"),
         );
+        // A Lyrik run gives its agents `exec` only under gVisor or Kata.
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
         let walk = data.join("lyrik/walks/sink-walk");
         std::fs::create_dir_all(&walk).unwrap();
         std::fs::write(

@@ -39,6 +39,9 @@ fn replay_completed(replay: Option<serde_json::Value>) -> serde_json::Value {
         tmp.path().join("data"),
         tmp.path().join("target"),
     );
+    // A Lyrik run gives its agents `exec` only under gVisor or Kata.
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
     let walk = data.join("lyrik/walks/sink-walk");
     std::fs::create_dir_all(&walk).unwrap();
     std::fs::write(

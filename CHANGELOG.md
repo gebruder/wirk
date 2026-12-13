@@ -10,6 +10,15 @@ tagged.
 
 ## [Unreleased]
 
+### Operator notes
+
+- A `wirken lyrik run` gives its agents `exec` only under sandbox `mode:
+  gvisor` or `kata`. Under `exec-only` (Docker's default runtime, runc),
+  `landlock` or `off`, a run's commands are refused and skipped, and no replay
+  or fix arm runs; set `mode` in `sandbox.json` to `gvisor` or `kata` for a run
+  that executes ([lyrik.md](docs/lyrik.md#the-exec-envelope),
+  `walk_exec_is_refused_under_exec_only`).
+
 ### Changed
 
 - `read_file` takes `offset` (the line to start at, from 1) and `limit` (the

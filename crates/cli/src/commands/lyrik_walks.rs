@@ -440,10 +440,33 @@ pub fn wrap_for_target(
     )
 }
 
-/// The tools a run's staged skills grant. `exec` only when the sandbox
-/// is on: with it off, an approved command (`cargo test` running the
-/// target's `build.rs`, say) would run on the host with the host's
-/// network.
+/// Why a `wirken lyrik run` gives its agents no `exec` under `mode`,
+/// or `None` when it gives it. A run's commands are built from the
+/// target: harnesses, proofs of concept and test suites that crash on
+/// purpose or do worse. They run only where a kernel of the sandbox's
+/// own stands between them and the host's: gVisor (`gvisor`) or Kata
+/// (`kata`). Docker's default runtime and Landlock run them on the
+/// host's kernel, and with the sandbox off on the host itself.
+pub fn exec_refusal(mode: wirken_agent::sandbox::SandboxMode) -> Option<&'static str> {
+    use wirken_agent::sandbox::SandboxMode;
+    match mode {
+        SandboxMode::GVisor | SandboxMode::Kata => None,
+        SandboxMode::Off => Some("the sandbox is off, so a command would run on the host"),
+        SandboxMode::ExecOnly => Some(
+            "the sandbox mode is exec-only, Docker's default runtime (runc), whose \
+             containers share the host's kernel; Lyrik runs exec only under gvisor or kata",
+        ),
+        SandboxMode::Landlock => Some(
+            "the sandbox mode is landlock, which runs a command on the host's kernel; \
+             Lyrik runs exec only under gvisor or kata",
+        ),
+    }
+}
+
+/// The tools a run's staged skills grant. `exec` only under a sandbox
+/// [`exec_refusal`] accepts: anywhere else an approved command (`cargo
+/// test` running the target's `build.rs`, say) would run on the host's
+/// kernel or on the host.
 pub fn run_tools(exec_available: bool) -> &'static str {
     if exec_available {
         "exec, read_file, write_file, list_files"
@@ -481,6 +504,10 @@ pub struct TargetProfile {
     /// The tool rounds a walk's turn gets in this run, when the
     /// operator set a number. `None` is the default.
     pub walk_tool_rounds: Option<usize>,
+    /// Why this run gives its agents no `exec` ([`exec_refusal`]), said
+    /// in the walk's text. `None` when it gives it, or when the run did
+    /// not say; the text then names the sandbox being off.
+    pub exec_refusal: Option<&'static str>,
 }
 
 /// What the place `exec` runs was found to have, asked once before the
@@ -541,6 +568,7 @@ impl TargetProfile {
             languages,
             sandbox: SandboxFacts::default(),
             walk_tool_rounds: None,
+            exec_refusal: None,
         }
     }
 
@@ -760,10 +788,13 @@ fn run_section(
     body: &str,
 ) -> String {
     let exec_lines = if !exec_available {
-        "- `exec` is not available in this run: the sandbox is off, so a command \
-         would run on the host. A call to it is refused: record the step as skipped \
-         and carry on."
-            .to_string()
+        format!(
+            "- `exec` is not available in this run: {}. A call to it is refused: record \
+             the step as skipped and carry on.",
+            profile
+                .exec_refusal
+                .unwrap_or("the sandbox is off, so a command would run on the host")
+        )
     } else {
         let commands = walk_commands(walk_name, profile);
         let interpreters = profile.harness_interpreters();
@@ -2304,6 +2335,44 @@ mod tests {
         let wrapped = wrap_with_wirken_frontmatter("sink-walk", "r1", None, true, src);
         assert!(wrapped.starts_with("---\nname: sink-walk"));
         assert!(wrapped.contains("# Just a body"));
+    }
+
+    /// A run's commands are built from the target, so they run only
+    /// where the sandbox has a kernel of its own: gVisor or Kata.
+    #[test]
+    fn lyrik_exec_runs_only_under_gvisor_or_kata() {
+        use wirken_agent::sandbox::SandboxMode;
+        assert_eq!(exec_refusal(SandboxMode::GVisor), None);
+        assert_eq!(exec_refusal(SandboxMode::Kata), None);
+        for (mode, says) in [
+            (SandboxMode::ExecOnly, "Docker's default runtime (runc)"),
+            (SandboxMode::Landlock, "landlock"),
+            (SandboxMode::Off, "the sandbox is off"),
+        ] {
+            let reason = exec_refusal(mode).unwrap_or_else(|| panic!("{mode:?} runs exec"));
+            assert!(reason.contains(says), "{mode:?}: {reason}");
+        }
+    }
+
+    /// A walk refused `exec` is told why, and its skill does not grant it.
+    #[test]
+    fn a_walk_is_told_why_exec_is_refused() {
+        let profile = TargetProfile {
+            exec_refusal: exec_refusal(wirken_agent::sandbox::SandboxMode::ExecOnly),
+            ..Default::default()
+        };
+        let text = wrap_for_target("sink-walk", "r1", None, false, &profile, "body\n");
+        assert!(
+            text.contains(
+                "- `exec` is not available in this run: the sandbox mode is exec-only, \
+                 Docker's default runtime (runc)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("allow: [read_file, write_file, list_files]"),
+            "{text}"
+        );
     }
 
     #[test]
