@@ -1083,6 +1083,85 @@ async fn tool_read_nonexistent() {
     assert!(result.output.contains("Error reading"));
 }
 
+/// A file over one page comes back in pages under the page size, each
+/// naming where the next starts, and the pages joined are the file.
+#[tokio::test]
+async fn tool_read_pages_a_large_file() {
+    let tmp = TempDir::new().unwrap();
+    let content: String = (1..=3000)
+        .map(|i| format!("line {i:05} {}\n", "x".repeat(80)))
+        .collect();
+    std::fs::write(tmp.path().join("big.c"), &content).unwrap();
+    let tools = ToolRegistry::new(tmp.path().to_path_buf(), ToolConfig::default()).unwrap();
+
+    let mut rebuilt = String::new();
+    let mut args = serde_json::json!({"path": "big.c"});
+    loop {
+        let r = tools.execute("read_file", &args.to_string()).await.unwrap();
+        assert!(r.success, "{}", r.output);
+        assert!(r.output.len() <= crate::read_page::READ_PAGE_BYTES);
+        let (header, body) = r.output.split_once('\n').unwrap();
+        assert!(
+            header.contains(&format!("of {} bytes", content.len())),
+            "{header}"
+        );
+        rebuilt.push_str(body);
+        match header.split_once("next page offset=") {
+            // Sent as a string, the way the walks sent it.
+            Some((_, n)) => args["offset"] = n.trim_end_matches(']').into(),
+            None => break,
+        }
+    }
+    assert_eq!(rebuilt, content);
+}
+
+#[tokio::test]
+async fn tool_read_offset_past_the_end_fails_and_names_the_size() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("s.txt"), "a\nb\n").unwrap();
+    let tools = ToolRegistry::new(tmp.path().to_path_buf(), ToolConfig::default()).unwrap();
+    let r = tools
+        .execute("read_file", r#"{"path":"s.txt","offset":3}"#)
+        .await
+        .unwrap();
+    assert!(!r.success);
+    assert_eq!(
+        r.output,
+        "offset 3 is past the end of s.txt: it has 2 lines, 4 bytes"
+    );
+}
+
+/// `offset` and `limit` change what part of a file is read, never which
+/// file: a path outside the workspace is refused with them as without.
+#[cfg(unix)]
+#[tokio::test]
+async fn tool_read_with_offset_keeps_path_confinement() {
+    let outer = TempDir::new().unwrap();
+    let ws = outer.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    std::fs::write(outer.path().join("secret.txt"), "s3cret\n").unwrap();
+    std::os::unix::fs::symlink(outer.path().join("secret.txt"), ws.join("link.txt")).unwrap();
+    let tools = ToolRegistry::new(ws, ToolConfig::default()).unwrap();
+    for path in ["../secret.txt", "link.txt", "/etc/hostname"] {
+        let args = serde_json::json!({"path": path, "offset": "1", "limit": "5"}).to_string();
+        let r = tools.execute("read_file", &args).await.unwrap();
+        assert!(!r.success, "{path} was read: {}", r.output);
+        assert!(!r.output.contains("s3cret"));
+    }
+}
+
+#[tokio::test]
+async fn tool_read_refuses_a_malformed_offset() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("s.txt"), "a\n").unwrap();
+    let tools = ToolRegistry::new(tmp.path().to_path_buf(), ToolConfig::default()).unwrap();
+    let err = tools
+        .execute("read_file", r#"{"path":"s.txt","offset":"-1"}"#)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("'offset'"), "{err}");
+}
+
 #[tokio::test]
 async fn tool_list_files() {
     let tmp = TempDir::new().unwrap();

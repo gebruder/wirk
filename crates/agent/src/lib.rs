@@ -34,6 +34,7 @@ pub mod persona;
 pub mod plan_auth;
 pub mod preset;
 pub mod rate_limit;
+pub mod read_page;
 pub mod recovery;
 pub mod runtime;
 pub mod sandbox;

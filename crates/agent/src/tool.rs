@@ -192,23 +192,7 @@ impl ToolRegistry {
             },
         );
 
-        tools.insert(
-            "read_file".into(),
-            ToolDef {
-                name: "read_file".into(),
-                description: "Read the contents of a file.".into(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Path to the file to read"
-                        }
-                    },
-                    "required": ["path"]
-                }),
-            },
-        );
+        tools.insert("read_file".into(), read_file_def());
 
         tools.insert(
             "write_file".into(),
@@ -1362,6 +1346,7 @@ impl ToolRegistry {
             .as_str()
             .ok_or_else(|| AgentError::Tool("missing 'path' argument".into()))?
             .to_string();
+        let request = crate::read_page::PageRequest::from_args(args).map_err(AgentError::Tool)?;
 
         let dir = self.workspace_dir.clone();
         let path_for_err = path_str.clone();
@@ -1370,18 +1355,18 @@ impl ToolRegistry {
             .map_err(|e| AgentError::Tool(format!("read_file join: {e}")))?;
 
         match result {
-            Ok(content) => {
-                let mut output = content;
-                if output.len() > 64_000 {
-                    output.truncate(64_000);
-                    output.push_str("\n... (truncated)");
-                }
-                Ok(ToolResult {
+            Ok(content) => match crate::read_page::page(&path_for_err, &content, request) {
+                Ok(output) => Ok(ToolResult {
                     output,
                     success: true,
                     sandbox: None,
-                })
-            }
+                }),
+                Err(output) => Ok(ToolResult {
+                    output,
+                    success: false,
+                    sandbox: None,
+                }),
+            },
             Err(e) => Ok(ToolResult {
                 output: format!("Error reading {path_for_err}: {e}"),
                 success: false,
@@ -2622,6 +2607,39 @@ fn resolve_exec_pattern(first: &str) -> String {
             .map(str::to_string)
             .unwrap_or_else(|| PIPELINE_SENTINEL.to_string()),
         Err(_) => PIPELINE_SENTINEL.to_string(),
+    }
+}
+
+/// The `read_file` definition the model is offered.
+pub fn read_file_def() -> ToolDef {
+    ToolDef {
+        name: "read_file".into(),
+        description: format!(
+            "Read a file. A file up to {} bytes comes back whole. A larger one comes back \
+             one page at a time: the page opens with a line naming the lines shown, the file's \
+             line count and size, and the offset of the next page. Pass that offset to read on.",
+            crate::read_page::READ_PAGE_BYTES
+        ),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file to read"
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Line to start at, counting from 1"
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Most lines to return; a page also stops at its size limit"
+                }
+            },
+            "required": ["path"]
+        }),
     }
 }
 
