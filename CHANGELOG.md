@@ -35,13 +35,14 @@ tagged.
   allocator expectation for it. A site the walk clears by a guard is
   cleared only when the runner can place the guard from its cited lines: set
   before the site, and tested on the path to the release or use by an `if`
-  that stops it; otherwise the runner stages a finding for the site. At a
+  that stops it. At a
   callback the paths come from the runner, from a call graph of the target's C
   files: one from each entry point to each release of what the site still
   holds, every one of which the guard must stop. Every other clearance cites
-  evidence from the site's function that the runner checks; a site with no
-  verdict, or a clearance that does not check, is left open. Its
-  findings go through the same gates; `findings.json` carries `lifetime_review`
+  evidence from the site's function that the runner checks. Each site ends
+  cleared, a finding of the walk's own, or unreviewed with the reason, listed
+  under `unreviewed_sites` and never a finding. Its findings go through the same
+  gates; `findings.json` carries `lifetime_review`
   ([lyrik.md](docs/lyrik.md#the-run-config-configjson), `lyrik_lifetime_review.rs`).
 - A Lyrik run scoped to files (`scope.include` entries that name files) tracks
   which lines of them each walk's `read_file` calls showed. A walk that ends with

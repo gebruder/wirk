@@ -220,10 +220,10 @@ fn a_run_without_scoped_c_files_has_no_lifetime_review() {
 }
 
 /// A site the review clears by a guard it does not place on the path is
-/// left open: the runner stages a finding for it, which the gates keep,
-/// and `findings.json` says why.
+/// unreviewed, with why: in its own section of `findings.json` and
+/// counted in the run summary, never a finding.
 #[test]
-fn a_site_cleared_by_a_guard_not_placed_on_the_path_is_left_open() {
+fn a_site_whose_guard_is_not_placed_is_unreviewed_and_no_finding_is_staged() {
     let line = |n: usize| SOURCE.lines().nth(n - 1).unwrap().trim().to_string();
     let verdict = call(
         "write_file",
@@ -264,27 +264,33 @@ fn a_site_cleared_by_a_guard_not_placed_on_the_path_is_left_open() {
     let verdicts = &ran.findings["lifetime_review"]["verdicts"];
     assert_eq!(verdicts["verdicts"], 1, "{verdicts}");
     let g = &verdicts["checks"][0];
-    assert_eq!(g["cleared"], false, "{g}");
+    assert_eq!(g["state"], "unreviewed", "{g}");
+    assert_eq!(g["reason"], "check_failed", "{g}");
     assert_eq!(g["basis"], "guard", "{g}");
     assert!(
-        g["open_because"].as_array().unwrap().iter().any(|w| w
+        g["detail"].as_array().unwrap().iter().any(|w| w
             .as_str()
             .unwrap()
             .contains("does not assign `in_callback`")),
         "{g}"
     );
-    let f = ran.findings["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["stable_id"] == "use_after_free::src/ev.c:7")
-        .unwrap_or_else(|| panic!("open site not kept: {}", ran.findings));
-    assert_eq!(f["dedup_sources"], serde_json::json!(["lifetime-review"]));
-    assert_eq!(f["citation_check"]["status"], "resolved", "{f}");
+    // Unreviewed is its own section, never a finding.
+    let unreviewed = ran.findings["unreviewed_sites"].as_array().unwrap();
+    assert_eq!(unreviewed.len(), 1, "{}", ran.findings);
+    assert_eq!(unreviewed[0]["line"], 7);
+    assert_eq!(unreviewed[0]["reason"], "check_failed");
     assert!(
-        ran.report.contains(
-            "0 sites cleared by a checked guard or evidence, 1 left open (1 findings staged)"
-        ),
+        ran.findings["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["location"]["line_start"] != 7),
+        "{}",
+        ran.findings
+    );
+    assert!(
+        ran.report
+            .contains("0 sites cleared, 0 findings, 1 unreviewed (check_failed 1)"),
         "{}",
         ran.report
     );
@@ -318,10 +324,21 @@ fn sites_past_one_batch_are_sent_in_a_later_turn_and_none_is_dropped() {
     );
     assert_eq!(review["sites_given"].as_array().unwrap().len(), 26);
     assert_eq!(review["sites_not_given"], 0);
-    assert_eq!(review["sites_unreviewed"], serde_json::json!([]));
+    // No verdicts were written: every site is unreviewed, none dropped.
+    assert_eq!(review["states"]["unreviewed"], 26, "{review}");
+    assert_eq!(
+        ran.findings["unreviewed_sites"].as_array().unwrap().len(),
+        26
+    );
     assert!(
+        ran.report.contains(
+            "lifetime review: 26 sites found; 2 of 2 batches sent (26 groups, 26 sites given)"
+        ),
+        "{}",
         ran.report
-            .contains("lifetime review: 26 sites found; 2 of 2 batches sent (26 groups, 26 sites given); every site found was given"),
+    );
+    assert!(
+        ran.report.contains("26 unreviewed (no_verdict 26)"),
         "{}",
         ran.report
     );

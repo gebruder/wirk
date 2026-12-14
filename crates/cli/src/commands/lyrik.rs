@@ -2388,10 +2388,18 @@ async fn dispatch_via_agent_runtime(
                 .flatten()
                 .flat_map(|g| g.sites.iter().cloned())
                 .collect();
+            let sent: std::collections::HashSet<(&str, usize)> =
+                given.iter().map(|s| (s.file.as_str(), s.line)).collect();
+            let not_sent: Vec<super::lyrik_lifetime::Site> = lifetime_sites
+                .iter()
+                .filter(|s| !sent.contains(&(s.file.as_str(), s.line)))
+                .cloned()
+                .collect();
             super::lyrik_lifetime::settle(
                 target,
                 &staging.join(super::lyrik_lifetime::LIFETIME_WALK),
                 &given,
+                &not_sent,
             )
         });
     // A staged finding that repeats a claim the ledger holds as
@@ -2483,7 +2491,28 @@ async fn dispatch_via_agent_runtime(
         );
         println!("{}", lifetime_batches_line(&record));
         if let Some(settled) = &lifetime_settled {
-            println!("{}", lifetime_guards_line(settled));
+            println!("{}", lifetime_states_line(settled));
+            // Sites no check settled, each with why: their own section,
+            // never findings.
+            let unreviewed: Vec<serde_json::Value> = settled
+                .checks
+                .iter()
+                .filter(|c| c.state == super::lyrik_lifetime::SiteState::Unreviewed)
+                .map(|c| {
+                    serde_json::json!({
+                        "file": c.file, "line": c.line, "kind": c.kind,
+                        "function": c.function, "reason": c.reason, "detail": c.detail,
+                    })
+                })
+                .collect();
+            audit.emit(
+                "lyrik.lifetime.unreviewed",
+                serde_json::json!({"sites": unreviewed.len(), "by_reason": settled.unreviewed_by_reason}),
+            )?;
+            extras.insert(
+                "unreviewed_sites".into(),
+                serde_json::Value::Array(unreviewed),
+            );
         }
         audit.emit("lyrik.lifetime.sites", record.clone())?;
         extras.insert("lifetime_review".into(), record);
@@ -4902,19 +4931,6 @@ fn lifetime_review_record(
         batches.iter().take(sent).flatten().collect();
     let given: Vec<&super::lyrik_lifetime::Site> =
         given_groups.iter().flat_map(|g| &g.sites).collect();
-    let reviewed: std::collections::HashSet<(&str, usize)> =
-        given.iter().map(|s| (s.file.as_str(), s.line)).collect();
-    // Every site found and not given to the walk, by name: in a batch
-    // never sent, or past the last batch.
-    let unreviewed: Vec<serde_json::Value> = sites
-        .iter()
-        .filter(|s| !reviewed.contains(&(s.file.as_str(), s.line)))
-        .map(|s| {
-            serde_json::json!({
-                "file": s.file, "line": s.line, "kind": s.kind, "function": s.function,
-            })
-        })
-        .collect();
     let mut record = serde_json::json!({
         "walk": super::lyrik_lifetime::LIFETIME_WALK,
         "sites_found": sites.len(),
@@ -4926,10 +4942,18 @@ fn lifetime_review_record(
         },
         "groups_given": given_groups.len(),
         "sites_given": given,
-        "sites_not_given": unreviewed.len(),
-        "sites_unreviewed": unreviewed,
+        "sites_not_given": sites.len().saturating_sub(given.len()),
     });
     if let (Some(settled), Some(obj)) = (settled, record.as_object_mut()) {
+        obj.insert(
+            "states".into(),
+            serde_json::json!({
+                "cleared": settled.cleared,
+                "finding": settled.findings,
+                "unreviewed": settled.unreviewed,
+                "unreviewed_by_reason": settled.unreviewed_by_reason,
+            }),
+        );
         obj.insert(
             "verdicts".into(),
             serde_json::to_value(settled).unwrap_or_default(),
@@ -4938,44 +4962,39 @@ fn lifetime_review_record(
     record
 }
 
-/// The line a run prints of what the lifetime walk was given: the
-/// batches sent, and each site it was not given, by file and line.
+/// The line a run prints of what the lifetime walk was given.
 fn lifetime_batches_line(record: &serde_json::Value) -> String {
-    let unreviewed: Vec<String> = record["sites_unreviewed"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|s| format!("{}:{}", s["file"].as_str().unwrap_or(""), s["line"]))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut line = format!(
+    format!(
         "lifetime review: {} sites found; {} of {} batches sent ({} groups, {} sites given)",
         record["sites_found"],
         record["batches"]["sent"],
         record["batches"]["total"],
         record["groups_given"],
         record["sites_given"].as_array().map_or(0, Vec::len),
-    );
-    if unreviewed.is_empty() {
-        line.push_str("; every site found was given");
-    } else {
-        line.push_str(&format!(
-            "; {} not reviewed: {}",
-            unreviewed.len(),
-            unreviewed.join(", ")
-        ));
-    }
-    line
+    )
 }
 
-/// The line a run prints of the lifetime walk's verdicts and what the
-/// runner made of them.
-fn lifetime_guards_line(s: &super::lyrik_lifetime::Settled) -> String {
+/// The line a run prints of each site's state: cleared, a finding of
+/// the walk's own, or unreviewed, counted by reason.
+fn lifetime_states_line(s: &super::lyrik_lifetime::Settled) -> String {
+    let reasons: Vec<String> = s
+        .unreviewed_by_reason
+        .iter()
+        .map(|(r, n)| format!("{r} {n}"))
+        .collect();
     format!(
-        "lifetime review: {} verdicts for {} sites, {} distinct reasons; {} sites cleared by a \
-         checked guard or evidence, {} left open ({} findings staged)",
-        s.verdicts, s.sites_answered, s.distinct_reasons, s.cleared, s.open, s.findings_staged
+        "lifetime review: {} verdicts, {} distinct reasons; {} sites cleared, {} findings, {} \
+         unreviewed{}",
+        s.verdicts,
+        s.distinct_reasons,
+        s.cleared,
+        s.findings,
+        s.unreviewed,
+        if reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", reasons.join(", "))
+        }
     )
 }
 

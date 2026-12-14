@@ -292,10 +292,7 @@ in the same function; after a call through a function
 pointer, the walk names where the called code re-enters. The runner checks each
 quote against its line and each chain against the code: the guard must be
 assigned, the `if` must sit on the path before it goes on, and its branch must
-leave the path or hold the rest of it. A guard it cannot place leaves the site
-open: the runner stages a finding for it in the walk's staging, unless the walk
-staged one there, and the finding goes through the gates like any other. So does
-a verdict that clears its site by a guard and does not parse.
+leave the path or hold the rest of it.
 
 Every other clearance is checked as well. A verdict that a site holds, by
 anything but a guard, carries `evidence`: chains of citations, each starting at
@@ -304,9 +301,18 @@ the code that makes the site hold (the matching release, the transfer of
 ownership, the reference-count step, the allocation whose lifetime covers the
 holder). The runner checks each quote against its line and each chain against
 the code, and at least one cited line must name something the site's own line
-names. Two sites may give the same reason only if each cites its own evidence. A
-site with no verdict, one that does not hold, or a clearance that does not check
-is left open, and a finding is staged for it as for an unplaced guard.
+names. Two sites may give the same reason only if each cites its own evidence.
+
+Every site the walk was sent ends in one of three states. It is **cleared** when
+its evidence or guard checks. It is a **finding** when the walk's own verdict
+says it does not hold; the walk stages that finding. It is **unreviewed** when no
+check settles it, with the reason: `no_verdict`, `not_sent` (its batch was never
+sent), `cannot_follow_call` (a cited chain goes through a macro or a call through
+a pointer, which the lexical call graph cannot follow), `too_many_reentry_paths`,
+`check_failed` (the clearance did not check) or `unreadable_verdict`. The runner
+stages no finding of its own. Unreviewed sites are listed in `findings.json`
+under `unreviewed_sites`, never among the findings, and the run's summary line
+counts them by reason.
 
 At a call through a function pointer the runner lists the paths itself. It reads
 every C file of the target into a call graph: each function and the calls its
@@ -1904,15 +1910,17 @@ change them:
   `sites_given` (`file`, `line`, `kind`, `callee`, `function`, and for a
   store `holder` and `sources`, for a container copy `shares`, and for a
   callback `reentry_paths`, the entry point of each listed path, and
-  `reentry_paths_unlisted`), `sites_not_given`, `sites_unreviewed` (`file`,
-  `line`, `kind`, `function` of each site found and not given) and `verdicts`:
-  `verdicts`,
+  `reentry_paths_unlisted`), `sites_not_given`, `states` (`cleared`,
+  `finding`, `unreviewed`, `unreviewed_by_reason`) and `verdicts`: `verdicts`,
   `sites_answered`, `verdicts_unreadable`, `verdicts_off_site`,
-  `distinct_reasons`, `cleared`, `open`, `findings_staged` and `checks`, one per
-  site given, each with `file`, `line`, `basis` (`guard`, `evidence`,
-  `no_verdict`, `not_holding`, `unreadable`), `guard`, `cleared`,
-  `open_because`, `paths_listed`, `paths_uncleared` and `finding_staged`. See lifetime review under
+  `distinct_reasons`, `cleared`, `findings`, `unreviewed`,
+  `unreviewed_by_reason` and `checks`, one per site, each with `file`, `line`,
+  `kind`, `function`, `state`, `reason`, `basis` (`guard` or `evidence`) and
+  `detail`. See lifetime review under
   [the run config](#the-run-config-configjson).
+- `unreviewed_sites`, a top-level array present with `lifetime_review`: each
+  site no check settled, with `file`, `line`, `kind`, `function`, `reason` and
+  `detail`. These are never findings.
 - `scope_coverage`, a top-level array present when the run is scoped to files,
   one entry per scoped file: `file`, `lines`, `lines_read_by_any_walk`,
   `unread_by_every_walk` (inclusive line ranges) and `walks`, each with `walk`,
