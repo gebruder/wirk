@@ -326,6 +326,29 @@ mod tests {
         assert!(b.is_empty());
     }
 
+    /// A provider's key goes only to the provider, as the provider: a
+    /// binding to the provider's origin does not let the key go to the
+    /// same host as an `http_request` or `exec` route destination.
+    #[test]
+    fn a_provider_grant_is_not_a_host_grant() {
+        let provider = Destination::Provider(ProviderGrant {
+            provider: "anthropic".into(),
+            origin: "https://api.anthropic.com".into(),
+        });
+        let mut b = Binding::default();
+        assert!(b.grant(provider.clone()));
+        assert!(b.permits(&provider));
+        for host in [
+            "api.anthropic.com",
+            "API.Anthropic.com",
+            "api.anthropic.com:443",
+        ] {
+            assert!(!b.permits(&Destination::Host(host.into())), "{host}");
+        }
+        let hosts = Binding::hosts(&["api.anthropic.com".to_string()]);
+        assert!(!hosts.permits(&provider));
+    }
+
     #[test]
     fn an_empty_binding_permits_nothing() {
         let b = Binding::default();

@@ -286,6 +286,75 @@ fn claim_data_dir(data_dir: &std::path::Path) -> Result<std::fs::File> {
 }
 
 #[cfg(test)]
+mod vault_resolver_tests {
+    use super::VaultCredentialResolver;
+    use std::sync::Arc;
+    use wirken_agent::http_tool::{CredentialError, CredentialResolver};
+    use wirken_vault::{
+        Binding, CredentialKind, CredentialStore, Destination, ProviderGrant, VaultSecret,
+    };
+
+    /// The resolver both `http_request` and an `exec` route read a
+    /// credential through never hands a provider's key to a request for
+    /// the provider's hostname, and does hand a host-bound one to its host.
+    #[test]
+    fn a_provider_key_is_never_resolved_for_its_providers_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keychain = wirken_vault::AgeFileKeychain::new(tmp.path(), "test-passphrase".into());
+        let store = CredentialStore::open(&tmp.path().join("vault.db"), &keychain).unwrap();
+        let put = |name: &str, destination: Destination| {
+            let mut binding = Binding::default();
+            binding.grant(destination);
+            store
+                .store_bound(
+                    name,
+                    "test",
+                    &VaultSecret::new(format!("{name}-value")),
+                    None,
+                    None,
+                    &binding,
+                    CredentialKind::Secret,
+                )
+                .unwrap();
+        };
+        put(
+            "anthropic-api-key",
+            Destination::Provider(ProviderGrant {
+                provider: "anthropic".into(),
+                origin: "https://api.anthropic.com".into(),
+            }),
+        );
+        put("github-token", Destination::Host("api.github.com".into()));
+        let resolver = VaultCredentialResolver {
+            store: std::sync::Mutex::new(store),
+            leak: Arc::new(wirken_gateway::leak::LeakMatcher::new()),
+        };
+
+        for host in ["api.anthropic.com", "API.ANTHROPIC.COM"] {
+            assert!(
+                matches!(
+                    resolver.resolve("anthropic-api-key", host),
+                    Err(CredentialError::HostNotPermitted { .. })
+                ),
+                "the provider key resolved for {host}"
+            );
+        }
+        assert_eq!(
+            resolver
+                .resolve("github-token", "api.github.com")
+                .unwrap()
+                .expose(),
+            "github-token-value"
+        );
+        assert_eq!(
+            resolver.providers("anthropic-api-key").unwrap(),
+            ["anthropic"]
+        );
+        assert!(resolver.providers("github-token").unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod endpoint_start_tests {
     use super::unusable_endpoint;
     use wirken_agent::llm::LlmConfig;
