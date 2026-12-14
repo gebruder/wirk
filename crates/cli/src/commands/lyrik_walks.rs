@@ -525,6 +525,12 @@ pub struct TargetProfile {
     /// The lifetime review's batches of sites: the first is in the
     /// walk's text, each further one is sent in a later turn.
     pub lifetime_batches: Vec<Vec<super::lyrik_lifetime::Group>>,
+    /// The functions the target's macros generate, read from the
+    /// compiler's preprocessor ([`super::lyrik_lifetime::GenFn`]).
+    pub lifetime_generated: std::collections::HashMap<String, super::lyrik_lifetime::GenFn>,
+    /// Per scoped C file: whether the preprocessor could run on it, and
+    /// why not.
+    pub lifetime_preprocessed: Vec<serde_json::Value>,
 }
 
 /// What the place `exec` runs was found to have, asked once before the
@@ -589,6 +595,8 @@ impl TargetProfile {
             scoped_files: Vec::new(),
             lifetime_skill: None,
             lifetime_batches: Vec::new(),
+            lifetime_generated: Default::default(),
+            lifetime_preprocessed: Vec::new(),
         }
     }
 

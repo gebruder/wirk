@@ -41,7 +41,10 @@ tagged.
   holds, every one of which the guard must stop. Every other clearance cites
   evidence from the site's function that the runner checks. Each site ends
   cleared, a finding of the walk's own, or unreviewed with the reason, listed
-  under `unreviewed_sites` and never a finding. Its findings go through the same
+  under `unreviewed_sites` and never a finding. Evidence chains and the
+  re-entry call graph follow the target's function-like macros, and the
+  functions its token-pasting macros generate where the compiler's preprocessor
+  can run in the exec sandbox. Its findings go through the same
   gates; `findings.json` carries `lifetime_review`
   ([lyrik.md](docs/lyrik.md#the-run-config-configjson), `lyrik_lifetime_review.rs`).
 - A Lyrik run scoped to files (`scope.include` entries that name files) tracks

@@ -303,12 +303,28 @@ holder). The runner checks each quote against its line and each chain against
 the code, and at least one cited line must name something the site's own line
 names. Two sites may give the same reason only if each cites its own evidence.
 
+A chain's links follow the target's own macros. The runner reads every
+function-like `#define` in the target's C sources, headers and header templates
+(`.h.in`), and a call to one counts as a call to what its body calls, through
+further macros. A link from a line that calls a macro may go to a function its
+body reaches or to a line of its definition. A macro that builds names by token
+pasting generates functions only the compiler's preprocessor shows: when the
+target has such macros and exec runs under `gvisor` or `kata`, the runner runs
+`cc -E` in the exec sandbox on each scoped C file that holds a site, with the
+workspace read-only. Where the target's build configuration lets the
+preprocessor run (no header its build generates is missing), the functions it
+shows a macro generating are followed too. `lifetime_review.preprocessor`
+records, per file, whether it ran and why not. A call to a name the target
+neither defines nor builds, such as a library function, is an ordinary external
+call: a link through it that does not hold fails the check.
+
 Every site the walk was sent ends in one of three states. It is **cleared** when
 its evidence or guard checks. It is a **finding** when the walk's own verdict
 says it does not hold; the walk stages that finding. It is **unreviewed** when no
 check settles it, with the reason: `no_verdict`, `not_sent` (its batch was never
-sent), `cannot_follow_call` (a cited chain goes through a macro or a call through
-a pointer, which the lexical call graph cannot follow), `too_many_reentry_paths`,
+sent), `cannot_follow_call` (a cited link that does not hold goes through a call
+through a pointer, or through a name one of the target's macros builds by token
+pasting that the preprocessor did not resolve), `too_many_reentry_paths`,
 `check_failed` (the clearance did not check) or `unreadable_verdict`. The runner
 stages no finding of its own.
 
@@ -1926,7 +1942,8 @@ change them:
   `distinct_reasons`, `cleared`, `findings`, `unreviewed`,
   `unreviewed_by_reason` and `checks`, one per site, each with `file`, `line`,
   `kind`, `function`, `state`, `reason`, `basis` (`guard` or `evidence`) and
-  `detail`. See lifetime review under
+  `detail`; and, when the preprocessor was run, `preprocessor` (`files`, each
+  with `file`, `preprocessed` and `reason`, and `generated_functions`). See lifetime review under
   [the run config](#the-run-config-configjson).
 - `unreviewed_sites`, a top-level array present with `lifetime_review`: each
   site no check settled, with `file`, `line`, `kind`, `function`, `reason` and

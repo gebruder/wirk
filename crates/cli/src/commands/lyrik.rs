@@ -131,6 +131,85 @@ async fn probe_exec_sandbox(
     }
 }
 
+/// Run the compiler's preprocessor in the exec sandbox on each C file
+/// that holds a lifetime site, with the workspace read-only and only
+/// `staging` (the lifetime walk's staging directory) writable for its
+/// output, and read off the functions the target's macros generate. A
+/// file the preprocessor cannot take as the tree stands (a header its
+/// build would generate is missing, no compiler) is noted and skipped.
+async fn preprocess_for_lifetime(
+    sandbox: &wirken_agent::sandbox::SandboxConfig,
+    target: &Path,
+    staging: &Path,
+    sites: &[super::lyrik_lifetime::Site],
+) -> (
+    std::collections::HashMap<String, super::lyrik_lifetime::GenFn>,
+    Vec<serde_json::Value>,
+) {
+    let mut generated = std::collections::HashMap::new();
+    let mut notes = Vec::new();
+    let mut files: Vec<&str> = sites.iter().map(|s| s.file.as_str()).collect();
+    files.sort();
+    files.dedup();
+    let out_dir = staging.join("preprocessed");
+    let Ok(rel) = out_dir.strip_prefix(target).map(Path::to_path_buf) else {
+        return (generated, notes);
+    };
+    if std::fs::create_dir_all(&out_dir).is_err() {
+        return (generated, notes);
+    }
+    let config = wirken_agent::sandbox::SandboxConfig {
+        workspace_scope: Some(wirken_agent::sandbox::WorkspaceScope {
+            writable: vec![rel.clone()],
+            masked: Vec::new(),
+        }),
+        ..sandbox.clone()
+    };
+    let Ok(docker) = wirken_agent::sandbox::DockerSandbox::new(config) else {
+        return (generated, notes);
+    };
+    let mut read_line = |f: &str, l: usize| {
+        std::fs::read_to_string(target.join(f))
+            .ok()
+            .and_then(|t| t.lines().nth(l.saturating_sub(1)).map(str::to_string))
+    };
+    for (k, file) in files.iter().enumerate() {
+        let dir = Path::new(file)
+            .parent()
+            .map(|d| d.to_string_lossy().to_string())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| ".".to_string());
+        let out = format!("{}/{k}.i", rel.display());
+        let command = format!(
+            "cd /workspace && cc -E -I . -I include -I {dir} {file} > {out} 2> {out}.err; \
+             echo preprocessed=$?; head -c 300 {out}.err"
+        );
+        let result = docker.exec(&command, target, None).await;
+        let (ok, reason) = match &result {
+            Ok(r) if r.output.contains("preprocessed=0") => (true, String::new()),
+            Ok(r) => (
+                false,
+                r.output
+                    .lines()
+                    .find(|l| !l.starts_with("preprocessed="))
+                    .unwrap_or("the preprocessor failed")
+                    .trim()
+                    .to_string(),
+            ),
+            Err(e) => (false, e.to_string()),
+        };
+        if ok && let Ok(text) = std::fs::read_to_string(target.join(&out)) {
+            generated.extend(super::lyrik_lifetime::generated_from_preprocessed(
+                &text,
+                &mut read_line,
+            ));
+        }
+        let _ = std::fs::remove_file(target.join(&out));
+        notes.push(serde_json::json!({"file": file, "preprocessed": ok, "reason": reason}));
+    }
+    (generated, notes)
+}
+
 /// The skills a Lyrik agent attaches: the run's staged Lyrik copy and,
 /// when walks are selected, the staged walks. Nothing from the shared
 /// skills directory: a shared skill's permissions would widen the run's
@@ -1974,6 +2053,31 @@ async fn dispatch_via_agent_runtime(
                 "brace_expansion": target_profile.sandbox.brace_expansion,
             }),
         )?;
+        // Functions the target's macros generate by token pasting are
+        // known only to the compiler's preprocessor: run it on each
+        // scoped C file, where the target's build configuration lets it.
+        if wc
+            .walks
+            .iter()
+            .any(|w| w == super::lyrik_lifetime::LIFETIME_WALK)
+            && super::lyrik_lifetime::has_pasting_macros(target)
+        {
+            let (generated, notes) = preprocess_for_lifetime(
+                &sandbox,
+                target,
+                &run_dir
+                    .join("staging")
+                    .join(super::lyrik_lifetime::LIFETIME_WALK),
+                &lifetime_sites,
+            )
+            .await;
+            audit.emit(
+                "lyrik.lifetime.preprocessed",
+                serde_json::json!({"files": notes, "generated": generated.len()}),
+            )?;
+            target_profile.lifetime_preprocessed = notes;
+            target_profile.lifetime_generated = generated;
+        }
     }
     // What earlier runs established about this target. A bench run
     // neither reads nor writes it: bench runs are independent.
@@ -2393,11 +2497,12 @@ async fn dispatch_via_agent_runtime(
                 .filter(|s| !sent.contains(&(s.file.as_str(), s.line)))
                 .cloned()
                 .collect();
-            super::lyrik_lifetime::settle(
+            super::lyrik_lifetime::settle_with(
                 target,
                 &staging.join(super::lyrik_lifetime::LIFETIME_WALK),
                 &given,
                 &not_sent,
+                &target_profile.lifetime_generated,
             )
         });
     // A staged finding that repeats a claim the ledger holds as
@@ -2481,12 +2586,23 @@ async fn dispatch_via_agent_runtime(
     }
     let mut extras = extras.clone();
     if !lifetime_sites.is_empty() {
-        let record = lifetime_review_record(
+        let mut record = lifetime_review_record(
             &lifetime_batches,
             lifetime_sent,
             &lifetime_sites,
             lifetime_settled.as_ref(),
         );
+        if !target_profile.lifetime_preprocessed.is_empty()
+            && let Some(obj) = record.as_object_mut()
+        {
+            obj.insert(
+                "preprocessor".into(),
+                serde_json::json!({
+                    "files": target_profile.lifetime_preprocessed,
+                    "generated_functions": target_profile.lifetime_generated.len(),
+                }),
+            );
+        }
         println!("{}", lifetime_batches_line(&record));
         if let Some(settled) = &lifetime_settled {
             println!("{}", lifetime_states_line(settled));
@@ -5434,6 +5550,7 @@ async fn dispatch_walks_concurrent(
                     .join(format!(".lyrik/state/runs/{run_id}/staging"))
                     .join(super::lyrik_lifetime::LIFETIME_WALK),
                 profile.lifetime_batches.clone(),
+                profile.lifetime_generated.clone(),
             )
         });
 

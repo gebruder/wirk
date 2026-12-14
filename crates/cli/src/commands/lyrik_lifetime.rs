@@ -1539,6 +1539,36 @@ impl CallGraph {
         for (i, d) in defs.iter().enumerate() {
             by_name.entry(d.name.clone()).or_default().push(i);
         }
+        // A call to a function-like macro is a call to what its body
+        // calls, through further macros, on the same line.
+        let macros = scan_macros(target);
+        let expand = |name: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            let mut todo = vec![(name.to_string(), 0usize)];
+            while let Some((n, depth)) = todo.pop() {
+                if !seen.insert(n.clone()) || depth > 8 {
+                    continue;
+                }
+                if by_name.contains_key(&n) {
+                    if depth > 0 {
+                        out.push(n);
+                    }
+                } else if let Some(d) = macros.defs.get(&n) {
+                    todo.extend(d.callees.iter().map(|c| (c.clone(), depth + 1)));
+                }
+            }
+            out
+        };
+        for d in &mut defs {
+            let mut more = Vec::new();
+            for (line, callee) in &d.calls {
+                if !by_name.contains_key(callee) {
+                    more.extend(expand(callee).into_iter().map(|c| (*line, c)));
+                }
+            }
+            d.calls.extend(more);
+        }
         let mut declared: HashSet<String> = HashSet::new();
         for h in files_named(&target.join("include"), ".h", GRAPH_FILES) {
             if let Ok(t) = std::fs::read_to_string(&h) {
@@ -2041,6 +2071,283 @@ pub struct Verdict {
     pub evidence: Vec<Vec<Cite>>,
 }
 
+/// A piece of a name a macro builds by token pasting: written text, or
+/// a parameter, which can be any identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Piece {
+    Lit(String),
+    Any,
+}
+
+/// A function-like macro the target defines.
+#[derive(Debug, Clone)]
+struct MacroDef {
+    file: String,
+    /// Its `#define` line and its last continued line.
+    start: usize,
+    end: usize,
+    /// The names its body calls, its parameters excepted.
+    callees: Vec<String>,
+    /// The names its body builds by pasting and then calls or defines.
+    pasted: Vec<Vec<Piece>>,
+}
+
+/// The function-like macros a target defines, by name.
+#[derive(Debug, Default, Clone)]
+struct Macros {
+    defs: HashMap<String, MacroDef>,
+}
+
+/// Whether `name` is one a pasted `template` builds.
+fn template_matches(template: &[Piece], name: &str) -> bool {
+    match template.split_first() {
+        None => name.is_empty(),
+        Some((Piece::Lit(l), rest)) => name
+            .strip_prefix(l.as_str())
+            .is_some_and(|r| template_matches(rest, r)),
+        Some((Piece::Any, rest)) => (1..=name.len()).any(|k| {
+            name.get(..k)
+                .is_some_and(|h| h.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                && name.get(k..).is_some_and(|r| template_matches(rest, r))
+        }),
+    }
+}
+
+/// The function-like macros `text` (the file `path`) defines. A
+/// definition continued with backslashes is read whole.
+fn macros_in(path: &str, text: &str) -> Vec<(String, MacroDef)> {
+    let masked = mask(text);
+    let lines: Vec<&str> = masked.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let start = i;
+        let mut def = lines[i].to_string();
+        while def.trim_end().ends_with('\\') && i + 1 < lines.len() {
+            def = format!("{} {}", def.trim_end().trim_end_matches('\\'), lines[i + 1]);
+            i += 1;
+        }
+        let end = i;
+        i += 1;
+        let Some(rest) = def.trim_start().strip_prefix('#') else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix("define") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        // Function-like: the parameter list opens right after the name.
+        let Some(after) = rest.get(name.len()..).filter(|a| a.starts_with('(')) else {
+            continue;
+        };
+        let Some(close) = after.find(')') else {
+            continue;
+        };
+        let params: Vec<String> = after
+            .get(1..close)
+            .unwrap_or_default()
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let body = after.get(close + 1..).unwrap_or_default();
+        let callees: Vec<String> = calls(body)
+            .into_iter()
+            .filter(|(c, _, before)| {
+                !params.contains(c)
+                    && !before.trim_end().ends_with("##")
+                    && !NOT_A_TYPE.contains(&c.as_str())
+            })
+            .map(|(c, _, _)| c)
+            .collect();
+        // Names built by pasting: `a ## p ## b`, followed by `(`.
+        let mut pasted = Vec::new();
+        let toks: Vec<&str> = body.split("##").collect();
+        if toks.len() > 1 {
+            let mut k = 0;
+            while k + 1 < toks.len() {
+                let left: String = toks[k]
+                    .trim_end()
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let mut pieces = Vec::new();
+                let piece = |t: &str| {
+                    if params.iter().any(|p| p == t) {
+                        Piece::Any
+                    } else {
+                        Piece::Lit(t.to_string())
+                    }
+                };
+                if !left.is_empty() {
+                    pieces.push(piece(&left));
+                }
+                let mut j = k + 1;
+                let called;
+                loop {
+                    let t = toks[j].trim_start();
+                    let word: String = t
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !word.is_empty() {
+                        pieces.push(piece(&word));
+                    }
+                    let tail = t.get(word.len()..).unwrap_or_default().trim_start();
+                    if j + 1 < toks.len() && tail.is_empty() {
+                        j += 1;
+                        continue;
+                    }
+                    called = tail.starts_with('(');
+                    break;
+                }
+                if called && !pieces.is_empty() {
+                    pasted.push(pieces);
+                }
+                k = j;
+            }
+        }
+        out.push((
+            name,
+            MacroDef {
+                file: path.to_string(),
+                start: start + 1,
+                end: end + 1,
+                callees,
+                pasted,
+            },
+        ));
+    }
+    out
+}
+
+/// Every function-like macro the target defines, from its C sources,
+/// headers and header templates (`.h.in`).
+fn scan_macros(target: &Path) -> Macros {
+    let mut m = Macros::default();
+    for suffix in [".h", ".c", ".h.in"] {
+        for p in files_named(target, suffix, GRAPH_FILES) {
+            if std::fs::metadata(&p).map_or(true, |md| md.len() > GRAPH_FILE_BYTES) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let rel = p
+                .strip_prefix(target)
+                .map(|r| r.to_string_lossy().to_string())
+                .unwrap_or_default();
+            for (name, def) in macros_in(&rel, &text) {
+                m.defs.entry(name).or_insert(def);
+            }
+        }
+    }
+    m
+}
+
+/// A function the target's macros generate, read from the compiler's
+/// preprocessed output: what it calls, and where the macro that made it
+/// is invoked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenFn {
+    pub callees: Vec<String>,
+    pub file: String,
+    pub line: usize,
+}
+
+/// The functions macros generate in preprocessed output (`cc -E`, with
+/// its `# line "file"` markers): each function whose origin line in a
+/// target file does not name it, with its callees and that origin.
+/// `files` are the target's files, relative; paths in the markers are
+/// taken relative to `/workspace` or as written.
+pub fn generated_from_preprocessed(
+    text: &str,
+    read_line: &mut dyn FnMut(&str, usize) -> Option<String>,
+) -> HashMap<String, GenFn> {
+    // Where each output line came from.
+    let mut origin: Vec<Option<(String, usize)>> = Vec::new();
+    let mut cur: Option<(String, usize)> = None;
+    let mut body = String::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("# ").or_else(|| t.strip_prefix("#line "))
+            && let Some((num, after)) = rest.split_once(' ')
+            && let Ok(n) = num.parse::<usize>()
+            && let Some(file) = after
+                .trim()
+                .strip_prefix('"')
+                .and_then(|a| a.split('"').next())
+        {
+            let file = file
+                .trim_start_matches("/workspace/")
+                .trim_start_matches("./");
+            cur = Some((file.to_string(), n));
+            origin.push(None);
+            body.push('\n');
+            continue;
+        }
+        origin.push(cur.clone());
+        if let Some((_, n)) = cur.as_mut() {
+            *n += 1;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    let masked = mask(&body);
+    let mlines: Vec<&str> = masked.lines().collect();
+    let mut out = HashMap::new();
+    for f in functions(&masked) {
+        let Some(Some((file, line))) = origin.get(f.start.saturating_sub(1)) else {
+            continue;
+        };
+        if file.starts_with('<') || file.starts_with('/') {
+            continue;
+        }
+        let names_it = read_line(file, *line).is_some_and(|l| has_ident(&l, &f.name));
+        if names_it {
+            continue;
+        }
+        let callees: Vec<String> = mlines
+            .get(f.body.saturating_sub(1)..f.end.min(mlines.len()))
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|l| calls(l))
+            .filter(|(c, member, _)| !member && *c != f.name)
+            .map(|(c, _, _)| c)
+            .collect();
+        out.insert(
+            f.name.clone(),
+            GenFn {
+                callees,
+                file: file.clone(),
+                line: *line,
+            },
+        );
+    }
+    out
+}
+
+/// What the names a line calls resolve to.
+#[derive(Debug, Default)]
+struct Resolved {
+    /// Functions the target defines that the calls reach, through
+    /// macros and generated functions.
+    functions: HashSet<String>,
+    /// The definitions of the macros, and the invocations of generated
+    /// functions, the calls go through: (file, first line, last line).
+    spans: Vec<(String, usize, usize)>,
+    /// Names a macro of the target builds that could not be resolved.
+    unresolved: Vec<String>,
+}
+
 /// One C file of the target, read for checking citations.
 struct Source {
     lines: Vec<String>,
@@ -2054,6 +2361,10 @@ struct Sources<'a> {
     files: HashMap<String, Option<Source>>,
     /// The name of every function defined in the target's C files.
     defined: Option<HashSet<String>>,
+    /// The function-like macros the target defines.
+    macros: Option<Macros>,
+    /// The functions its macros generate, from the preprocessor.
+    generated: HashMap<String, GenFn>,
 }
 
 impl<'a> Sources<'a> {
@@ -2062,7 +2373,78 @@ impl<'a> Sources<'a> {
             target,
             files: HashMap::new(),
             defined: None,
+            macros: None,
+            generated: HashMap::new(),
         }
+    }
+
+    /// [`Self::new`], with the functions the target's macros generate.
+    fn with_generated(target: &'a Path, generated: &HashMap<String, GenFn>) -> Self {
+        let mut s = Self::new(target);
+        s.generated = generated.clone();
+        s
+    }
+
+    fn macros(&mut self) -> &Macros {
+        let target = self.target;
+        self.macros.get_or_insert_with(|| scan_macros(target))
+    }
+
+    /// What the names `line` calls resolve to: a function the target
+    /// defines; a function-like macro, whose body's calls are resolved
+    /// in turn; a function the preprocessor showed a macro generating;
+    /// a name a macro builds by pasting that the preprocessor did not
+    /// show, unresolved; anything else, an external call.
+    fn resolve(&mut self, line: &str) -> Resolved {
+        let mut r = Resolved::default();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut todo: Vec<(String, usize)> = calls(line)
+            .into_iter()
+            .filter(|(_, member, _)| !member)
+            .map(|(c, _, _)| (c, 0))
+            .collect();
+        while let Some((name, depth)) = todo.pop() {
+            if !seen.insert(name.clone()) || depth > 8 {
+                continue;
+            }
+            if let Some(g) = self.generated.get(&name).cloned() {
+                r.spans.push((g.file.clone(), g.line, g.line));
+                todo.extend(g.callees.into_iter().map(|c| (c, depth + 1)));
+                continue;
+            }
+            if self.is_defined(&name) {
+                r.functions.insert(name);
+                continue;
+            }
+            if let Some(def) = self.macros().defs.get(&name).cloned() {
+                r.spans.push((def.file.clone(), def.start, def.end));
+                todo.extend(def.callees.into_iter().map(|c| (c, depth + 1)));
+                if !def.pasted.is_empty() && depth == 0 {
+                    // The macro builds names by pasting: what it calls
+                    // through them is known only to the preprocessor.
+                    r.unresolved.push(name);
+                }
+                continue;
+            }
+            let built = self
+                .macros()
+                .defs
+                .values()
+                .any(|d| d.pasted.iter().any(|t| template_matches(t, &name)));
+            if built {
+                r.unresolved.push(name);
+            }
+        }
+        r
+    }
+
+    /// The macro definition `c` lies in, if it lies in one.
+    fn macro_span_of(&mut self, c: &Cite) -> Option<(usize, usize)> {
+        self.macros()
+            .defs
+            .values()
+            .find(|d| d.file == c.file && d.start <= c.line && c.line <= d.end)
+            .map(|d| (d.start, d.end))
     }
 
     /// Whether a function named `name` is defined in the target.
@@ -2141,20 +2523,28 @@ impl<'a> Sources<'a> {
 
     /// Whether the chain may go from `a` to `b`: `b` later in the same
     /// function, or in a function the line `a` calls.
-    fn links(&mut self, a: &Cite, b: &Cite) -> bool {
-        let Some(fb) = self.function_of(b) else {
-            return false;
-        };
-        if a.file == b.file
-            && self
-                .function_of(a)
-                .is_some_and(|fa| fa == fb && b.line > a.line)
-        {
-            return true;
+    /// Whether the chain may go from `a` to `b`, and what `a`'s line
+    /// calls resolved to: `b` later in the same function or the same
+    /// macro definition, in a function the line's calls reach through
+    /// the target's functions and macros, or in the definition of a
+    /// macro they go through.
+    fn link(&mut self, a: &Cite, b: &Cite) -> (bool, Resolved) {
+        let fb = self.function_of(b);
+        if a.file == b.file && b.line > a.line {
+            let same_fn = fb.is_some() && self.function_of(a) == fb;
+            let same_macro =
+                self.macro_span_of(a).is_some() && self.macro_span_of(a) == self.macro_span_of(b);
+            if same_fn || same_macro {
+                return (true, Resolved::default());
+            }
         }
-        calls(&self.masked_line(a))
-            .iter()
-            .any(|(callee, _, _)| *callee == fb.name)
+        let line = self.masked_line(a);
+        let r = self.resolve(&line);
+        let reached = fb.as_ref().is_some_and(|f| r.functions.contains(&f.name))
+            || r.spans
+                .iter()
+                .any(|(f, s, e)| *f == b.file && *s <= b.line && b.line <= *e);
+        (reached, r)
     }
 
     /// The masked text of `c`'s function from `c`'s line to its end.
@@ -2271,18 +2661,22 @@ fn if_branch(text: &str) -> Option<(usize, usize, bool)> {
 fn broken_links(sources: &mut Sources, list: &str, cites: &[Cite], skip: usize) -> Vec<String> {
     let mut out = Vec::new();
     for (i, w) in cites.windows(2).enumerate() {
-        if i < skip || sources.links(&w[0], &w[1]) {
+        if i < skip {
             continue;
         }
-        // A link through a macro, a call through a pointer, or to a line
-        // in no function is one the lexical graph cannot follow: the
-        // check cannot run, which is not the walk's error.
+        let (linked, resolved) = sources.link(&w[0], &w[1]);
+        if linked {
+            continue;
+        }
+        // Only a call through a pointer, or a name a macro of the
+        // target builds that could not be resolved, is one the lexical
+        // graph cannot follow: the check cannot run. A call to a name
+        // the target does not define (a library function) is an
+        // ordinary external call, and a link through it that does not
+        // hold is the walk's error.
         let calls_on = calls(&sources.masked_line(&w[0]));
-        let opaque = sources.function_of(&w[1]).is_none()
-            || calls_on.iter().any(|(_, member, _)| *member)
-            || calls_on
-                .iter()
-                .any(|(callee, _, _)| !sources.is_defined(callee));
+        let opaque =
+            calls_on.iter().any(|(_, member, _)| *member) || !resolved.unresolved.is_empty();
         if opaque {
             out.push(format!(
                 "{CANNOT_FOLLOW} from {}:{} to {}:{} (`{list}`)",
@@ -2748,6 +3142,16 @@ fn read_verdict(v: serde_json::Value) -> Option<(Verdict, Option<String>)> {
     }
 }
 
+/// Whether the target defines a function-like macro that builds names
+/// by token pasting, whose generated functions only the preprocessor
+/// shows.
+pub fn has_pasting_macros(target: &Path) -> bool {
+    scan_macros(target)
+        .defs
+        .values()
+        .any(|d| !d.pasted.is_empty())
+}
+
 /// What one check of a site's verdict came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Eval {
@@ -2820,8 +3224,13 @@ pub fn read_verdicts(staging: &Path, sites: &[Site]) -> Read {
 
 /// Check every site's verdict. A reason two clearances share counts
 /// against the second only when it also cites the same evidence.
-fn evaluate_all(target: &Path, sites: &[Site], read: &Read) -> Vec<Eval> {
-    let mut sources = Sources::new(target);
+fn evaluate_all(
+    target: &Path,
+    sites: &[Site],
+    read: &Read,
+    generated: &HashMap<String, GenFn>,
+) -> Vec<Eval> {
+    let mut sources = Sources::with_generated(target, generated);
     let mut shared: HashMap<(String, Vec<Line>), Line> = HashMap::new();
     sites
         .iter()
@@ -2917,9 +3326,22 @@ fn evaluate(
 /// when the walk's verdict says it does not hold, unreviewed otherwise,
 /// with the reason. `not_sent` are the sites of batches never sent,
 /// unreviewed. The runner stages no finding of its own.
+#[cfg(test)]
 pub fn settle(target: &Path, staging: &Path, sites: &[Site], not_sent: &[Site]) -> Settled {
+    settle_with(target, staging, sites, not_sent, &HashMap::new())
+}
+
+/// [`settle`], with the functions the target's macros generate, read
+/// from the preprocessor ([`generated_from_preprocessed`]).
+pub fn settle_with(
+    target: &Path,
+    staging: &Path,
+    sites: &[Site],
+    not_sent: &[Site],
+    generated: &HashMap<String, GenFn>,
+) -> Settled {
     let read = read_verdicts(staging, sites);
-    let evals = evaluate_all(target, sites, &read);
+    let evals = evaluate_all(target, sites, &read, generated);
     let mut settled = Settled {
         verdicts: read.verdicts,
         sites_answered: read.by_site.len(),
@@ -2992,11 +3414,18 @@ pub struct FollowUps {
     sent: usize,
     checked: bool,
     queue: std::collections::VecDeque<String>,
+    generated: HashMap<String, GenFn>,
 }
 
 impl FollowUps {
-    pub fn new(target: &Path, staging: &Path, batches: Vec<Vec<Group>>) -> Self {
+    pub fn new(
+        target: &Path,
+        staging: &Path,
+        batches: Vec<Vec<Group>>,
+        generated: HashMap<String, GenFn>,
+    ) -> Self {
         FollowUps {
+            generated,
             target: target.to_path_buf(),
             staging: staging.to_path_buf(),
             sent: usize::from(!batches.is_empty()),
@@ -3029,7 +3458,7 @@ impl FollowUps {
             .flat_map(|g| g.sites.iter().cloned())
             .collect();
         let read = read_verdicts(&self.staging, &sites);
-        let evals = evaluate_all(&self.target, &sites, &read);
+        let evals = evaluate_all(&self.target, &sites, &read, &self.generated);
         let staged = staged_locations(&self.staging);
         let mut sources = Sources::new(&self.target);
         let mut again = Vec::new();
@@ -4144,52 +4573,106 @@ static void forget(struct conn *l)
         assert!(!t.path().join("staging/findings").exists());
     }
 
-    /// A link through a call the lexical call graph cannot follow (here a
-    /// macro) is a check the harness cannot run: unreviewed, with that
-    /// reason, not a failed clearance.
-    #[test]
-    fn evidence_through_a_macro_leaves_the_site_unreviewed_for_that_reason() {
-        let src = "\
+    const MACROS: &str = "\
 #define DROP(p) release(p)
-static void release(struct req *r) { }
+#define MAKE_FREE(t) static void t##_free(struct t *x) { release(x); }
+static void release(struct req *r)
+{
+  r->n = 0;
+}
 static void keep(struct conn *l, struct req *r)
 {
   l->r = r;
   DROP(l->r);
+  req_free(l->r);
+  free(l->q);
 }
 ";
+
+    /// Settle line 9 of `MACROS` with `evidence`, the preprocessor
+    /// having shown `generated`.
+    fn settle_macros(evidence: serde_json::Value, generated: &HashMap<String, GenFn>) -> SiteCheck {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("m.c"), src).unwrap();
-        std::fs::write(
-            tmp.path().join("mac.h"),
-            "int other(void)\n{\n  return 0;\n}\n",
-        )
-        .unwrap();
-        let site = sites_in("m.c", src)
+        std::fs::write(tmp.path().join("m.c"), MACROS).unwrap();
+        let site = sites_in("m.c", MACROS)
             .into_iter()
-            .find(|s| s.line == 5)
+            .find(|s| s.line == 9)
             .unwrap();
         let staging = tmp.path().join("staging");
         std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
-        let cite =
-            |f: &str, l: usize, q: &str| serde_json::json!({"file": f, "line": l, "quote": q});
         std::fs::write(
             staging.join(VERDICTS_DIR).join("site-001.json"),
             serde_json::json!({
-                "file": "m.c", "line": 5, "holds": true, "guarantee": "ownership",
-                "why": "released through the macro",
-                "evidence": [[cite("m.c", 6, "DROP(l->r);"), cite("mac.h", 3, "return 0;")]],
+                "file": "m.c", "line": 9, "holds": true, "guarantee": "ownership",
+                "why": "released before the holder goes", "evidence": [evidence],
             })
             .to_string(),
         )
         .unwrap();
-        let s = settle(tmp.path(), &staging, std::slice::from_ref(&site), &[]);
-        let c = &s.checks[0];
+        settle_with(
+            tmp.path(),
+            &staging,
+            std::slice::from_ref(&site),
+            &[],
+            generated,
+        )
+        .checks
+        .remove(0)
+    }
+
+    fn m(line: usize) -> serde_json::Value {
+        serde_json::json!({
+            "file": "m.c", "line": line,
+            "quote": MACROS.lines().nth(line - 1).unwrap().trim(),
+        })
+    }
+
+    /// A function-like macro the target defines is followed through its
+    /// body: to the function it calls, or to its own definition. A wrong
+    /// link through a library call fails the check; only a name a macro
+    /// builds by pasting, which the preprocessor has not shown, cannot be
+    /// followed. Once the preprocessor shows what generates it, it can.
+    #[test]
+    fn links_go_through_the_target_s_macros() {
+        let none = HashMap::new();
+        let c = settle_macros(serde_json::json!([m(10), m(5)]), &none);
+        assert_eq!(c.state, SiteState::Cleared, "{c:?}");
+        let c = settle_macros(serde_json::json!([m(10), m(1)]), &none);
+        assert_eq!(c.state, SiteState::Cleared, "{c:?}");
+
+        let c = settle_macros(serde_json::json!([m(12), m(5)]), &none);
+        assert_eq!(c.reason, Some(unreviewed::CHECK_FAILED), "{c:?}");
+
+        let c = settle_macros(serde_json::json!([m(11), m(5)]), &none);
+        assert_eq!(c.reason, Some(unreviewed::CANNOT_FOLLOW), "{c:?}");
+
+        // `cc -E` output: the macro's invocation on line 2 of a header
+        // generates the function.
+        std::fs::write(std::env::temp_dir().join("unused"), "").ok();
+        let pre = "\
+# 1 \"m.c\"
+static void release(struct req *r)
+{
+  r->n = 0;
+}
+# 2 \"m.c\"
+static void req_free(struct req *x) { release(x); }
+";
+        let generated = generated_from_preprocessed(pre, &mut |f, l| {
+            (f == "m.c").then(|| MACROS.lines().nth(l - 1).unwrap_or_default().to_string())
+        });
         assert_eq!(
-            (c.state, c.reason),
-            (SiteState::Unreviewed, Some(unreviewed::CANNOT_FOLLOW)),
-            "{c:?}"
+            generated.get("req_free"),
+            Some(&GenFn {
+                callees: vec!["release".to_string()],
+                file: "m.c".into(),
+                line: 2,
+            }),
+            "{generated:?}"
         );
+        assert!(!generated.contains_key("release"));
+        let c = settle_macros(serde_json::json!([m(11), m(5)]), &generated);
+        assert_eq!(c.state, SiteState::Cleared, "{c:?}");
     }
 
     /// After the walk's batches, it is shown each check that did not
@@ -4215,7 +4698,7 @@ static void keep(struct conn *l, struct req *r)
             holds(3, "forget clears it", serde_json::json!([held_cite(12)])).to_string(),
         )
         .unwrap();
-        let mut f = FollowUps::new(tmp.path(), &staging, batches);
+        let mut f = FollowUps::new(tmp.path(), &staging, batches, HashMap::new());
         let again = f.next_turn().unwrap();
         assert!(
             again.starts_with("Lifetime review, second answers."),
@@ -4248,7 +4731,7 @@ static void keep(struct conn *l, struct req *r)
                 lines: HELD.lines().count(),
             }],
         );
-        let mut f = FollowUps::new(tmp.path(), &staging, batch(groups).0);
+        let mut f = FollowUps::new(tmp.path(), &staging, batch(groups).0, HashMap::new());
         let again = f.next_turn().unwrap();
         assert!(again.contains("`h.c:4`"), "{again}");
         assert!(again.contains("no finding is staged"), "{again}");
