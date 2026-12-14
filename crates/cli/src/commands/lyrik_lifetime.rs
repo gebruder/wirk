@@ -210,70 +210,133 @@ struct Function {
 
 /// Each function definition in masked text. A definition is a `{` at
 /// depth zero whose header ends in `)`. Preprocessor lines are not part
-/// of any header.
+/// of any header. Braces count in one branch of each conditional only,
+/// the first (or the `#else` of an `#if 0`): two branches that each open
+/// a brace, as `#ifdef A` `else {` `#else` `else if(b) {` `#endif` does,
+/// would otherwise leave the depth one too high for the rest of the file.
 fn functions(masked: &str) -> Vec<Function> {
-    let code: String = masked
-        .lines()
-        .map(|l| {
-            if l.trim_start().starts_with('#') {
-                " ".repeat(l.len())
-            } else {
-                l.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    /// One open conditional: the depth at its `#if`, the depth its live
+    /// branch ended at, and whether the branch being read is live.
+    struct Cond {
+        depth_at_if: usize,
+        live_end: Option<usize>,
+        live: bool,
+        had_live: bool,
+    }
+    let mut conds: Vec<Cond> = Vec::new();
+    let mut continued = false;
     let mut out = Vec::new();
     let mut depth = 0usize;
-    let mut line = 1usize;
     let mut header = String::new();
     let mut header_start: Option<usize> = None;
     let mut current: Option<(String, usize, usize)> = None;
-    for c in code.chars() {
-        match c {
-            '\n' => {
-                line += 1;
-                if depth == 0 {
-                    header.push(' ');
-                }
-            }
-            '{' => {
-                if depth == 0 {
-                    let h = header.trim_end();
-                    if h.ends_with(')')
-                        && let Some(name) = header_name(h)
-                    {
-                        current = Some((name, header_start.unwrap_or(line), line));
-                    }
-                }
-                depth += 1;
-            }
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    if let Some((name, start, body)) = current.take() {
-                        out.push(Function {
-                            name,
-                            start,
-                            body,
-                            end: line,
+    for (idx, text) in masked.split('\n').enumerate() {
+        let line = idx + 1;
+        let trimmed = text.trim_start();
+        // A directive, and the lines a trailing backslash continues it on.
+        if continued || trimmed.starts_with('#') {
+            if !continued {
+                let word: String = trimmed
+                    .trim_start_matches('#')
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .collect();
+                let rest = trimmed
+                    .trim_start_matches('#')
+                    .trim_start()
+                    .get(word.len()..)
+                    .unwrap_or_default()
+                    .trim();
+                match word.as_str() {
+                    "if" | "ifdef" | "ifndef" => {
+                        let dead = word == "if"
+                            && matches!(
+                                rest.trim_start_matches('(').trim_end_matches(')').trim(),
+                                "0"
+                            );
+                        conds.push(Cond {
+                            depth_at_if: depth,
+                            live_end: None,
+                            live: !dead,
+                            had_live: !dead,
                         });
                     }
+                    "elif" | "else" => {
+                        if let Some(c) = conds.last_mut() {
+                            if c.live {
+                                c.live_end = Some(depth);
+                            }
+                            depth = c.depth_at_if;
+                            // The first branch that is not dead code is the
+                            // one whose braces count.
+                            c.live = !c.had_live;
+                            c.had_live = true;
+                        }
+                    }
+                    "endif" => {
+                        if let Some(mut c) = conds.pop() {
+                            if c.live {
+                                c.live_end = Some(depth);
+                            }
+                            depth = c.live_end.unwrap_or(c.depth_at_if);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continued = text.trim_end().ends_with('\\');
+            if depth == 0 {
+                header.push(' ');
+            }
+            continue;
+        }
+        if conds.iter().any(|c| !c.live) {
+            continue;
+        }
+        for c in text.chars() {
+            match c {
+                '{' => {
+                    if depth == 0 {
+                        let h = header.trim_end();
+                        if h.ends_with(')')
+                            && let Some(name) = header_name(h)
+                        {
+                            current = Some((name, header_start.unwrap_or(line), line));
+                        }
+                    }
+                    depth += 1;
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        if let Some((name, start, body)) = current.take() {
+                            out.push(Function {
+                                name,
+                                start,
+                                body,
+                                end: line,
+                            });
+                        }
+                        header.clear();
+                        header_start = None;
+                    }
+                }
+                ';' if depth == 0 => {
                     header.clear();
                     header_start = None;
                 }
-            }
-            ';' if depth == 0 => {
-                header.clear();
-                header_start = None;
-            }
-            _ if depth == 0 => {
-                if !c.is_whitespace() && header_start.is_none() {
-                    header_start = Some(line);
+                _ if depth == 0 => {
+                    if !c.is_whitespace() && header_start.is_none() {
+                        header_start = Some(line);
+                    }
+                    header.push(c);
                 }
-                header.push(c);
+                _ => {}
             }
-            _ => {}
+        }
+        if depth == 0 {
+            header.push(' ');
         }
     }
     out
@@ -1422,9 +1485,10 @@ impl CallGraph {
                 .strip_prefix(target)
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let code = blank_preprocessor(&mask(&text));
+            let masked = mask(&text);
+            let code = blank_preprocessor(&masked);
             let lines: Vec<&str> = code.lines().collect();
-            for f in functions(&code) {
+            for f in functions(&masked) {
                 let header = lines
                     .get(f.start.saturating_sub(1)..f.body.min(lines.len()))
                     .unwrap_or_default()
@@ -1923,10 +1987,11 @@ impl<'a> Sources<'a> {
                 .then(|| std::fs::read_to_string(self.target.join(file)).ok())
                 .flatten()
                 .map(|text| {
-                    let masked = blank_preprocessor(&mask(&text));
+                    let raw = mask(&text);
+                    let masked = blank_preprocessor(&raw);
                     Source {
                         lines: text.lines().map(str::to_string).collect(),
-                        funcs: functions(&masked),
+                        funcs: functions(&raw),
                         masked: masked.lines().map(str::to_string).collect(),
                     }
                 });
@@ -3418,5 +3483,65 @@ static void update(struct mod *m, struct entry *e)
         let g = settle_one(&tmp, &site, verdict(vec![remove, pause]));
         assert!(g.placed, "{g:?}");
         assert!(g.finding_staged.is_none());
+    }
+
+    /// Shaped like a source whose conditional branches each open a
+    /// brace (`#ifdef A` `else {` `#elif B` `else if(c) {` `#endif`),
+    /// with a multi-line macro and an `#if 0` block, and functions after
+    /// them.
+    const BRANCHED: &str = "\
+#define LOCK(m) do { \\
+    lock(m); \\
+  } while(0)
+
+static void zone(struct conn *conn, const char *z)
+{
+  if(!z)
+    conn->scope = 0;
+#ifdef HAVE_NAMETOINDEX
+  else {
+#elif defined(OTHER)
+  else if(lookup) {
+#endif
+    conn->scope = 1;
+  }
+}
+
+#if 0
+static void dead(void) {
+#else
+static void alive(struct conn *conn)
+{
+#endif
+  conn->scope = 2;
+}
+
+static void later(struct child *child, struct parent *parent)
+{
+  child->set.parent = parent;
+}
+";
+
+    /// Every function is found, the ones after the branches included,
+    /// so a store late in such a file is a site.
+    #[test]
+    fn functions_after_conditional_branches_that_each_open_a_brace_are_found() {
+        let funcs = functions(&mask(BRANCHED));
+        let got: Vec<(&str, usize, usize)> = funcs
+            .iter()
+            .map(|f| (f.name.as_str(), f.start, f.end))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("zone", 5, 16), ("alive", 21, 25), ("later", 27, 30)],
+            "{got:?}"
+        );
+        let sites = sites_in("b.c", BRANCHED);
+        let store = sites
+            .iter()
+            .find(|s| s.line == 29)
+            .unwrap_or_else(|| panic!("{sites:#?}"));
+        assert_eq!(store.holder.as_deref(), Some("child->set.parent"));
+        assert_eq!(store.function.as_deref(), Some("later"));
     }
 }
