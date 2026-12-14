@@ -244,16 +244,24 @@ where an object's lifetime is at stake. There are four kinds:
 - a free or release;
 - an insert into a cache, hash, table, list or other structure that outlives
   the call;
-- an allocation from a pool or arena whose result is stored into a member, an
-  element or a dereferenced pointer.
+- a store of a pointer, or of a shallow copy of a container that holds
+  pointers, into a field, an element or a pointee, from storage the holder does
+  not own: another object, a pool passed in, the request, the stack.
+
+A store is found by its effect, not by the function called. The left side is a
+field, element or pointee, not a variable of the function's own frame. The value
+is a pointer by the declarations (the file's own, its parameters and locals, and
+the headers it includes with `#include "..."`, found in the target) or by its
+shape (an address, or a pool allocator's result). It comes from an object other
+than the holder's root. A field the declarations make a scalar is not a site.
 
 It groups the sites by enclosing function, at most 24 groups, callbacks first,
-then inserts, pool allocations and releases. The run gets one more walk,
+then inserts, stores and releases. The run gets one more walk,
 `lifetime-review`, whose text the runner writes, in place of an installed walk.
 For each group the text carries the function's code with line numbers, each site
 and its kind, and the documented expectation for that kind: the CWE entries
 (CWE-415, CWE-416, CWE-672, CWE-825), the CERT C rules (MEM30-C, MEM31-C,
-DCL30-C), and for pools the allocator's own rule, such as the Apache Portable
+DCL30-C), and for stores the allocator's own rule, such as the Apache Portable
 Runtime's, that pool memory lives exactly as long as its pool.
 
 The walk is asked, site by site, whether the code shows the expectation holding
@@ -1837,8 +1845,8 @@ change them:
   `ceiling_reached` for a walk stopped at any of the run's ceilings.
 - `lifetime_review`, a top-level object present when the run's scoped C files
   have lifetime sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
-  `sites_given` (`file`, `line`, `kind`, `callee`, `function`) and
-  `sites_not_given`. See lifetime review under
+  `sites_given` (`file`, `line`, `kind`, `callee`, `function`, and for a
+  store `holder` and `sources`) and `sites_not_given`. See lifetime review under
   [the run config](#the-run-config-configjson).
 - `scope_coverage`, a top-level array present when the run is scoped to files,
   one entry per scoped file: `file`, `lines`, `lines_read_by_any_walk`,

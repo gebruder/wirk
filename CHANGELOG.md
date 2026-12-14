@@ -23,8 +23,10 @@ tagged.
 
 - A per-walk Lyrik run whose scoped files include C source gets a
   `lifetime-review` walk the runner writes: each callback, release,
-  long-lived insert and pool allocation stored into a holder, with its code and
-  the CWE, CERT C and allocator expectation for it. Its findings go through the
+  long-lived insert, and store of a pointer or shallow copy into a holder from
+  storage it does not own (found by effect, with declarations read from the
+  file and the headers it includes), with its code and the CWE, CERT C and
+  allocator expectation for it. Its findings go through the
   same gates; `findings.json` carries `lifetime_review`
   ([lyrik.md](docs/lyrik.md#the-run-config-configjson), `lyrik_lifetime_review.rs`).
 - A Lyrik run scoped to files (`scope.include` entries that name files) tracks
