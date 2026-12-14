@@ -33,6 +33,15 @@ pub const RULESET_URL: &str =
 /// the ruleset pin move in lockstep with the binary.
 pub const RULESET_BYTES: &[u8] = include_bytes!("lyrik_semgrep_rules.yml");
 
+/// The source URL of the `pqc` class's ruleset, stamped on the
+/// dispatch row of a run that sets `pqc.enabled`.
+pub const PQC_RULESET_URL: &str = "https://github.com/gebruder/wirken/blob/main/crates/cli/src/commands/lyrik_semgrep_pqc_rules.yml";
+
+/// The `pqc` class's ruleset, passed beside [`RULESET_BYTES`] only on a
+/// run that sets `pqc.enabled`, so every other run scans with the base
+/// ruleset alone.
+pub const PQC_RULESET_BYTES: &[u8] = include_bytes!("lyrik_semgrep_pqc_rules.yml");
+
 /// Parsed `scanner:` block from `.lyrik/config.json`. Absent or
 /// `semgrep.enabled = false` skips dispatch entirely (default).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,7 +158,7 @@ fn semgrep_env(cmd: &mut Command) -> &mut Command {
 /// - stdout is not the Semgrep JSON shape → `Unavailable
 ///   { reason: "parse_failed" }`.
 /// - Otherwise → `Dispatched` with the parsed seeds.
-pub fn dispatch_semgrep(target: &Path, ruleset_path: &Path) -> DispatchOutcome {
+pub fn dispatch_semgrep(target: &Path, rulesets: &[PathBuf]) -> DispatchOutcome {
     let version_out = match semgrep().arg("--version").output() {
         Ok(o) => o,
         Err(e) => {
@@ -172,9 +181,11 @@ pub fn dispatch_semgrep(target: &Path, ruleset_path: &Path) -> DispatchOutcome {
         };
     }
 
-    let scan = match semgrep()
-        .arg("--config")
-        .arg(ruleset_path)
+    let mut cmd = semgrep();
+    for ruleset in rulesets {
+        cmd.arg("--config").arg(ruleset);
+    }
+    let scan = match cmd
         .arg("--json")
         .arg("--quiet")
         .arg("--metrics=off")
@@ -223,8 +234,17 @@ pub fn dispatch_semgrep(target: &Path, ruleset_path: &Path) -> DispatchOutcome {
 /// Hex-encoded sha-256 of [`RULESET_BYTES`]. Computed each call;
 /// callers cache when needed (single-shot per run today).
 pub fn ruleset_sha_hex() -> String {
+    sha_hex(RULESET_BYTES)
+}
+
+/// Hex-encoded sha-256 of [`PQC_RULESET_BYTES`].
+pub fn pqc_ruleset_sha_hex() -> String {
+    sha_hex(PQC_RULESET_BYTES)
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(RULESET_BYTES);
+    hasher.update(bytes);
     let digest = hasher.finalize();
     let mut s = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -242,6 +262,15 @@ pub fn write_bundled_ruleset(run_dir: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     std::fs::write(&path, RULESET_BYTES).with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}
+
+/// Materialise the `pqc` ruleset beside the base one.
+pub fn write_pqc_ruleset(run_dir: &Path) -> Result<PathBuf> {
+    let path = run_dir.join("semgrep-pqc-ruleset.yml");
+    std::fs::create_dir_all(run_dir).with_context(|| format!("create {}", run_dir.display()))?;
+    std::fs::write(&path, PQC_RULESET_BYTES)
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(path)
 }
 
@@ -340,7 +369,7 @@ fn parse_semgrep_json(stdout: &[u8], target: &Path) -> Result<Vec<Seed>> {
 /// The rule ids the bundled rulesets declare.
 fn bundled_rule_ids() -> Vec<String> {
     let mut ids = Vec::new();
-    for bytes in [RULESET_BYTES] {
+    for bytes in [RULESET_BYTES, PQC_RULESET_BYTES] {
         for line in String::from_utf8_lossy(bytes).lines() {
             if let Some(id) = line.trim_start().strip_prefix("- id: ") {
                 ids.push(id.trim().to_string());
@@ -574,7 +603,7 @@ mod tests {
         // cleanly without panicking when the binary is missing.
         let tmp = tempdir().unwrap();
         let rs = write_bundled_ruleset(tmp.path()).unwrap();
-        let outcome = dispatch_semgrep(tmp.path(), &rs);
+        let outcome = dispatch_semgrep(tmp.path(), &[rs]);
         match outcome {
             DispatchOutcome::Unavailable { .. } | DispatchOutcome::Dispatched { .. } => {}
         }

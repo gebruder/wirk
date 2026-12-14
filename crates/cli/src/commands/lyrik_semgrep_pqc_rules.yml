@@ -1,0 +1,384 @@
+# Lyrik Semgrep ruleset for the `pqc` class.
+#
+# Pinned content, embedded in the binary. A run that sets
+# `pqc.enabled` passes it to the pinned Semgrep beside the base
+# ruleset; the runner stamps its sha-256 on the
+# lyrik.scanner.dispatched row as `pqc_ruleset_sha`.
+#
+# Each rule raises a candidate location for classical public-key
+# cryptography that Shor's algorithm breaks. A seed is a candidate,
+# not a finding: the walks rule on it. Rules that name a curve are
+# split by the NSA advisory PP-26-4956 inventory list (curves other
+# than P-384 or P-521 for ECDH or ECDSA, EdDSA, DSA, deprecated DH
+# groups, pairing-based cryptography), so a listed use and a
+# P-384 or P-521 use never share a rule. The split is a ranking, not a
+# claim that any curve is broken or weaker.
+#
+# Key, certificate, keystore and .env files are excluded from every
+# rule: a run never reads them. So are test paths, as the upstream scanner
+# leaves them out by default.
+#
+# Patterns adapted from scripts/pqc_scan.py of the quantum-safe agent
+# skill, https://github.com/DrCintas/quantum-safe, commit bd93c57:
+#
+# Copyright (c) 2026 dr_cintas
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+rules:
+  # ---------------- key transport and key exchange ----------------
+  - id: lyrik.pqc.rsa-encryption
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: RSA encryption or key wrapping. Data recorded today is exposed
+      once a quantum computer exists. Rank by modulus: under 3072 bits is on
+      the advisory's list.
+    patterns:
+      - pattern-regex: (?i)(?:publicEncrypt|privateDecrypt|EncryptOAEP|DecryptOAEP|EncryptPKCS1v15|DecryptPKCS1v15|padding\.OAEP|PKCS1_OAEP|PKCS1_v1_5|\bRSA-OAEP(?:-\d+)?\b|\bRSA1_5\b|RSA/ECB/|RSA/NONE/|RSAEncryptionPadding|RSA_public_encrypt|RSA_private_decrypt|openssl_public_encrypt|openssl_private_decrypt|\bOaep::new|Pkcs1v15Encrypt|\bpublic_encrypt\b|\bprivate_decrypt\b|RSAES_OAEP_SHA_(?:1|256)|RSA_DECRYPT_OAEP\w*|RSA_OAEP_\d+)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|sntrup761|x-?wing|ml-?dsa|slh-?dsa).*$
+    paths: &nokeys
+      exclude:
+        - "*.pem"
+        - "*.key"
+        - "*.crt"
+        - "*.cer"
+        - "*.der"
+        - "*.csr"
+        - "*.p8"
+        - "*.p12"
+        - "*.pfx"
+        - "*.jks"
+        - "*.keystore"
+        - "*.ppk"
+        - "*.pub"
+        - "*.asc"
+        - "*.gpg"
+        - "id_rsa*"
+        - "id_dsa*"
+        - "id_ecdsa*"
+        - "id_ed25519*"
+        - ".env"
+        - ".env.*"
+        - "*.env"
+        - "test/"
+        - "tests/"
+        - "testdata/"
+        - "__tests__/"
+        - "spec/"
+        - "fixtures/"
+        - "*_test.go"
+        - "*_test.py"
+        - "test_*.py"
+        - "*.test.*"
+        - "*.spec.*"
+
+  - id: lyrik.pqc.pgp-encrypt
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: OpenPGP public-key encryption, to an RSA or elliptic-curve key
+      unless the key is post-quantum.
+    patterns:
+      - pattern-regex: (?i)(?:\bgpg2?\s+[^\n]*(?:--encrypt\b|\s-e\b|--recipient\b)|openpgp\.encrypt\b|\bpgp\.encrypt\b|gpg\.encrypt\b)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|mlkem).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.kex-curve-listed
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: key agreement on X25519, X448 or P-256, curves the advisory lists
+      (other than P-384 or P-521 for ECDH). Outside a hybrid, recorded traffic
+      is exposed once a quantum computer exists.
+    patterns:
+      - pattern-regex: (?i)(?:\bX25519\b|\bX448\b|x25519_dalek|\bcurve25519\b|crypto_box(?:_seal|_easy|_open)?\b|crypto_scalarmult|\bSealedBox\b|sealed_?box|nacl\.public|nacl/box|\bnacl\.box\b|tweetnacl.*\bbox\b|sodium_crypto_box|RbNaCl::Box|ecdh\.(?:P256|X25519)\b|X25519PrivateKey|X25519PublicKey|X448PrivateKey|EVP_PKEY_X(?:25519|448)|createECDH\(\s*["'](?:prime256v1|secp256r1|secp256k1)["'])
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|mlkem|sntrup761|x-?wing|ssl_?ciphers|cipher_?suites?|cipherString|_WITH_|-CHACHA20|ssl_ecdh_curve|ecdhCurve|ecdh_curves?|CurvePreferences|namedGroups|NamedGroups|set1_(?:curves|groups)|kx_groups|ssl_groups|^\s*Groups\s*=|KexAlgorithms|kex_algorithms).*$
+    paths:
+      exclude:
+        - "*.pem"
+        - "*.key"
+        - "*.crt"
+        - "*.cer"
+        - "*.der"
+        - "*.csr"
+        - "*.p8"
+        - "*.p12"
+        - "*.pfx"
+        - "*.jks"
+        - "*.keystore"
+        - "*.ppk"
+        - "*.pub"
+        - "*.asc"
+        - "*.gpg"
+        - "id_rsa*"
+        - "id_dsa*"
+        - "id_ecdsa*"
+        - "id_ed25519*"
+        - ".env"
+        - ".env.*"
+        - "*.env"
+        - "test/"
+        - "tests/"
+        - "testdata/"
+        - "__tests__/"
+        - "spec/"
+        - "fixtures/"
+        - "*_test.go"
+        - "*_test.py"
+        - "test_*.py"
+        - "*.test.*"
+        - "*.spec.*"
+        - "Cargo.toml"
+        - "package.json"
+        - "requirements*.txt"
+        - "pyproject.toml"
+        - "go.mod"
+        - "Gemfile"
+        - "composer.json"
+
+  - id: lyrik.pqc.kex-curve-p384-p521
+    languages: [regex]
+    severity: INFO
+    message: >-
+      pqc: key agreement on P-384 or P-521. Not on the advisory's list, and as
+      exposed to Shor's algorithm as any curve outside a hybrid.
+    patterns:
+      - pattern-regex: (?i)(?:ecdh\.P(?:384|521)\b|createECDH\(\s*["'](?:secp384r1|secp521r1)["']|ECDH_P(?:384|521)\b)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|mlkem).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.kex-curve-unstated
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: elliptic-curve key agreement; the curve is not on this line. Read
+      where it is chosen: P-384 and P-521 rank below the curves the advisory
+      lists.
+    patterns:
+      - pattern-regex: (?:(?-i:\bECDHE?\b)|ECDH-ES|createECDH|ECDiffieHellman|KeyAgreement\.getInstance|\bECIES\b|\bXDH\b|ring::agreement|ECDH_compute_key|\bec\.ECDH\b|DHKEM|KEY_AGREEMENT)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|mlkem|sntrup761|x-?wing|X25519|X448|curve25519|P-?256|P-?384|P-?521|secp\d+[rk]1|prime256v1|ssl_?ciphers|cipher_?suites?|cipherString|_WITH_|-CHACHA20|-AES\d).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.dh-group-under-minimum
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: finite-field Diffie-Hellman group under a 3072-bit modulus, or an
+      RFC 5114 group (IKE groups 22 to 24). The advisory lists deprecated DH
+      groups, and its CNSA 1.0 table sets a 3072-bit minimum.
+    patterns:
+      - pattern-regex: (?i)(?:\bffdhe2048\b|diffie-hellman-group1-sha1|diffie-hellman-group14-sha(?:1|256)\b|\bmodp(?:768|1024|1536|2048)\b|\bmodp(?:1024s160|2048s224|2048s256)\b|\bdh(?:1024|2048)\b)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|mlkem|sntrup761).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.dh-group-minimum-met
+    languages: [regex]
+    severity: INFO
+    message: >-
+      pqc: finite-field Diffie-Hellman group of 3072 bits or more. Not on the
+      advisory's list, and exposed to Shor's algorithm outside a hybrid.
+    patterns:
+      - pattern-regex: (?i)(?:\bffdhe(?:3072|4096|6144|8192)\b|diffie-hellman-group1[5-8]-sha512\b|\bmodp(?:3072|4096|6144|8192)\b)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|mlkem|sntrup761).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.dh-unstated
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: finite-field Diffie-Hellman; the group is not on this line. Under
+      3072 bits ranks with the advisory's list.
+    patterns:
+      - pattern-regex: (?:\bdiffieHellman\b|createDiffieHellman|(?-i:\bDHE\b)|EVP_PKEY_DH\b|DH_compute_key|DH_generate_key|\bdh\.generate_parameters\b|diffie-hellman-group-exchange-sha\d+)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|mlkem|sntrup761|ffdhe\d+|modp\d+|ssl_?ciphers|cipher_?suites?|cipherString|_WITH_|-AES\d|-CHACHA20).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.tls-groups-pinned
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: TLS group or curve list set without a hybrid ML-KEM group. An
+      explicit list overrides a post-quantum default.
+    patterns:
+      - pattern-regex: (?i)(?:ssl_ecdh_curve|\becdhCurve\b|\becdh_curves?\b|set_ecdh_curve|CurvePreferences|curvePreferences|jdk\.tls\.namedGroups|setNamedGroups|SSL_CTX_set1_(?:curves|groups)(?:_list)?|ssl-default-(?:bind|server)-curves|SSLOpenSSLConfCmd\s+(?:Groups|Curves)|\bkx_groups\b|ssl-ecdh-curve|\bset_groups\b|DEFAULT_ECDH_CURVE|\bssl_groups\b|(?-i:^\s*Groups\s*=\s*[\w:-]*(?:X25519|X448|P-\d{3}|secp|prime|ffdhe)))
+      - pattern-not-regex: (?im)^.*(?:mlkem|\bauto\b).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.ssh-kex-pinned
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: SSH KexAlgorithms set without a post-quantum hybrid method.
+    patterns:
+      - pattern-regex: (?i)\bKexAlgorithms\b|\bkex_algorithms\b
+      - pattern-not-regex: (?im)^.*(?:mlkem|sntrup).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.godebug-pq-off
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: GODEBUG turns off Go's hybrid ML-KEM key exchange.
+    pattern-regex: tls(?:secp)?mlkem\s*=\s*0|tlskyber\s*=\s*0
+    paths: *nokeys
+
+  - id: lyrik.pqc.kms-key-spec-listed
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: cloud KMS asymmetric key on RSA 2048 or a curve the advisory lists.
+    pattern-regex: (?i)(?:customer_master_key_spec|key_spec|KeySpec|keySpec|algorithm)\s*[=:]\s*["']?(?:RSA_2048|RSA_(?:SIGN|DECRYPT)_\w*2048\w*|ECC_NIST_P256|ECC_SECG_P256K1|EC_SIGN_(?:P256|SECP256K1)\w*)
+    paths: *nokeys
+
+  - id: lyrik.pqc.kms-key-spec-p384-rsa3072
+    languages: [regex]
+    severity: INFO
+    message: >-
+      pqc: cloud KMS asymmetric key on P-384, P-521 or RSA of 3072 bits or
+      more. Not on the advisory's list; exposed to Shor's algorithm.
+    pattern-regex: (?i)(?:customer_master_key_spec|key_spec|KeySpec|keySpec|algorithm)\s*[=:]\s*["']?(?:RSA_(?:3072|4096)|RSA_(?:SIGN|DECRYPT)_\w*(?:3072|4096)\w*|ECC_NIST_P(?:384|521)|EC_SIGN_P(?:384|521)\w*)
+    paths: *nokeys
+
+  # ---------------- signatures ----------------
+  - id: lyrik.pqc.rsa-signature
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: RSA key or signature. Rank by modulus: under 3072 bits is on the
+      advisory's list. If the key encrypts or wraps data, it is a key-transport
+      use.
+    patterns:
+      - pattern-regex: (?i)(?:generateKeyPair(?:Sync)?\(\s*["']rsa|rsa\.GenerateKey|rsa\.generate_private_key|\bRSA\.generate\b|\bRSA\.Create\b|RSACryptoServiceProvider|KeyPairGenerator\.getInstance\(\s*"RSA"|SignPKCS1v15|SignPSS|\bSHA\d+with(?:RSA|RSAandMGF1)\b|\bRSASSA|\bRS(?:256|384|512)\b|\bPS(?:256|384|512)\b|\brsa-sha2-\d+\b|\bRSA_sign\b|EVP_PKEY_RSA\b|OPENSSL_KEYTYPE_RSA|RsaPrivateKey|from\s+Crypto\.PublicKey\s+import\s+RSA|OpenSSL::PKey::RSA|new\s+NodeRSA|RSASignaturePadding|ring::signature::RSA|SecurityAlgorithms\.Rsa|JWSAlgorithm\.(?:RS|PS)\d+|SignatureAlgorithm\.(?:RS|PS)\d+|\bssh-rsa\b|openssl\s+genrsa|-newkey\s+rsa)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|ml-?dsa|slh-?dsa|ssl_?ciphers|cipher_?suites?|cipherString|_WITH_|-AES\d|-CHACHA20).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.sig-listed
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: EdDSA, or ECDSA on P-256 or secp256k1, which the advisory lists
+      (EdDSA; curves other than P-384 or P-521 for ECDSA).
+    patterns:
+      - pattern-regex: (?i)(?:\bES256K?\b|\bEdDSA\b|\bEd25519\b|\bEd448\b|ed25519_dalek|Ed25519PrivateKey|Ed448PrivateKey|generateKeyPair(?:Sync)?\(\s*["'](?:ed25519|ed448)["']|KeyPairGenerator\.getInstance\(\s*"(?:Ed25519|Ed448|EdDSA)"|\bcrypto_sign(?:_detached|_keypair)?\b|nacl\.signing|JWSAlgorithm\.(?:ES256K?|EdDSA)\b|SignatureAlgorithm\.ES256\b|\becdsa-sha2-nistp256\b|\bssh-ed25519\b|SecurityAlgorithms\.EcdsaSha256)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|ml-?dsa|slh-?dsa|mldsa44-ed25519|ssl_?ciphers|cipher_?suites?|cipherString|_WITH_|-AES\d|-CHACHA20).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.sig-p384-p521
+    languages: [regex]
+    severity: INFO
+    message: >-
+      pqc: ECDSA on P-384 or P-521. Not on the advisory's list; exposed to
+      Shor's algorithm.
+    patterns:
+      - pattern-regex: (?i)(?:\bES384\b|\bES512\b|JWSAlgorithm\.ES(?:384|512)\b|SignatureAlgorithm\.ES(?:384|512)\b|\becdsa-sha2-nistp(?:384|521)\b|SecurityAlgorithms\.EcdsaSha(?:384|512))
+      - pattern-not-regex: (?im)^.*(?:ml-?dsa|slh-?dsa|ssl_?ciphers|cipher_?suites?|cipherString|_WITH_).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.ecdsa-curve-unstated
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: ECDSA or elliptic-curve keys; the curve is not on this line. Read
+      where it is chosen: P-384 and P-521 rank below the curves the advisory
+      lists.
+    patterns:
+      - pattern-regex: (?i)(?:\bECDSA\b|\becdsa\.|ec\.generate_private_key|ECDsa\.Create|KeyPairGenerator\.getInstance\(\s*"EC"|generateKeyPair(?:Sync)?\(\s*["']ec["']|require\(\s*["']elliptic["']\s*\)|from\s+["']elliptic["']|EVP_PKEY_EC\b|OPENSSL_KEYTYPE_EC|openssl\s+ecparam|\bSHA\d+withECDSA\b)
+      - pattern-not-regex: (?im)^.*(?:ml-?dsa|slh-?dsa|P-?256|P-?384|P-?521|secp\d+[rk]1|prime256v1|nistp\d+|ES256|ES384|ES512|ssl_?ciphers|cipher_?suites?|cipherString|_WITH_|-AES\d|-CHACHA20).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.dsa
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: DSA, which the advisory lists.
+    patterns:
+      - pattern-regex: (?:(?<![-_A-Za-z0-9])DSA(?![-_A-Za-z0-9])|crypto/dsa\b|\bdsa\.GenerateKey|\bSHA\d*withDSA\b|dsa\.generate_private_key|\bssh-dss\b)
+      - pattern-not-regex: (?im)^.*(?:ml-?dsa|slh-?dsa|ec-?dsa|ed-?dsa|fn-?dsa).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.pairing
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: pairing-based cryptography (BLS signatures, BN curves), which the
+      advisory lists.
+    pattern-regex: (?i)(?:\bBLS12[-_]?(?:381|377)\b|\bbls12381\b|\bBN254\b|\balt_bn128\b|\bbn256\b|\bblst\b|\bpy_ecc\b|\bbls_signatures?\b)
+    paths: *nokeys
+
+  # ---------------- curves named alone ----------------
+  - id: lyrik.pqc.curve-listed
+    languages: [regex]
+    severity: WARNING
+    message: >-
+      pqc: P-256 or secp256k1 named. ECDH or ECDSA on it is on the advisory's
+      list; the use is decided where the key is used.
+    patterns:
+      - pattern-regex: (?i)(?:\bP-256\b|\bsecp256r1\b|\bprime256v1\b|\bsecp256k1\b|\bSECP256R1\(|elliptic\.P256\(|\bnistp256\b)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|mlkem|ml-?dsa|ES256|ecdsa-sha2-nistp256|ecdh\.P256|createECDH|ssl_ecdh_curve|CurvePreferences|curvePreferences|namedGroups|kx_groups|\bGroups\b|ssl_?ciphers|cipher_?suites?|cipherString|_WITH_).*$
+    paths: *nokeys
+
+  - id: lyrik.pqc.curve-p384-p521
+    languages: [regex]
+    severity: INFO
+    message: >-
+      pqc: P-384 or P-521 named. Not on the advisory's list; exposed to
+      Shor's algorithm outside a hybrid.
+    patterns:
+      - pattern-regex: (?i)(?:\bP-384\b|\bP-521\b|\bsecp384r1\b|\bsecp521r1\b|\bSECP384R1\(|\bSECP521R1\(|elliptic\.P(?:384|521)\(|\bnistp(?:384|521)\b)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|mlkem|ml-?dsa|ES384|ES512|ecdsa-sha2-nistp|ecdh\.P384|ecdh\.P521|createECDH|ssl_ecdh_curve|CurvePreferences|curvePreferences|namedGroups|kx_groups|\bGroups\b|ssl_?ciphers|cipher_?suites?|cipherString|_WITH_).*$
+    paths: *nokeys
+
+  # ---------------- keys and certificates made in code ----------------
+  - id: lyrik.pqc.cert-or-key-generation
+    languages: [regex]
+    severity: INFO
+    message: >-
+      pqc: certificate or key generation. Check the key algorithm.
+    patterns:
+      - pattern-regex: (?i)(?:x509\.CreateCertificate|X509v3CertificateBuilder|x509\.CertificateBuilder\(|openssl\s+req\s|ssh-keygen\s+[^\n]*-t\s*(?:rsa|ecdsa|ed25519|dsa)\b|CertificateRequest\(|cfssl\s+gencert|step\s+certificate\s+create)
+      - pattern-not-regex: (?im)^.*(?:ml-?kem|ml-?dsa|slh-?dsa).*$
+    paths: *nokeys
+
+  # ---------------- declared dependencies ----------------
+  - id: lyrik.pqc.dependency-listed
+    languages: [regex]
+    severity: INFO
+    message: >-
+      pqc: a dependency that provides X25519, Ed25519, P-256, secp256k1 or RSA
+      only. Declared is not called: a finding needs a reachable use.
+    pattern-regex: (?im)(?:"(?:node-rsa|ursa|eccrypto|tweetnacl|libsodium-wrappers|elliptic|@noble/ed25519)"\s*:|^\s*(?:x25519-dalek|ed25519-dalek|p256|k256|crypto_box|rsa)\s*=|^\s*(?:pynacl|ecdsa|rsa)\s*(?:[=<>~!]=?.*)?$|^\s*gem\s+["'](?:rbnacl|ed25519)["']|"paragonie/sodium_compat"\s*:)
+    paths:
+      include:
+        - "package.json"
+        - "Cargo.toml"
+        - "requirements*.txt"
+        - "Gemfile"
+        - "composer.json"
+
+  - id: lyrik.pqc.dependency-p384
+    languages: [regex]
+    severity: INFO
+    message: >-
+      pqc: a dependency that provides P-384. Not on the advisory's list; a
+      finding needs a reachable use.
+    pattern-regex: (?im)^\s*p384\s*=
+    paths:
+      include:
+        - "Cargo.toml"

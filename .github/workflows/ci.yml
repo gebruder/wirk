@@ -384,6 +384,32 @@ jobs:
       - name: Miri, wirken-mcp-proxy
         run: cargo miri test --locked -p wirken-mcp-proxy
 
+  pqc-rules:
+    name: Lyrik pqc rules under the pinned Semgrep
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable as of 2026-03-27
+      - name: Install Cap'n Proto
+        run: sudo apt-get install -y capnproto
+      # The Semgrep version the runner pins, every package checked
+      # against its hash. In its own virtualenv, put on PATH for the
+      # test, which fails rather than skips when LYRIK_REQUIRE_SEMGREP
+      # is set and the pinned version is not found.
+      - name: Install Semgrep 1.95.0
+        run: |
+          set -euo pipefail
+          python3 -m venv "${RUNNER_TEMP}/semgrep"
+          "${RUNNER_TEMP}/semgrep/bin/pip" install --require-hashes --no-deps \
+            -r .github/semgrep-requirements.txt
+          echo "${RUNNER_TEMP}/semgrep/bin" >> "${GITHUB_PATH}"
+      - name: pqc rule tests
+        env:
+          LYRIK_REQUIRE_SEMGREP: "1"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+          SEMGREP_SEND_METRICS: "off"
+        run: cargo test -p wirken-cli --test lyrik_pqc_semgrep_rules
+
   scripts:
     name: Scripts
     runs-on: ubuntu-latest

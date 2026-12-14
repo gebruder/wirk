@@ -517,7 +517,14 @@ pub async fn run(
     let mut extras = provenance_extras(&provenance, run_id);
 
     // The rubric the run scores against, and the project context.
-    let scoring = resolve_scoring(target, &inputs_dir, rubric_flag, context_flag)?;
+    let mut scoring = resolve_scoring(target, &inputs_dir, rubric_flag, context_flag)?;
+    scoring.pqc = super::lyrik_pqc::enabled(&config).context("parse pqc config")?;
+    if scoring.pqc {
+        audit.emit(
+            "lyrik.pqc.enabled",
+            serde_json::json!({ "class": super::lyrik_pqc::CLASS }),
+        )?;
+    }
     for (file, reason) in &scoring.skipped {
         eprintln!("  {file} not used: {reason}");
     }
@@ -1875,9 +1882,16 @@ async fn dispatch_via_agent_runtime(
     let brocard_mode = lyrik_brocards::parse_mode(config).context("parse brocard mode")?;
     let mut scanner_ran = false;
     let seeds: Vec<Seed> = if scanner_cfg.semgrep_enabled {
-        let ruleset_path =
-            write_bundled_ruleset(&run_dir).context("materialise bundled semgrep ruleset")?;
-        match lyrik_semgrep::dispatch_semgrep(target, &ruleset_path) {
+        let mut rulesets =
+            vec![write_bundled_ruleset(&run_dir).context("materialise bundled semgrep ruleset")?];
+        let pqc = super::lyrik_pqc::enabled(config).context("parse pqc config")?;
+        if pqc {
+            rulesets.push(
+                lyrik_semgrep::write_pqc_ruleset(&run_dir)
+                    .context("materialise bundled pqc semgrep ruleset")?,
+            );
+        }
+        match lyrik_semgrep::dispatch_semgrep(target, &rulesets) {
             DispatchOutcome::Dispatched {
                 version,
                 ruleset_sha,
@@ -1885,17 +1899,20 @@ async fn dispatch_via_agent_runtime(
             } => {
                 scanner_ran = true;
                 write_seed_files(&run_dir, &seeds).context("write seed files")?;
-                audit.emit(
-                    "lyrik.scanner.dispatched",
-                    serde_json::json!({
-                        "tool": "semgrep",
-                        "version": version,
-                        "ruleset_url": lyrik_semgrep::RULESET_URL,
-                        "ruleset_sha": ruleset_sha,
-                        "target": target.display().to_string(),
-                        "seed_count": seeds.len(),
-                    }),
-                )?;
+                let mut row = serde_json::json!({
+                    "tool": "semgrep",
+                    "version": version,
+                    "ruleset_url": lyrik_semgrep::RULESET_URL,
+                    "ruleset_sha": ruleset_sha,
+                    "target": target.display().to_string(),
+                    "seed_count": seeds.len(),
+                });
+                if pqc {
+                    row["pqc_ruleset_url"] = serde_json::json!(lyrik_semgrep::PQC_RULESET_URL);
+                    row["pqc_ruleset_sha"] =
+                        serde_json::json!(lyrik_semgrep::pqc_ruleset_sha_hex());
+                }
+                audit.emit("lyrik.scanner.dispatched", row)?;
                 seeds
             }
             DispatchOutcome::Unavailable { reason, detail } => {
@@ -3216,6 +3233,9 @@ struct Scoring {
     threat_model: Option<ScoringDoc>,
     /// `(file, reason)` for each team or target file present but not used.
     skipped: Vec<(String, String)>,
+    /// Whether the run assesses the `pqc` class (`pqc.enabled`). The
+    /// staged Lyrik skill and every walk then carry its section.
+    pqc: bool,
 }
 
 /// Where a target keeps its threat model, in the order tried.
@@ -3270,6 +3290,7 @@ impl Scoring {
             context: None,
             threat_model: None,
             skipped: Vec::new(),
+            pqc: false,
         }
     }
 
@@ -3403,6 +3424,7 @@ impl Scoring {
             self.rubric_section(),
             self.context_section(),
             self.threat_model_section(),
+            self.pqc.then(super::lyrik_pqc::class_section),
         ]
         .into_iter()
         .flatten()
@@ -3421,7 +3443,8 @@ impl Scoring {
     fn apply_to_lyrik(&self, body: &str) -> Result<String> {
         let (rubric, context) = (self.rubric_section(), self.context_section());
         let threat_model = self.threat_model_section();
-        if rubric.is_none() && context.is_none() && threat_model.is_none() {
+        let pqc = self.pqc.then(super::lyrik_pqc::class_section);
+        if rubric.is_none() && context.is_none() && threat_model.is_none() && pqc.is_none() {
             return Ok(body.to_string());
         }
         let (head, rest) = body.split_once(INLINE_RUBRIC_HEADING).ok_or_else(|| {
@@ -3439,6 +3462,9 @@ impl Scoring {
         }
         if let Some(threat_model) = threat_model {
             out.push_str(&format!("\n{}\n", threat_model.trim_end()));
+        }
+        if let Some(pqc) = pqc {
+            out.push_str(&format!("\n{}\n", pqc.trim_end()));
         }
         if let Some(after) = tail {
             out.push_str(&format!("\n## {after}"));
@@ -8752,6 +8778,35 @@ mod tests {
         );
     }
 
+    /// A run that sets `pqc.enabled` stages the class section into the
+    /// Lyrik skill after the inline rubric and into every walk; a run
+    /// that does not stages neither.
+    #[test]
+    fn the_pqc_section_is_staged_only_when_the_class_is_enabled() {
+        let tmp = tempdir().unwrap();
+        let mut scoring = super::Scoring::inline();
+        assert!(scoring.walk_sections().is_none());
+        scoring.pqc = true;
+        let staged = super::stage_lyrik_skill(tmp.path(), "r-pqc", &scoring, true).unwrap();
+        let written = std::fs::read_to_string(staged.join("lyrik").join("SKILL.md")).unwrap();
+        let section = written
+            .find("## The `pqc` class")
+            .expect("class section staged");
+        let rubric = written
+            .find("## Inline rubric")
+            .expect("inline rubric kept");
+        assert!(rubric < section, "the class section follows the rubric");
+        assert!(written[section..].contains("## Scoring (two-pass)"));
+        let walks = scoring.walk_sections().expect("walk sections");
+        assert!(walks.contains("## The `pqc` class"));
+        assert!(walks.contains(super::super::lyrik_pqc::ADVISORY_URL));
+        let skills = wirken_agent::SkillLoader::load_dir(&staged).unwrap().loaded;
+        assert!(
+            skills.iter().any(|s| s.name == "lyrik"),
+            "staged copy loads"
+        );
+    }
+
     /// The staged copy's only write grant is the run's directory, as
     /// the loader reads it.
     #[test]
@@ -8793,6 +8848,7 @@ mod tests {
             context: context.map(|c| doc("context.md", c)),
             threat_model: None,
             skipped: Vec::new(),
+            pqc: false,
         }
     }
 
