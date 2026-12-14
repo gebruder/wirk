@@ -14907,6 +14907,101 @@ mod sandbox_egress_live {
         );
     }
 
+    /// While a sandbox runs, the host holds no IPv4 address on its
+    /// internal network and the daemon reports no gateway there. The
+    /// IPv6 link-local address the kernel gives the host's side is out of
+    /// the sandbox's use: its interface has IPv6 off.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_host_holds_no_address_on_the_sandbox_network() {
+        let Some(h) = harness(allowlist(&["example.com"]), BASH_IMAGE).await else {
+            return;
+        };
+        let docker = bollard::Docker::connect_with_local_defaults().unwrap();
+        let filters = HashMap::from([(
+            "label".to_string(),
+            vec![format!("{}={}", crate::sandbox::LABEL_INSTANCE, h.instance)],
+        )]);
+        // Read the network while the exec holds it.
+        let watch = async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let internal = docker
+                    .list_networks(Some(bollard::query_parameters::ListNetworksOptions {
+                        filters: Some(filters.clone()),
+                    }))
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|n| n.internal == Some(true));
+                if let Some(name) = internal.and_then(|n| n.name) {
+                    let network = docker.inspect_network(&name, None).await.unwrap();
+                    let gateways: Vec<String> = network
+                        .ipam
+                        .and_then(|i| i.config)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|c| c.gateway.filter(|g| !g.is_empty()))
+                        .collect();
+                    let interface = wirken_sandbox::egress_net::bridge_interface(
+                        &network.id.unwrap_or_default(),
+                    );
+                    let held = wirken_sandbox::egress_net::host_ipv4(&interface);
+                    return Some((interface, gateways, held));
+                }
+                if std::time::Instant::now() > deadline {
+                    return None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        let exec = h.sandbox.exec(
+            "echo ran=1; printf 'v6off=%s\\n' \"$(cat /proc/sys/net/ipv6/conf/eth0/disable_ipv6)\"; sleep 3",
+            h.tmp.path(),
+            Some(&h.ctx),
+        );
+        let (seen, r) = tokio::join!(watch, exec);
+        let r = r.expect("exec");
+        assert_client_ran(&r.output);
+        let (interface, gateways, held) = seen.expect("the exec's internal network was not seen");
+        assert!(
+            gateways.is_empty(),
+            "the network has a gateway: {gateways:?}"
+        );
+        assert_eq!(
+            held,
+            Some(Vec::new()),
+            "{interface} is not visible on this host, or the host holds an address on it"
+        );
+        assert!(r.output.contains("v6off=1"), "{}", r.output);
+    }
+
+    /// The check run on each new internal network refuses one that leaves
+    /// the host an address, as a daemon that ignores the option would.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_internal_network_with_a_host_address_fails_the_check() {
+        if detect_runtime().await.is_none() {
+            eprintln!("skipping: Docker is not available on this host");
+            return;
+        }
+        let docker = bollard::Docker::connect_with_local_defaults().unwrap();
+        let name = format!("wirken-hostaddr-check-{}", std::process::id());
+        docker
+            .create_network(bollard::models::NetworkCreateRequest {
+                name: name.clone(),
+                driver: Some("bridge".to_string()),
+                internal: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let checked = wirken_sandbox::egress_net::check_no_host_address(&docker, &name).await;
+        let _ = docker.remove_network(&name).await;
+        let why = checked.expect_err("a network with a host address passed the check");
+        assert!(why.contains("gateway"), "{why}");
+    }
+
     /// IP-literal CONNECT is refused before the allowlist is
     /// consulted.
     #[tokio::test]

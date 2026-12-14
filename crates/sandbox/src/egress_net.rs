@@ -5,11 +5,16 @@
 //! with no route off the host and inter-container traffic on, whose one
 //! other member is the sidecar. The sidecar also joins the egress
 //! network, an ordinary bridge, and connects only to addresses the
-//! broker hands it. The host's own address on the internal bridge,
-//! where the runtime gives it one, is not filtered here.
+//! broker hands it.
+//!
+//! The internal network is created with no IPv4 address on the host
+//! side ([`NO_HOST_ADDRESS_OPTION`]), so the sandbox has no host address
+//! to dial, and is checked for it once created: a daemon that gives the
+//! host an address anyway has the network removed and the sandbox
+//! refused.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +28,87 @@ use futures_util::StreamExt;
 
 use crate::egress::{EgressBroker, EgressDecider, InjectRoute};
 use crate::{MEMORY_LIMIT, PIDS_LIMIT};
+
+/// The bridge option that keeps the host from taking an IPv4 address on
+/// the internal network.
+pub const NO_HOST_ADDRESS_OPTION: &str = "com.docker.network.bridge.inhibit_ipv4";
+
+/// The host interface the runtime gives the bridge network `network_id`.
+pub fn bridge_interface(network_id: &str) -> String {
+    format!("br-{}", network_id.chars().take(12).collect::<String>())
+}
+
+/// The IPv4 addresses this host holds on `interface`, or `None` when no
+/// interface of that name is visible here.
+pub fn host_ipv4(interface: &str) -> Option<Vec<Ipv4Addr>> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs writes a list head into `list`, freed below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return None;
+    }
+    let mut seen = false;
+    let mut addresses = Vec::new();
+    let mut at = list;
+    while !at.is_null() {
+        // SAFETY: `at` is a node of the list getifaddrs returned, not yet freed.
+        let entry = unsafe { &*at };
+        // SAFETY: ifa_name is a NUL-terminated string the node owns.
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) };
+        if name.to_bytes() == interface.as_bytes() {
+            seen = true;
+            // SAFETY: ifa_addr, when set, points at a sockaddr of the
+            // family it names; AF_INET is a sockaddr_in.
+            unsafe {
+                if !entry.ifa_addr.is_null()
+                    && i32::from((*entry.ifa_addr).sa_family) == libc::AF_INET
+                {
+                    let sin = &*(entry.ifa_addr as *const libc::sockaddr_in);
+                    addresses.push(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
+                }
+            }
+        }
+        at = entry.ifa_next;
+    }
+    // SAFETY: `list` came from getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(list) };
+    seen.then_some(addresses)
+}
+
+/// Whether the internal network `name` leaves the host no IPv4 address
+/// on it: the daemon reports no gateway, and where its bridge is visible
+/// on this host, the host holds no address there. `Err` says what was
+/// found.
+pub async fn check_no_host_address(docker: &Docker, name: &str) -> Result<(), String> {
+    let network = docker
+        .inspect_network(name, None)
+        .await
+        .map_err(|e| format!("inspect network {name}: {e}"))?;
+    let gateways: Vec<String> = network
+        .ipam
+        .and_then(|ipam| ipam.config)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|c| c.gateway.filter(|g| !g.is_empty()))
+        .collect();
+    if !gateways.is_empty() {
+        return Err(format!(
+            "the runtime gave network {name} the gateway {}",
+            gateways.join(", ")
+        ));
+    }
+    let id = network.id.unwrap_or_default();
+    let interface = bridge_interface(&id);
+    match host_ipv4(&interface) {
+        Some(held) if !held.is_empty() => Err(format!(
+            "the host holds {} on {interface}",
+            held.iter()
+                .map(Ipv4Addr::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// Port the sidecar listens on inside the internal network. Fixed
 /// rather than ephemeral: it is a container-private port on a network
@@ -177,11 +263,22 @@ pub async fn provision(
             internal: Some(true),
             attachable: Some(false),
             enable_ipv6: Some(false),
+            options: Some(HashMap::from([(
+                NO_HOST_ADDRESS_OPTION.to_string(),
+                "true".to_string(),
+            )])),
             labels: labels.clone(),
             ..Default::default()
         })
         .await
         .map_err(|e| format!("create internal network: {e}"))?;
+    if let Err(why) = check_no_host_address(docker, &internal_network).await {
+        let _ = docker.remove_network(&internal_network).await;
+        return Err(format!(
+            "the internal network would leave the host an address the sandbox could \
+             dial, so the sandbox is not started: {why}"
+        ));
+    }
 
     if let Err(e) = docker
         .create_network(NetworkCreateRequest {

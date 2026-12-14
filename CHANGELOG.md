@@ -71,6 +71,11 @@ tagged.
   `read_file` ([audit-cli.md](docs/audit-cli.md#what-a-tools_hash-attests),
   `tool_read_pages_a_large_file`,
   `a_v2_row_verifies_against_the_path_only_read_file`).
+- The internal network a sandboxed `exec` or a contained MCP server joins is
+  created with no IPv4 address on the host's side, so the sandbox has no host
+  address to dial, and is checked for one once created. A daemon that gives
+  the host an address anyway has the network removed and the sandbox refused
+  ([egress.md](docs/egress.md#topology)).
 
 ## [3.6.7] - 2026-12-12
 

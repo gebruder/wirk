@@ -18,8 +18,8 @@
 //! The sandbox joins only a per-exec `Internal` bridge network whose one
 //! other member is its sidecar, the `HTTP_PROXY` it is given
 //! (`wirken_sandbox::egress_net`). A raw socket that ignores the proxy
-//! has no route off the host; the host's own address on that bridge is
-//! not filtered here.
+//! has no route off the host, and the host holds no IPv4 address on that
+//! bridge (`wirken_sandbox::egress_net::check_no_host_address`).
 //!
 //! # Properties
 //!

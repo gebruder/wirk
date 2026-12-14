@@ -178,6 +178,8 @@ jobs:
           grep -q 'a_gvisor_exec_makes_a_user_namespace_and_mounts_in_it \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'whoami_names_the_sandbox_user_in_its_container \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'allowed_domain_connects_end_to_end \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
+          grep -q 'the_host_holds_no_address_on_the_sandbox_network \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
+          grep -q 'an_internal_network_with_a_host_address_fails_the_check \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'teardown_leaves_no_orphans \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/gvisor.log"
       # The whole suite, so each live test runs here with the image, the
