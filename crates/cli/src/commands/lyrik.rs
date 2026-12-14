@@ -2358,6 +2358,27 @@ async fn dispatch_via_agent_runtime(
     // directory, never the team's committed `.lyrik/rubric.md` or
     // `.lyrik/context.md`.
     let staging = run_dir.join("staging");
+    // The lifetime walk's verdicts. A site it cleared by a guard the
+    // runner cannot place on the path is left open, and a finding is
+    // staged for it ahead of the ledger and the gates.
+    let lifetime_settled = walks_cfg
+        .as_ref()
+        .filter(|wc| {
+            wc.walks
+                .iter()
+                .any(|w| w == super::lyrik_lifetime::LIFETIME_WALK)
+        })
+        .map(|_| {
+            let given: Vec<super::lyrik_lifetime::Site> = lifetime_groups
+                .iter()
+                .flat_map(|g| g.sites.iter().cloned())
+                .collect();
+            super::lyrik_lifetime::settle(
+                target,
+                &staging.join(super::lyrik_lifetime::LIFETIME_WALK),
+                &given,
+            )
+        });
     // A staged finding that repeats a claim the ledger holds as
     // observed, against the file as it is now, is refused before
     // aggregation and pointed at the record.
@@ -2439,7 +2460,11 @@ async fn dispatch_via_agent_runtime(
     }
     let mut extras = extras.clone();
     if !lifetime_sites.is_empty() {
-        let record = lifetime_review_record(&lifetime_groups, &lifetime_sites);
+        let record =
+            lifetime_review_record(&lifetime_groups, &lifetime_sites, lifetime_settled.as_ref());
+        if let Some(settled) = &lifetime_settled {
+            println!("{}", lifetime_guards_line(settled));
+        }
         audit.emit("lyrik.lifetime.sites", record.clone())?;
         extras.insert("lifetime_review".into(), record);
     }
@@ -4832,6 +4857,7 @@ fn lifetime_review_of(
 fn lifetime_review_record(
     groups: &[super::lyrik_lifetime::Group],
     sites: &[super::lyrik_lifetime::Site],
+    settled: Option<&super::lyrik_lifetime::Settled>,
 ) -> serde_json::Value {
     let mut by_kind = std::collections::BTreeMap::new();
     for s in sites {
@@ -4846,14 +4872,40 @@ fn lifetime_review_record(
             .or_insert(0usize) += 1;
     }
     let given: Vec<&super::lyrik_lifetime::Site> = groups.iter().flat_map(|g| &g.sites).collect();
-    serde_json::json!({
+    let mut record = serde_json::json!({
         "walk": super::lyrik_lifetime::LIFETIME_WALK,
         "sites_found": sites.len(),
         "by_kind": by_kind,
         "groups_given": groups.len(),
         "sites_given": given,
         "sites_not_given": sites.len() - given.len(),
-    })
+    });
+    if let (Some(settled), Some(obj)) = (settled, record.as_object_mut()) {
+        obj.insert(
+            "verdicts".into(),
+            serde_json::to_value(settled).unwrap_or_default(),
+        );
+    }
+    record
+}
+
+/// The line a run prints of the lifetime walk's verdicts and guards.
+fn lifetime_guards_line(s: &super::lyrik_lifetime::Settled) -> String {
+    let unplaced = s.guards.iter().filter(|g| !g.placed).count();
+    let staged = s
+        .guards
+        .iter()
+        .filter(|g| g.finding_staged.is_some())
+        .count();
+    format!(
+        "lifetime review: {} verdicts for {} sites; {} sites cleared by a guard, {} of them not \
+         placed on the path and left open ({} findings staged)",
+        s.verdicts,
+        s.sites_answered,
+        s.guards.len(),
+        unplaced,
+        staged
+    )
 }
 
 /// The entries of the run config's `scope.include`, as written.

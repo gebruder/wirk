@@ -26,8 +26,11 @@ tagged.
   long-lived insert, and store of a pointer or shallow copy into a holder from
   storage it does not own (found by effect, with declarations read from the
   file and the headers it includes), with its code and the CWE, CERT C and
-  allocator expectation for it. Its findings go through the
-  same gates; `findings.json` carries `lifetime_review`
+  allocator expectation for it. A site the walk clears by a guard is
+  cleared only when the runner can place the guard from its cited lines: set
+  before the site, and tested on the path to the release or use by an `if`
+  that stops it; otherwise the runner stages a finding for the site. Its
+  findings go through the same gates; `findings.json` carries `lifetime_review`
   ([lyrik.md](docs/lyrik.md#the-run-config-configjson), `lyrik_lifetime_review.rs`).
 - A Lyrik run scoped to files (`scope.include` entries that name files) tracks
   which lines of them each walk's `read_file` calls showed. A walk that ends with

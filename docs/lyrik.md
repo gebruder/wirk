@@ -265,8 +265,22 @@ DCL30-C), and for stores the allocator's own rule, such as the Apache Portable
 Runtime's, that pool memory lives exactly as long as its pool.
 
 The walk is asked, site by site, whether the code shows the expectation holding
-and what guarantees it. It writes a step record per group, and stages a finding
-where nothing does and a path breaks it. The expectations are class knowledge;
+and what guarantees it. It writes a step record per group and a verdict per site
+(`staging/lifetime-review/sites/`), and stages a finding where nothing does and a
+path breaks it.
+
+A verdict that clears a site by a guard (a flag, state, counter or lock the code
+tests) cites three chains of lines: where the guard is set, from the site's
+function before the site; the path from the site to the release or use the guard
+prevents; and the `if` on that path that tests it, through to the line that
+reads the guard. Each line after the first in a chain is in a function the line
+before calls, or later in the same function; after a call through a function
+pointer, the walk names where the called code re-enters. The runner checks each
+quote against its line and each chain against the code: the guard must be
+assigned, the `if` must sit on the path before it goes on, and its branch must
+leave the path or hold the rest of it. A guard it cannot place leaves the site
+open: the runner stages a finding for it in the walk's staging, unless the walk
+staged one there, and the finding goes through the gates like any other. The expectations are class knowledge;
 they name no project and no line. The walk runs like any other: the same
 wrapper, envelope, staging, citation gate, brocards and replay. It gets no
 coverage turns, since it is handed its code. `findings.json` carries
@@ -1846,7 +1860,10 @@ change them:
 - `lifetime_review`, a top-level object present when the run's scoped C files
   have lifetime sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
   `sites_given` (`file`, `line`, `kind`, `callee`, `function`, and for a
-  store `holder` and `sources`) and `sites_not_given`. See lifetime review under
+  store `holder` and `sources`), `sites_not_given` and `verdicts`: `verdicts`,
+  `sites_answered`, `verdicts_unreadable`, `verdicts_off_site` and `guards`,
+  each with `file`, `line`, `guard`, `placed`, `unplaced` (why not) and
+  `finding_staged`. See lifetime review under
   [the run config](#the-run-config-configjson).
 - `scope_coverage`, a top-level array present when the run is scoped to files,
   one entry per scoped file: `file`, `lines`, `lines_read_by_any_walk`,

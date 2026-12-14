@@ -209,3 +209,72 @@ fn a_run_without_scoped_c_files_has_no_lifetime_review() {
         ran.findings
     );
 }
+
+/// A site the review clears by a guard it does not place on the path is
+/// left open: the runner stages a finding for it, which the gates keep,
+/// and `findings.json` says why.
+#[test]
+fn a_site_cleared_by_a_guard_not_placed_on_the_path_is_left_open() {
+    let line = |n: usize| SOURCE.lines().nth(n - 1).unwrap().trim().to_string();
+    let verdict = call(
+        "write_file",
+        serde_json::json!({
+            "path": ".lyrik/state/runs/guard/staging/lifetime-review/sites/site-001.json",
+            "content": serde_json::json!({
+                "file": "src/ev.c", "line": 7, "holds": true, "guarantee": "guard",
+                "why": "a flag blocks re-entrant calls",
+                "guard": {
+                    "name": "in_callback",
+                    "set": [{"file": "src/ev.c", "line": 6, "quote": line(6)}],
+                    "path": [
+                        {"file": "src/ev.c", "line": 7, "quote": line(7)},
+                        {"file": "src/ev.c", "line": 8, "quote": line(8)},
+                    ],
+                    "checked": [{"file": "src/ev.c", "line": 8, "quote": line(8)}],
+                },
+            }).to_string(),
+        }),
+    );
+    // Each walk reads the scoped file whole, so neither is sent a
+    // coverage turn that would take the other's replies.
+    let turn = || {
+        vec![
+            call("read_file", serde_json::json!({"path": "src/ev.c"})),
+            verdict.clone(),
+            done(),
+        ]
+    };
+    let mut replies = vec![call("probe_ping", serde_json::json!({"marker": "ok"}))];
+    replies.extend(turn());
+    replies.extend(turn());
+    let ran = run("guard", serde_json::json!(["src/ev.c"]), replies);
+    let text = ran.staged_walk.unwrap();
+    assert!(text.contains("## Verdicts"), "{text}");
+    assert!(text.contains("`set`"), "{text}");
+
+    let verdicts = &ran.findings["lifetime_review"]["verdicts"];
+    assert_eq!(verdicts["verdicts"], 1, "{verdicts}");
+    let g = &verdicts["guards"][0];
+    assert_eq!(g["placed"], false, "{g}");
+    assert!(
+        g["unplaced"].as_array().unwrap().iter().any(|w| w
+            .as_str()
+            .unwrap()
+            .contains("does not assign `in_callback`")),
+        "{g}"
+    );
+    let f = ran.findings["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["stable_id"] == "use_after_free::src/ev.c:7")
+        .unwrap_or_else(|| panic!("open site not kept: {}", ran.findings));
+    assert_eq!(f["dedup_sources"], serde_json::json!(["lifetime-review"]));
+    assert_eq!(f["citation_check"]["status"], "resolved", "{f}");
+    assert!(
+        ran.report
+            .contains("1 of them not placed on the path and left open"),
+        "{}",
+        ran.report
+    );
+}

@@ -1224,7 +1224,9 @@ pub fn skill_text(groups: &[Group]) -> String {
          2. For each site, state the expectation below that applies to its kind, and answer two \
          questions from the code: does it show the expectation holding, and what guarantees it?\n\
          3. Write one step record per group: the claim names each site and the answer, and the \
-         evidence quotes the lines that show what guarantees it, or that nothing does.\n\
+         evidence quotes the lines that show what guarantees it, or that nothing does. Write one \
+         verdict per site as well, to `sites/site-NNN.json` under this walk's staging directory \
+         (next to `findings/`), as the section on verdicts below says.\n\
          4. A site where nothing in the code guarantees the expectation, and a path exists that \
          breaks it, is a finding. Stage it with the class that fits (`use_after_free`, \
          `double_free`, `dangling_reference`, `memory_safety`), the site's file and line, and a \
@@ -1232,7 +1234,26 @@ pub fn skill_text(groups: &[Group]) -> String {
          as the reproduction contract says. A site whose guarantee the code shows is not a \
          finding: the step record says what guarantees it.\n\n\
          Apply what is known about each class of defect site by site; do not stop at the first \
-         group.\n\n## Expectations\n\n"
+         group.\n\n## Verdicts\n\n\
+         A verdict is a JSON object: `file` and `line` (the site's), `holds` (`true` when the code \
+         shows the expectation holding), `guarantee` (one of `reference`, `relookup`, `deferred`, \
+         `ownership`, `same_lifetime`, `no_use_after`, `guard`, `none`) and `why`. A citation is \
+         `{{\"file\", \"line\", \"quote\"}}`, the quote copied from that line.\n\n\
+         A site cleared by a guard (a flag, state, counter or lock that code tests to refuse the \
+         operation that would break the expectation) has `guarantee` `guard` and a `guard` \
+         object: `name`, the guard's identifier, and three lists of citations, each a chain in \
+         which every line after the first is in a function the line before it calls, or later in \
+         the same function:\n\n\
+         - `set`: from a line in the site's function before the site to the line that assigns \
+         the guard;\n\
+         - `path`: from the site to the release, or the use, the guard is said to prevent, \
+         through the code the call at the site can run (after a call through a function pointer, \
+         the second line is where that code re-enters);\n\
+         - `checked`: from an `if` on that path, before the path goes on, whose branch leaves \
+         the path or holds the rest of it, to the line that reads the guard.\n\n\
+         The runner checks each citation against the file and each chain against the code. A \
+         guard it cannot place on the path leaves the site open: the runner stages a finding for \
+         it, which goes through the same gates as yours.\n\n## Expectations\n\n"
     );
     for k in &kinds {
         out.push_str(&format!("- **{}**: {}\n", k.words(), expectation(*k)));
@@ -1255,6 +1276,602 @@ pub fn skill_text(groups: &[Group]) -> String {
         out.push_str("```\n");
     }
     out
+}
+
+/// Where the lifetime walk writes a verdict per site, under its
+/// staging directory.
+pub const VERDICTS_DIR: &str = "sites";
+
+/// The most verdict files read from one run.
+const MAX_VERDICTS: usize = 500;
+
+/// The most bytes of one verdict file read.
+const VERDICT_BYTES: u64 = 256 << 10;
+
+/// A line of the target cited by a verdict.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Cite {
+    pub file: String,
+    pub line: usize,
+    #[serde(default)]
+    pub quote: String,
+}
+
+/// A guard a verdict clears its site by, with where it is set, the
+/// path it is said to block and where that path tests it.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct Guard {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub set: Vec<Cite>,
+    #[serde(default)]
+    pub path: Vec<Cite>,
+    #[serde(default)]
+    pub checked: Vec<Cite>,
+}
+
+/// The walk's answer for one site.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Verdict {
+    pub file: String,
+    pub line: usize,
+    #[serde(default)]
+    pub holds: bool,
+    #[serde(default)]
+    pub guarantee: String,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub guard: Option<Guard>,
+}
+
+/// One C file of the target, read for checking citations.
+struct Source {
+    lines: Vec<String>,
+    masked: Vec<String>,
+    funcs: Vec<Function>,
+}
+
+/// The target's files a guard check reads, each read once.
+struct Sources<'a> {
+    target: &'a Path,
+    files: HashMap<String, Option<Source>>,
+}
+
+impl<'a> Sources<'a> {
+    fn new(target: &'a Path) -> Self {
+        Sources {
+            target,
+            files: HashMap::new(),
+        }
+    }
+
+    /// `file`, a path relative to the target that stays inside it.
+    fn get(&mut self, file: &str) -> Option<&Source> {
+        if !self.files.contains_key(file) {
+            let inside = !file.is_empty()
+                && !Path::new(file).is_absolute()
+                && Path::new(file)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+            let source = inside
+                .then(|| std::fs::read_to_string(self.target.join(file)).ok())
+                .flatten()
+                .map(|text| {
+                    let masked = blank_preprocessor(&mask(&text));
+                    Source {
+                        lines: text.lines().map(str::to_string).collect(),
+                        funcs: functions(&masked),
+                        masked: masked.lines().map(str::to_string).collect(),
+                    }
+                });
+            self.files.insert(file.to_string(), source);
+        }
+        self.files.get(file).and_then(Option::as_ref)
+    }
+
+    /// The function `c` lies in, by name and span.
+    fn function_of(&mut self, c: &Cite) -> Option<Function> {
+        self.get(&c.file)?
+            .funcs
+            .iter()
+            .find(|f| f.start <= c.line && c.line <= f.end)
+            .cloned()
+    }
+
+    fn masked_line(&mut self, c: &Cite) -> String {
+        self.get(&c.file)
+            .and_then(|s| s.masked.get(c.line.wrapping_sub(1)).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Why `c` does not resolve, if it does not: the file, the line and
+    /// the quote copied from it.
+    fn unresolved(&mut self, c: &Cite) -> Option<String> {
+        let at = format!("{}:{}", c.file, c.line);
+        let Some(src) = self.get(&c.file) else {
+            return Some(format!("{at}: no such file in the target"));
+        };
+        let Some(text) = src.lines.get(c.line.wrapping_sub(1)) else {
+            return Some(format!("{at}: past the end of the file"));
+        };
+        let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let quote = squash(&c.quote);
+        if quote.is_empty() || !squash(text).contains(&quote) {
+            return Some(format!("{at}: the quote is not on that line"));
+        }
+        None
+    }
+
+    /// Whether the chain may go from `a` to `b`: `b` later in the same
+    /// function, or in a function the line `a` calls.
+    fn links(&mut self, a: &Cite, b: &Cite) -> bool {
+        let Some(fb) = self.function_of(b) else {
+            return false;
+        };
+        if a.file == b.file
+            && self
+                .function_of(a)
+                .is_some_and(|fa| fa == fb && b.line > a.line)
+        {
+            return true;
+        }
+        calls(&self.masked_line(a))
+            .iter()
+            .any(|(callee, _, _)| *callee == fb.name)
+    }
+
+    /// The masked text of `c`'s function from `c`'s line to its end.
+    fn rest_of_function(&mut self, c: &Cite) -> Option<(String, usize)> {
+        let f = self.function_of(c)?;
+        let src = self.get(&c.file)?;
+        let text = src
+            .masked
+            .get(c.line.saturating_sub(1)..f.end.min(src.masked.len()))?
+            .join("\n");
+        Some((text, c.line))
+    }
+}
+
+/// Whether `line` holds `name` as a whole identifier.
+fn has_ident(line: &str, name: &str) -> bool {
+    let b = line.as_bytes();
+    let n = name.len();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    line.match_indices(name)
+        .any(|(i, _)| (i == 0 || !word(b[i - 1])) && b.get(i + n).is_none_or(|c| !word(*c)))
+}
+
+/// Whether `line` assigns `name`: `name =` (not `==`), `name++`,
+/// `++name`, a compound assignment, or `&name` passed to a call.
+fn assigns(line: &str, name: &str) -> bool {
+    let b = line.as_bytes();
+    let n = name.len();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    line.match_indices(name).any(|(i, _)| {
+        if (i > 0 && word(b[i - 1])) || b.get(i + n).is_some_and(|c| word(*c)) {
+            return false;
+        }
+        let before = line.get(..i).unwrap_or_default().trim_end();
+        let after = line.get(i + n..).unwrap_or_default().trim_start();
+        let a = after.as_bytes();
+        (a.first() == Some(&b'=') && a.get(1) != Some(&b'='))
+            || (a.len() >= 2 && b"+-*/%&|^".contains(&a[0]) && a[1] == b'=')
+            || after.starts_with("++")
+            || after.starts_with("--")
+            || before.ends_with("++")
+            || before.ends_with("--")
+            || before.ends_with('&')
+    })
+}
+
+/// The lines an `if` starting at the head of `text` governs, relative
+/// to `text`'s first line, and whether its branch leaves the function
+/// or the loop it is in. `None` when `text` does not start with an
+/// `if` whose condition closes.
+fn if_branch(text: &str) -> Option<(usize, usize, bool)> {
+    let at = text.find("if")?;
+    let before = text.get(..at)?;
+    if !before.trim().is_empty() && !before.trim_end().ends_with("else") {
+        return None;
+    }
+    let after_if = text.get(at + 2..)?;
+    let open = after_if.find('(')?;
+    if !after_if.get(..open)?.trim().is_empty() {
+        return None;
+    }
+    let mut depth = 0;
+    let mut close = None;
+    for (i, c) in after_if.char_indices().skip(open) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let body_start = at + 2 + close? + 1;
+    let body = text.get(body_start..)?;
+    let lead = body.len() - body.trim_start().len();
+    let trimmed = body.trim_start();
+    let end = if trimmed.starts_with('{') {
+        let mut depth = 0;
+        let mut end = None;
+        for (i, c) in trimmed.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        end?
+    } else {
+        trimmed.find(';')? + 1
+    };
+    let branch = trimmed.get(..end)?;
+    let first = text.get(..body_start + lead)?.matches('\n').count();
+    let last = first + branch.matches('\n').count();
+    let leaves = [
+        "return", "goto", "break", "continue", "exit", "abort", "longjmp",
+    ]
+    .iter()
+    .any(|w| has_ident(branch, w));
+    Some((first, last, leaves))
+}
+
+/// Why `guard` does not clear `site`, if it does not: each citation must
+/// resolve, each chain link, the guard be assigned before the site on
+/// the way to it, and tested on the path by an `if` that leaves the
+/// path or holds the rest of it.
+fn guard_unplaced(sources: &mut Sources, site: &Site, guard: &Guard) -> Vec<String> {
+    let mut why = Vec::new();
+    let name = guard.name.trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        why.push("the guard has no identifier".to_string());
+        return why;
+    }
+    for (list, cites) in [
+        ("set", &guard.set),
+        ("path", &guard.path),
+        ("checked", &guard.checked),
+    ] {
+        if cites.is_empty() {
+            why.push(format!("no `{list}` citation"));
+        }
+        for c in cites {
+            if let Some(r) = sources.unresolved(c) {
+                why.push(format!("`{list}` {r}"));
+            }
+        }
+    }
+    if !why.is_empty() {
+        return why;
+    }
+    let site_cite = Cite {
+        file: site.file.clone(),
+        line: site.line,
+        quote: String::new(),
+    };
+    let site_fn = sources.function_of(&site_cite);
+    let chain = |sources: &mut Sources, list: &str, cites: &[Cite], skip: usize| {
+        let mut out = Vec::new();
+        for (i, w) in cites.windows(2).enumerate() {
+            if i >= skip && !sources.links(&w[0], &w[1]) {
+                out.push(format!(
+                    "`{list}`: {}:{} is not reached from {}:{}",
+                    w[1].file, w[1].line, w[0].file, w[0].line
+                ));
+            }
+        }
+        out
+    };
+
+    // Set: before the site, in its function, through calls, to an
+    // assignment of the guard.
+    let first = &guard.set[0];
+    let before_site = first.file == site.file
+        && first.line < site.line
+        && sources.function_of(first).is_some() == site_fn.is_some()
+        && sources.function_of(first) == site_fn;
+    if !before_site {
+        why.push(format!(
+            "`set` does not start in the site's function before line {}",
+            site.line
+        ));
+    }
+    why.extend(chain(sources, "set", &guard.set, 0));
+    let last_set = guard.set.last().expect("not empty");
+    if !assigns(&sources.masked_line(last_set), name) {
+        why.push(format!(
+            "`set` ends at {}:{}, which does not assign `{name}`",
+            last_set.file, last_set.line
+        ));
+    }
+
+    // Path: from the site, through what the call can run, to a release
+    // or to a use after the site in its function.
+    let path = &guard.path;
+    if path[0].file != site.file || path[0].line != site.line {
+        why.push(format!(
+            "`path` does not start at the site, line {}",
+            site.line
+        ));
+    }
+    if path.len() < 2 {
+        why.push("`path` has no line past the site".to_string());
+    }
+    // Code a call through a function pointer runs is not in the
+    // target: where it re-enters is the walk's to name.
+    let skip = usize::from(site.kind == SiteKind::HeldAcrossCall);
+    why.extend(chain(sources, "path", path, skip));
+    let end = path.last().expect("not empty");
+    let ends_at_release = calls(&sources.masked_line(end))
+        .iter()
+        .any(|(c, m, _)| classify(c, *m) == Some(SiteKind::Release));
+    let ends_at_use = path.len() >= 2
+        && end.file == site.file
+        && end.line > site.line
+        && sources.function_of(end) == site_fn
+        && site_fn.is_some();
+    if !(ends_at_release || ends_at_use) {
+        why.push(format!(
+            "`path` ends at {}:{}, neither a release nor a use after the site",
+            end.file, end.line
+        ));
+    }
+
+    // Checked: an `if` on the path, before the path goes on from that
+    // function, whose branch leaves or holds the rest of the path.
+    let test = &guard.checked[0];
+    let test_fn = sources.function_of(test);
+    let on_path = path.iter().enumerate().skip(1).find(|(_, hop)| {
+        hop.file == test.file
+            && test.line <= hop.line
+            && test_fn.is_some()
+            && sources.function_of(hop) == test_fn
+    });
+    match on_path {
+        None => why.push(format!(
+            "`checked` {}:{} is not on the path before it goes on",
+            test.file, test.line
+        )),
+        Some((_, hop)) => {
+            let hop_line = hop.line;
+            match sources
+                .rest_of_function(test)
+                .and_then(|(text, from)| if_branch(&text).map(|b| (b, from)))
+            {
+                None => why.push(format!(
+                    "`checked` {}:{} is not an `if`",
+                    test.file, test.line
+                )),
+                Some(((first, last, leaves), from)) => {
+                    let holds_rest = hop_line >= from + first && hop_line <= from + last;
+                    if !(leaves || holds_rest) {
+                        why.push(format!(
+                            "the `if` at {}:{} neither leaves the path nor holds the rest of it",
+                            test.file, test.line
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    why.extend(chain(sources, "checked", &guard.checked, 0));
+    let last_check = guard.checked.last().expect("not empty");
+    if !has_ident(&sources.masked_line(last_check), name) {
+        why.push(format!(
+            "`checked` ends at {}:{}, which does not read `{name}`",
+            last_check.file, last_check.line
+        ));
+    }
+    why
+}
+
+/// What the runner made of one guard a verdict cleared a site by.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GuardCheck {
+    pub file: String,
+    pub line: usize,
+    pub guard: String,
+    pub placed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unplaced: Vec<String>,
+    /// The finding the runner staged for the site left open, when the
+    /// walk had staged none there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finding_staged: Option<String>,
+}
+
+/// What the runner read of the lifetime walk's verdicts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Settled {
+    pub verdicts: usize,
+    pub sites_answered: usize,
+    pub verdicts_unreadable: usize,
+    pub verdicts_off_site: usize,
+    pub guards: Vec<GuardCheck>,
+}
+
+/// The class a finding for an open site of `kind` is staged under.
+fn open_class(kind: SiteKind) -> &'static str {
+    match kind {
+        SiteKind::HeldAcrossCall => "use_after_free",
+        SiteKind::Release => "double_free",
+        SiteKind::LongLivedInsert | SiteKind::StoredReference => "dangling_reference",
+    }
+}
+
+/// How the expectation for `kind` breaks, for a finding's threat model.
+fn open_harm(kind: SiteKind) -> &'static str {
+    match kind {
+        SiteKind::HeldAcrossCall => {
+            "the code the call runs re-enters the module and releases the object -> the caller \
+             uses its pointer after the call returns"
+        }
+        SiteKind::Release => {
+            "another path releases the same object, or uses it, after this release -> double \
+             free or use after free"
+        }
+        SiteKind::LongLivedInsert | SiteKind::StoredReference => {
+            "the storage the stored pointer points into is released while the holder lives -> a \
+             later use of the holder reads released memory"
+        }
+    }
+}
+
+/// Read the lifetime walk's verdicts in `staging` (its staging
+/// directory), check every guard one clears a site by, and stage a
+/// finding for each site a guard cannot be placed for, unless the walk
+/// staged one at that site.
+pub fn settle(target: &Path, staging: &Path, sites: &[Site]) -> Settled {
+    let mut settled = Settled::default();
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(staging.join(VERDICTS_DIR))
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.sort();
+    paths.truncate(MAX_VERDICTS);
+    let findings_dir = staging.join("findings");
+    let mut staged_at: HashSet<(String, usize)> = HashSet::new();
+    let mut next = 1usize;
+    if let Ok(d) = std::fs::read_dir(&findings_dir) {
+        for e in d.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(n) = name
+                .strip_prefix("finding-")
+                .and_then(|r| r.strip_suffix(".json"))
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                next = next.max(n + 1);
+            }
+            if let Ok(t) = std::fs::read_to_string(e.path())
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&t)
+                && let (Some(f), Some(l)) = (
+                    v.pointer("/location/file").and_then(|x| x.as_str()),
+                    v.pointer("/location/line_start").and_then(|x| x.as_u64()),
+                )
+            {
+                staged_at.insert((f.to_string(), l as usize));
+            }
+        }
+    }
+    let mut sources = Sources::new(target);
+    let mut answered: HashSet<(String, usize)> = HashSet::new();
+    for p in paths {
+        let small = std::fs::metadata(&p).is_ok_and(|m| m.len() <= VERDICT_BYTES);
+        let parsed: Vec<Verdict> = match std::fs::read_to_string(&p) {
+            Ok(t) if small => match serde_json::from_str::<serde_json::Value>(&t) {
+                Ok(serde_json::Value::Array(a)) => a
+                    .into_iter()
+                    .filter_map(|v| serde_json::from_value(v).ok())
+                    .collect(),
+                Ok(v) => serde_json::from_value(v).ok().into_iter().collect(),
+                Err(_) => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        if parsed.is_empty() {
+            settled.verdicts_unreadable += 1;
+            continue;
+        }
+        for v in parsed {
+            settled.verdicts += 1;
+            let Some(site) = sites.iter().find(|s| s.file == v.file && s.line == v.line) else {
+                settled.verdicts_off_site += 1;
+                continue;
+            };
+            answered.insert((site.file.clone(), site.line));
+            // A site cleared by a guard: a `guard` object, or the
+            // guarantee named with none.
+            if !(v.holds && (v.guard.is_some() || v.guarantee.trim() == "guard")) {
+                continue;
+            }
+            let none = Guard::default();
+            let guard = v.guard.as_ref().unwrap_or(&none);
+            let unplaced = guard_unplaced(&mut sources, site, guard);
+            let mut check = GuardCheck {
+                file: site.file.clone(),
+                line: site.line,
+                guard: guard.name.clone(),
+                placed: unplaced.is_empty(),
+                unplaced,
+                finding_staged: None,
+            };
+            if !check.placed && !staged_at.contains(&(site.file.clone(), site.line)) {
+                let quote = sources
+                    .get(&site.file)
+                    .and_then(|s| s.lines.get(site.line - 1).cloned())
+                    .unwrap_or_default();
+                let class = open_class(site.kind);
+                let id = format!("{LIFETIME_WALK}-open-{next:03}");
+                let func = site.function.as_deref().unwrap_or("(file scope)");
+                let finding = serde_json::json!({
+                    "id": id,
+                    "stable_id": format!("{class}::{}:{}", site.file, site.line),
+                    "framing": [class],
+                    "location": {
+                        "file": site.file,
+                        "line_start": site.line,
+                        "quote": quote,
+                    },
+                    "title": format!(
+                        "{} in {func}() left open: guard `{}` not placed on the path",
+                        site.kind.words(),
+                        guard.name
+                    ),
+                    "summary": format!(
+                        "In {func}() at {}:{} ({}, `{}`), the review cleared the site by the guard \
+                         `{}`, but the guard could not be placed on the path from the call to the \
+                         use: {}. Nothing else cited shows the expectation holding. The review's \
+                         own reason: {}",
+                        site.file,
+                        site.line,
+                        site.kind.words(),
+                        site.callee,
+                        guard.name,
+                        check.unplaced.join("; "),
+                        v.why.trim()
+                    ),
+                    "tier": "MEDIUM",
+                    "threat_model": {
+                        "attacker_capability": "drives the code path that reaches the site",
+                        "harm_path": open_harm(site.kind),
+                    },
+                });
+                let written = std::fs::create_dir_all(&findings_dir).is_ok()
+                    && std::fs::write(
+                        findings_dir.join(format!("finding-{next:03}.json")),
+                        serde_json::to_string_pretty(&finding).unwrap_or_default(),
+                    )
+                    .is_ok();
+                if written {
+                    check.finding_staged = Some(id);
+                    staged_at.insert((site.file.clone(), site.line));
+                    next += 1;
+                }
+            }
+            settled.guards.push(check);
+        }
+    }
+    settled.sites_answered = answered.len();
+    settled
 }
 
 #[cfg(test)]
@@ -1492,5 +2109,218 @@ static void f(struct a *x, struct b *y, struct r *r)
             assert!(!e.contains("line "), "{e}");
             assert!(!e.contains(".c:"), "{e}");
         }
+    }
+
+    const GUARDED: &str = "\
+#include <stdlib.h>
+static void set_busy(struct mod *m, int v)
+{
+  m->busy = v;
+}
+
+static void drop_entry(struct mod *m, struct entry *e)
+{
+  free(e);
+}
+
+int api_pause(struct mod *m, struct entry *e)
+{
+  if(m->busy)
+    m->deferred = 1;
+  drop_entry(m, e);
+  return 0;
+}
+
+int api_remove(struct mod *m, struct entry *e)
+{
+  if(m->busy)
+    return -1;
+  drop_entry(m, e);
+  return 0;
+}
+
+static void update(struct mod *m, struct entry *e)
+{
+  set_busy(m, 1);
+  m->cb(m, e);
+  set_busy(m, 0);
+  e->state = 2;
+}
+";
+
+    /// The 1-based line of `GUARDED` holding `text`, after line `after`.
+    fn at(text: &str, after: usize) -> Cite {
+        let (i, l) = GUARDED
+            .lines()
+            .enumerate()
+            .skip(after)
+            .find(|(_, l)| l.contains(text))
+            .unwrap_or_else(|| panic!("{text}"));
+        Cite {
+            file: "m.c".into(),
+            line: i + 1,
+            quote: l.trim().to_string(),
+        }
+    }
+
+    fn guarded() -> (tempfile::TempDir, Site) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("m.c"), GUARDED).unwrap();
+        let site = sites_in("m.c", GUARDED)
+            .into_iter()
+            .find(|s| s.kind == SiteKind::HeldAcrossCall)
+            .unwrap();
+        (tmp, site)
+    }
+
+    /// A guard through the entry point named in `api`: set before the
+    /// call, the path re-entering there and reaching the free, checked
+    /// by that entry point's `if`.
+    fn guard_via(api: &str) -> Guard {
+        let entry = at(&format!("int {api}("), 0).line;
+        Guard {
+            name: "busy".into(),
+            set: vec![at("set_busy(m, 1);", 0), at("m->busy = v;", 0)],
+            path: vec![
+                at("m->cb(m, e);", 0),
+                at("drop_entry(m, e);", entry),
+                at("free(e);", 0),
+            ],
+            checked: vec![at("if(m->busy)", entry)],
+        }
+    }
+
+    /// A guard set before the call and tested on the path by an `if`
+    /// that leaves it is placed.
+    #[test]
+    fn a_guard_set_before_the_call_and_tested_on_the_path_is_placed() {
+        let (tmp, site) = guarded();
+        let why = guard_unplaced(
+            &mut Sources::new(tmp.path()),
+            &site,
+            &guard_via("api_remove"),
+        );
+        assert!(why.is_empty(), "{why:?}");
+    }
+
+    /// A test whose branch does not stop the path does not guard it.
+    #[test]
+    fn a_guard_tested_by_an_if_that_lets_the_path_go_on_is_not_placed() {
+        let (tmp, site) = guarded();
+        let why = guard_unplaced(
+            &mut Sources::new(tmp.path()),
+            &site,
+            &guard_via("api_pause"),
+        );
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].contains("neither leaves the path"), "{why:?}");
+    }
+
+    /// A test elsewhere than on the cited path, a quote not on its line,
+    /// or a `set` that is not before the call, each leave the guard
+    /// unplaced.
+    #[test]
+    fn a_guard_off_the_path_misquoted_or_set_after_the_call_is_not_placed() {
+        let (tmp, site) = guarded();
+        let mut off = guard_via("api_pause");
+        off.checked = guard_via("api_remove").checked;
+        let why = guard_unplaced(&mut Sources::new(tmp.path()), &site, &off);
+        assert!(why.iter().any(|w| w.contains("not on the path")), "{why:?}");
+
+        let mut misquoted = guard_via("api_remove");
+        misquoted.checked[0].quote = "if(m->idle)".into();
+        let why = guard_unplaced(&mut Sources::new(tmp.path()), &site, &misquoted);
+        assert!(
+            why.iter().any(|w| w.contains("quote is not on that line")),
+            "{why:?}"
+        );
+
+        let mut late = guard_via("api_remove");
+        late.set = vec![at("set_busy(m, 0);", 0), at("m->busy = v;", 0)];
+        let why = guard_unplaced(&mut Sources::new(tmp.path()), &site, &late);
+        assert!(why.iter().any(|w| w.contains("before line")), "{why:?}");
+    }
+
+    fn cite_json(c: &Cite) -> serde_json::Value {
+        serde_json::json!({"file": c.file, "line": c.line, "quote": c.quote})
+    }
+
+    fn guard_json(g: &Guard) -> serde_json::Value {
+        serde_json::json!({
+            "name": g.name,
+            "set": g.set.iter().map(cite_json).collect::<Vec<_>>(),
+            "path": g.path.iter().map(cite_json).collect::<Vec<_>>(),
+            "checked": g.checked.iter().map(cite_json).collect::<Vec<_>>(),
+        })
+    }
+
+    /// A site cleared by a guard the runner cannot place is left open:
+    /// a finding is staged for it in the walk's staging, unless the walk
+    /// staged one at the site. A guard it can place clears the site.
+    #[test]
+    fn settle_stages_a_finding_for_a_site_whose_guard_is_not_placed() {
+        let (tmp, site) = guarded();
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        let verdict = |g: Option<&Guard>| {
+            serde_json::json!({
+                "file": "m.c", "line": site.line, "holds": true, "guarantee": "guard",
+                "why": "the flag blocks re-entrant calls",
+                "guard": g.map(guard_json),
+            })
+        };
+        let write = |name: &str, v: &serde_json::Value| {
+            std::fs::write(staging.join(VERDICTS_DIR).join(name), v.to_string()).unwrap()
+        };
+
+        write("site-001.json", &verdict(Some(&guard_via("api_remove"))));
+        let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
+        assert_eq!((s.verdicts, s.sites_answered), (1, 1));
+        assert!(s.guards[0].placed, "{s:?}");
+        assert!(!staging.join("findings").exists());
+
+        write("site-001.json", &verdict(Some(&guard_via("api_pause"))));
+        let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
+        assert!(!s.guards[0].placed);
+        assert_eq!(
+            s.guards[0].finding_staged.as_deref(),
+            Some("lifetime-review-open-001")
+        );
+        let f: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(staging.join("findings/finding-001.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f["framing"], serde_json::json!(["use_after_free"]));
+        assert_eq!(f["location"]["line_start"], site.line);
+        assert_eq!(f["location"]["quote"], "  m->cb(m, e);");
+        assert!(
+            f["summary"]
+                .as_str()
+                .unwrap()
+                .contains("neither leaves the path"),
+            "{f}"
+        );
+
+        // The walk's own finding at the site, or the one just staged:
+        // nothing more is staged.
+        let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
+        assert_eq!(s.guards[0].finding_staged, None);
+        assert!(!staging.join("findings/finding-002.json").exists());
+
+        // A guard named with nothing cited is not placed either.
+        std::fs::remove_dir_all(staging.join("findings")).unwrap();
+        write("site-001.json", &verdict(None));
+        let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
+        assert!(!s.guards[0].placed);
+        assert!(s.guards[0].finding_staged.is_some());
+
+        // A verdict for no site given, and one that does not parse.
+        write(
+            "site-001.json",
+            &serde_json::json!({"file": "m.c", "line": 1}),
+        );
+        write("site-002.json", &serde_json::json!("x"));
+        let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
+        assert_eq!((s.verdicts_off_site, s.verdicts_unreadable), (1, 1));
     }
 }
