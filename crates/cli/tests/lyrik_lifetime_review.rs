@@ -40,6 +40,15 @@ struct Ran {
 }
 
 fn run(run: &str, include: serde_json::Value, replies: Vec<serde_json::Value>) -> Ran {
+    run_with(run, SOURCE, include, replies)
+}
+
+fn run_with(
+    run: &str,
+    source: &str,
+    include: serde_json::Value,
+    replies: Vec<serde_json::Value>,
+) -> Ran {
     let tmp = tempfile::tempdir().unwrap();
     let (home, data, target) = (
         tmp.path().join("home"),
@@ -55,7 +64,7 @@ fn run(run: &str, include: serde_json::Value, replies: Vec<serde_json::Value>) -
     )
     .unwrap();
     std::fs::create_dir_all(target.join("src")).unwrap();
-    std::fs::write(target.join("src/ev.c"), SOURCE).unwrap();
+    std::fs::write(target.join("src/ev.c"), source).unwrap();
     let model = ScriptedModel::start(replies);
     let pin = serde_json::json!({
         "provider": "ollama", "model": "scripted", "base_url": model.base_url,
@@ -274,6 +283,43 @@ fn a_site_cleared_by_a_guard_not_placed_on_the_path_is_left_open() {
     assert!(
         ran.report
             .contains("1 of them left open (1 findings staged)"),
+        "{}",
+        ran.report
+    );
+}
+
+/// A file with more functions holding sites than one batch carries:
+/// the review is sent the rest in a second turn, so every site found is
+/// given to it, and the run says so.
+#[test]
+fn sites_past_one_batch_are_sent_in_a_later_turn_and_none_is_dropped() {
+    let source: String = (0..26)
+        .map(|n| format!("static void drop{n}(char *p)\n{{\n  free(p);\n}}\n\n"))
+        .collect();
+    let turn = || {
+        vec![
+            call("read_file", serde_json::json!({"path": "src/ev.c"})),
+            done(),
+        ]
+    };
+    let mut replies = vec![call("probe_ping", serde_json::json!({"marker": "ok"}))];
+    for _ in 0..3 {
+        replies.extend(turn());
+    }
+    let ran = run_with("batches", &source, serde_json::json!(["src/ev.c"]), replies);
+    let review = &ran.findings["lifetime_review"];
+    assert_eq!(review["sites_found"], 26, "{review}");
+    assert_eq!(
+        review["batches"],
+        serde_json::json!({"groups_per_batch": 24, "total": 2, "sent": 2}),
+        "{review}"
+    );
+    assert_eq!(review["sites_given"].as_array().unwrap().len(), 26);
+    assert_eq!(review["sites_not_given"], 0);
+    assert_eq!(review["sites_unreviewed"], serde_json::json!([]));
+    assert!(
+        ran.report
+            .contains("lifetime review: 26 sites found; 2 of 2 batches sent (26 groups, 26 sites given); every site found was given"),
         "{}",
         ran.report
     );

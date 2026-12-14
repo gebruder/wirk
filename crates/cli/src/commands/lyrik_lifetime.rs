@@ -28,9 +28,15 @@ use super::lyrik_coverage::ScopedFile;
 /// lifetime sites.
 pub const LIFETIME_WALK: &str = "lifetime-review";
 
-/// The most functions one run's lifetime review is given. Sites are
-/// grouped by function and the groups are taken in [`SiteKind`] order.
+/// The most functions one batch of the lifetime review carries. Sites
+/// are grouped by function and the groups taken in [`SiteKind`] order;
+/// the first batch is in the walk's text and each further one is sent
+/// in a later turn.
 pub const MAX_GROUPS: usize = 24;
+
+/// The most batches one run's lifetime review is sent. Groups past
+/// them are recorded as not reviewed.
+pub const MAX_BATCHES: usize = 8;
 
 /// Lines of a function's code a group carries: the whole function when
 /// it is this short, otherwise this many lines around its sites.
@@ -1381,7 +1387,6 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
         }
     }
     groups.sort_by_key(|g| g.sites.iter().map(|s| s.kind).min());
-    groups.truncate(MAX_GROUPS);
     // A call through a function pointer: the paths the called code can
     // take back into the target to a release, from the call graph.
     let callbacks = groups
@@ -1774,13 +1779,24 @@ pub fn expectation(kind: SiteKind) -> &'static str {
 
 /// The text of the [`LIFETIME_WALK`] skill for `groups`. The runner's
 /// wrapper goes ahead of it as for every walk.
-pub fn skill_text(groups: &[Group]) -> String {
-    let mut kinds: Vec<SiteKind> = groups
+pub fn skill_text(batches: &[Vec<Group>]) -> String {
+    let first_batch: &[Group] = batches.first().map(Vec::as_slice).unwrap_or_default();
+    let mut kinds: Vec<SiteKind> = batches
         .iter()
+        .flatten()
         .flat_map(|g| g.sites.iter().map(|s| s.kind))
         .collect();
     kinds.sort();
     kinds.dedup();
+    let more = if batches.len() > 1 {
+        format!(
+            " This is batch 1 of {}. The runner sends each further batch of sites in a later \
+             turn; review each the same way, numbering verdict files on from the last you wrote.",
+            batches.len()
+        )
+    } else {
+        String::new()
+    };
     let mut out = format!(
         "---\nname: {LIFETIME_WALK}\ndescription: Review each site in the scoped C files where an \
          object's lifetime is at stake against the documented expectation for it\n---\n\n\
@@ -1803,7 +1819,7 @@ pub fn skill_text(groups: &[Group]) -> String {
          as the reproduction contract says. A site whose guarantee the code shows is not a \
          finding: the step record says what guarantees it.\n\n\
          Apply what is known about each class of defect site by site; do not stop at the first \
-         group.\n\n## Verdicts\n\n\
+         group.{more}\n\n## Verdicts\n\n\
          A verdict is a JSON object: `file` and `line` (the site's), `holds` (`true` when the code \
          shows the expectation holding), `guarantee` (one of `reference`, `relookup`, `deferred`, \
          `ownership`, `same_lifetime`, `no_use_after`, `guard`, `none`) and `why`. For a copy of a \
@@ -1840,9 +1856,21 @@ pub fn skill_text(groups: &[Group]) -> String {
         out.push_str(&format!("- **{}**: {}\n", k.words(), expectation(*k)));
     }
     out.push_str("\n## Sites\n");
+    out.push_str(&sites_section(first_batch, 0));
+    out
+}
+
+/// The sites of `groups`, numbered from `first + 1`, each with its code.
+fn sites_section(groups: &[Group], first: usize) -> String {
+    let mut out = String::new();
     for (i, g) in groups.iter().enumerate() {
         let func = g.function.as_deref().unwrap_or("(file scope)");
-        out.push_str(&format!("\n### {}. `{}`, `{}()`\n\n", i + 1, g.file, func));
+        out.push_str(&format!(
+            "\n### {}. `{}`, `{}()`\n\n",
+            first + i + 1,
+            g.file,
+            func
+        ));
         for s in &g.sites {
             let what = match (&s.holder, &s.shares) {
                 (Some(h), Some(c)) => format!(
@@ -1886,6 +1914,39 @@ pub fn skill_text(groups: &[Group]) -> String {
         out.push_str("```\n");
     }
     out
+}
+
+/// The groups split into batches of at most [`MAX_GROUPS`], at most
+/// [`MAX_BATCHES`] of them, and the groups past those.
+pub fn batch(groups: Vec<Group>) -> (Vec<Vec<Group>>, Vec<Group>) {
+    let mut batches: Vec<Vec<Group>> = Vec::new();
+    let mut rest = Vec::new();
+    for g in groups {
+        if let Some(b) = batches.last_mut().filter(|b| b.len() < MAX_GROUPS) {
+            b.push(g);
+        } else if batches.len() < MAX_BATCHES {
+            batches.push(vec![g]);
+        } else {
+            rest.push(g);
+        }
+    }
+    (batches, rest)
+}
+
+/// The prompt that sends batch `k` (0-based, past the first) of the
+/// lifetime review in a later turn.
+pub fn batch_prompt(batches: &[Vec<Group>], k: usize) -> String {
+    let first: usize = batches.iter().take(k).map(Vec::len).sum();
+    format!(
+        "Lifetime review, batch {} of {}: the sites below. Review them as the walk's instructions \
+         say: one step record per group, one verdict per site under `sites/`, numbered on from the \
+         last verdict file you wrote, and a finding for each site where nothing in the code \
+         guarantees the expectation and a path breaks it. The expectations are the walk's.\n\n\
+         ## Sites\n{}",
+        k + 1,
+        batches.len(),
+        sites_section(batches.get(k).map(Vec::as_slice).unwrap_or_default(), first)
+    )
 }
 
 /// Where the lifetime walk writes a verdict per site, under its
@@ -2954,7 +3015,7 @@ static void f(struct a *x, struct b *y, struct r *r)
             lines: 25,
         }];
         let (groups, _) = review(tmp.path(), &files);
-        let text = skill_text(&groups);
+        let text = skill_text(std::slice::from_ref(&groups));
         assert!(text.starts_with("---\nname: lifetime-review\n"), "{text}");
         assert!(
             text.contains("- line 7: call through a function pointer (`socket_cb`)"),
@@ -3309,7 +3370,7 @@ static void update(struct mod *m, struct entry *e)
                 lines: STORES.lines().count(),
             }],
         );
-        let text = skill_text(&groups);
+        let text = skill_text(std::slice::from_ref(&groups));
         assert!(
             text.contains(
                 "- line 4: copy of another object's container stored into a holder \
@@ -3385,13 +3446,13 @@ static void update(struct mod *m, struct entry *e)
             ]
         );
         assert_eq!(site.reentry_paths, vec!["api_pause", "api_remove"]);
-        let text = skill_text(&[Group {
+        let text = skill_text(&[vec![Group {
             file: "m.c".into(),
             function: Some("update".into()),
             sites: vec![site.clone()],
             first_line: 1,
             code: vec![],
-        }]);
+        }]]);
         assert!(
             text.contains(&format!(
                 "  - P1: `api_pause` m.c:{} -> `drop_entry` m.c:{}",
@@ -3543,5 +3604,64 @@ static void later(struct child *child, struct parent *parent)
             .unwrap_or_else(|| panic!("{sites:#?}"));
         assert_eq!(store.holder.as_deref(), Some("child->set.parent"));
         assert_eq!(store.function.as_deref(), Some("later"));
+    }
+
+    fn group(n: usize, kind: SiteKind) -> Group {
+        Group {
+            file: "a.c".into(),
+            function: Some(format!("f{n}")),
+            sites: vec![Site {
+                file: "a.c".into(),
+                line: n,
+                kind,
+                callee: "free".into(),
+                function: Some(format!("f{n}")),
+                holder: None,
+                sources: Vec::new(),
+                shares: None,
+                paths: Vec::new(),
+                reentry_paths: Vec::new(),
+                reentry_paths_unlisted: 0,
+            }],
+            first_line: n,
+            code: vec!["free(p);".into()],
+        }
+    }
+
+    /// Groups past the first batch go into further batches, not away;
+    /// only those past the last batch are left out, for the runner to
+    /// record.
+    #[test]
+    fn groups_past_one_batch_go_into_further_batches() {
+        let groups: Vec<Group> = (1..=MAX_GROUPS * MAX_BATCHES + 3)
+            .map(|n| group(n, SiteKind::Release))
+            .collect();
+        let (batches, rest) = batch(groups);
+        assert_eq!(batches.len(), MAX_BATCHES);
+        assert!(batches.iter().all(|b| b.len() == MAX_GROUPS));
+        assert_eq!(rest.len(), 3);
+
+        let mut few: Vec<Group> = (1..=MAX_GROUPS + 1)
+            .map(|n| group(n, SiteKind::Release))
+            .collect();
+        few[MAX_GROUPS] = group(MAX_GROUPS + 1, SiteKind::SharedCopy);
+        let (batches, rest) = batch(few);
+        assert_eq!((batches.len(), batches[1].len(), rest.len()), (2, 1, 0));
+        let text = skill_text(&batches);
+        assert!(text.contains("This is batch 1 of 2."), "{text}");
+        // The expectation for a kind only a later batch has is in the
+        // walk's text.
+        assert!(text.contains("the question at such a site is the elements' lifetime"));
+        assert!(!text.contains(&format!("line {}:", MAX_GROUPS + 1)));
+        let next = batch_prompt(&batches, 1);
+        assert!(next.starts_with("Lifetime review, batch 2 of 2"), "{next}");
+        assert!(
+            next.contains(&format!(
+                "### {}. `a.c`, `f{}()`",
+                MAX_GROUPS + 1,
+                MAX_GROUPS + 1
+            )),
+            "{next}"
+        );
     }
 }

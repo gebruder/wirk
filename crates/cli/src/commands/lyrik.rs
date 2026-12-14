@@ -1487,6 +1487,9 @@ async fn dispatch_via_agent_runtime(
     // The lifetime sites of the scoped C files, found by the runner. A
     // per-walk run with any gets the walk the runner writes for them.
     let (lifetime_groups, lifetime_sites) = lifetime_review_of(target, config);
+    // In batches: the first in the walk's text, each further one sent in
+    // a later turn; groups past the last batch are recorded unreviewed.
+    let (lifetime_batches, _) = super::lyrik_lifetime::batch(lifetime_groups.clone());
     if let Some(wc) = walks_cfg.as_mut()
         && !lifetime_groups.is_empty()
     {
@@ -1934,8 +1937,11 @@ async fn dispatch_via_agent_runtime(
     // walk's coverage of them is tracked and its gaps sent back to it.
     target_profile.scoped_files =
         super::lyrik_coverage::scoped_files(target, &scope_include(config));
-    target_profile.lifetime_skill =
-        (!lifetime_groups.is_empty()).then(|| super::lyrik_lifetime::skill_text(&lifetime_groups));
+    target_profile.lifetime_skill = (!lifetime_batches.is_empty())
+        .then(|| super::lyrik_lifetime::skill_text(&lifetime_batches));
+    target_profile.lifetime_batches = (1..lifetime_batches.len())
+        .map(|k| super::lyrik_lifetime::batch_prompt(&lifetime_batches, k))
+        .collect();
     // Ask the sandbox what it has before the walks are staged, so a
     // walk's text offers no interpreter the image lacks. Only where a
     // command can run at all: with the sandbox on and a terminal.
@@ -2361,6 +2367,13 @@ async fn dispatch_via_agent_runtime(
     // The lifetime walk's verdicts. A site it cleared by a guard the
     // runner cannot place on the path is left open, and a finding is
     // staged for it ahead of the ledger and the gates.
+    // The lifetime batches the walk was sent: the first, in its text,
+    // and each further one a turn carried.
+    let lifetime_sent = walk_outcomes
+        .iter()
+        .flatten()
+        .find(|o| o.walk_name == super::lyrik_lifetime::LIFETIME_WALK)
+        .map_or(0, |o| if o.started { 1 + o.batches as usize } else { 0 });
     let lifetime_settled = walks_cfg
         .as_ref()
         .filter(|wc| {
@@ -2369,8 +2382,10 @@ async fn dispatch_via_agent_runtime(
                 .any(|w| w == super::lyrik_lifetime::LIFETIME_WALK)
         })
         .map(|_| {
-            let given: Vec<super::lyrik_lifetime::Site> = lifetime_groups
+            let given: Vec<super::lyrik_lifetime::Site> = lifetime_batches
                 .iter()
+                .take(lifetime_sent)
+                .flatten()
                 .flat_map(|g| g.sites.iter().cloned())
                 .collect();
             super::lyrik_lifetime::settle(
@@ -2460,8 +2475,13 @@ async fn dispatch_via_agent_runtime(
     }
     let mut extras = extras.clone();
     if !lifetime_sites.is_empty() {
-        let record =
-            lifetime_review_record(&lifetime_groups, &lifetime_sites, lifetime_settled.as_ref());
+        let record = lifetime_review_record(
+            &lifetime_batches,
+            lifetime_sent,
+            &lifetime_sites,
+            lifetime_settled.as_ref(),
+        );
+        println!("{}", lifetime_batches_line(&record));
         if let Some(settled) = &lifetime_settled {
             println!("{}", lifetime_guards_line(settled));
         }
@@ -4663,6 +4683,10 @@ pub(super) struct WalkOutcome {
     /// Turns the runner sent because the walk ended with scoped lines
     /// unread.
     pub coverage_continuations: u32,
+    /// Whether the walk got as far as its first turn.
+    pub started: bool,
+    /// Turns the runner sent with a further batch of the walk's work.
+    pub batches: u32,
     /// What the walk read of each scoped file. Empty when the run is
     /// scoped to none.
     pub coverage: Vec<WalkFileCoverage>,
@@ -4685,6 +4709,8 @@ impl WalkOutcome {
             truncations: Vec::new(),
             continuations: 0,
             coverage_continuations: 0,
+            started: false,
+            batches: 0,
             coverage: Vec::new(),
             child_cost: None,
         }
@@ -4855,7 +4881,8 @@ fn lifetime_review_of(
 /// What `findings.json` records of the lifetime review: how many sites
 /// were found by kind, and each site the review walk was given.
 fn lifetime_review_record(
-    groups: &[super::lyrik_lifetime::Group],
+    batches: &[Vec<super::lyrik_lifetime::Group>],
+    sent: usize,
     sites: &[super::lyrik_lifetime::Site],
     settled: Option<&super::lyrik_lifetime::Settled>,
 ) -> serde_json::Value {
@@ -4871,14 +4898,36 @@ fn lifetime_review_record(
             )
             .or_insert(0usize) += 1;
     }
-    let given: Vec<&super::lyrik_lifetime::Site> = groups.iter().flat_map(|g| &g.sites).collect();
+    let given_groups: Vec<&super::lyrik_lifetime::Group> =
+        batches.iter().take(sent).flatten().collect();
+    let given: Vec<&super::lyrik_lifetime::Site> =
+        given_groups.iter().flat_map(|g| &g.sites).collect();
+    let reviewed: std::collections::HashSet<(&str, usize)> =
+        given.iter().map(|s| (s.file.as_str(), s.line)).collect();
+    // Every site found and not given to the walk, by name: in a batch
+    // never sent, or past the last batch.
+    let unreviewed: Vec<serde_json::Value> = sites
+        .iter()
+        .filter(|s| !reviewed.contains(&(s.file.as_str(), s.line)))
+        .map(|s| {
+            serde_json::json!({
+                "file": s.file, "line": s.line, "kind": s.kind, "function": s.function,
+            })
+        })
+        .collect();
     let mut record = serde_json::json!({
         "walk": super::lyrik_lifetime::LIFETIME_WALK,
         "sites_found": sites.len(),
         "by_kind": by_kind,
-        "groups_given": groups.len(),
+        "batches": {
+            "groups_per_batch": super::lyrik_lifetime::MAX_GROUPS,
+            "total": batches.len(),
+            "sent": sent.min(batches.len()),
+        },
+        "groups_given": given_groups.len(),
         "sites_given": given,
-        "sites_not_given": sites.len() - given.len(),
+        "sites_not_given": unreviewed.len(),
+        "sites_unreviewed": unreviewed,
     });
     if let (Some(settled), Some(obj)) = (settled, record.as_object_mut()) {
         obj.insert(
@@ -4887,6 +4936,37 @@ fn lifetime_review_record(
         );
     }
     record
+}
+
+/// The line a run prints of what the lifetime walk was given: the
+/// batches sent, and each site it was not given, by file and line.
+fn lifetime_batches_line(record: &serde_json::Value) -> String {
+    let unreviewed: Vec<String> = record["sites_unreviewed"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|s| format!("{}:{}", s["file"].as_str().unwrap_or(""), s["line"]))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut line = format!(
+        "lifetime review: {} sites found; {} of {} batches sent ({} groups, {} sites given)",
+        record["sites_found"],
+        record["batches"]["sent"],
+        record["batches"]["total"],
+        record["groups_given"],
+        record["sites_given"].as_array().map_or(0, Vec::len),
+    );
+    if unreviewed.is_empty() {
+        line.push_str("; every site found was given");
+    } else {
+        line.push_str(&format!(
+            "; {} not reviewed: {}",
+            unreviewed.len(),
+            unreviewed.join(", ")
+        ));
+    }
+    line
 }
 
 /// The line a run prints of the lifetime walk's verdicts and guards.
@@ -5334,6 +5414,13 @@ async fn dispatch_walks_concurrent(
         } else {
             profile.scoped_files.clone()
         };
+        // The lifetime review's sites past its first batch, one turn each.
+        let mut batches_t: std::collections::VecDeque<String> =
+            if name == super::lyrik_lifetime::LIFETIME_WALK {
+                profile.lifetime_batches.iter().cloned().collect()
+            } else {
+                Default::default()
+            };
 
         let h = tokio::spawn(async move {
             // Permit drops on task exit (success or panic) so a
@@ -5426,6 +5513,7 @@ async fn dispatch_walks_concurrent(
                     c.refresh();
                     c.coverage.gaps(&c.files)
                 },
+                move || batches_t.pop_front(),
             )
             .await;
             let coverage = {
@@ -5466,6 +5554,8 @@ async fn dispatch_walks_concurrent(
                 truncations: turns.truncations,
                 continuations: turns.continuations,
                 coverage_continuations: turns.coverage_continuations,
+                started: true,
+                batches: turns.batches,
                 coverage,
                 child_cost: plan_source_t
                     .child

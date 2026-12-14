@@ -522,6 +522,10 @@ pub struct TargetProfile {
     /// installed walk of that name. `None` when the run has no lifetime
     /// sites.
     pub lifetime_skill: Option<String>,
+    /// The prompts of the lifetime review's batches past the first
+    /// ([`super::lyrik_lifetime::batch_prompt`]), each sent in a later
+    /// turn of that walk.
+    pub lifetime_batches: Vec<String>,
 }
 
 /// What the place `exec` runs was found to have, asked once before the
@@ -585,6 +589,7 @@ impl TargetProfile {
             exec_refusal: None,
             scoped_files: Vec::new(),
             lifetime_skill: None,
+            lifetime_batches: Vec::new(),
         }
     }
 
@@ -1391,6 +1396,8 @@ pub struct WalkTurns {
     pub continuations: u32,
     /// Turns sent because the walk ended with scoped lines unread.
     pub coverage_continuations: u32,
+    /// Turns sent with a further batch of the walk's work.
+    pub batches: u32,
     /// Findings staged when the walk stopped.
     pub findings_staged: usize,
 }
@@ -1424,6 +1431,11 @@ pub trait WalkSession {
 /// that lists them, held to the rounds left. It stops when nothing is
 /// unread, the rounds are spent, or a coverage turn read none of the
 /// lines it was sent: the outcome does not rest on the model.
+///
+/// `next_batch` returns the prompt of a further batch of the walk's
+/// work, if there is one, such as the lifetime review's sites past the
+/// first batch. When a turn ends, a batch is sent before any coverage
+/// turn, with the walk's full `rounds` again.
 #[allow(clippy::too_many_arguments)]
 pub async fn drive_walk_turns(
     walk_name: &str,
@@ -1434,12 +1446,14 @@ pub async fn drive_walk_turns(
     session: &mut (impl WalkSession + Send),
     mut staged: impl FnMut() -> Vec<String> + Send,
     mut gaps: impl FnMut() -> Vec<super::lyrik_coverage::Gap> + Send,
+    mut next_batch: impl FnMut() -> Option<String> + Send,
 ) -> WalkTurns {
     let mut prompt = first_prompt;
     let mut skipped = Vec::new();
     let mut truncations = Vec::new();
     let mut continuations = 0;
     let mut coverage_continuations = 0;
+    let mut batches = 0;
     let mut used = 0usize;
     let mut sent_gaps: Option<Vec<super::lyrik_coverage::Gap>> = None;
     loop {
@@ -1460,6 +1474,7 @@ pub async fn drive_walk_turns(
                     truncations,
                     continuations,
                     coverage_continuations,
+                    batches,
                     findings_staged: kept.len(),
                 };
             }
@@ -1475,6 +1490,14 @@ pub async fn drive_walk_turns(
             prompt = continuation_prompt(walk_name, run_id, &kept);
             continue;
         }
+        if let Some(next) = next_batch() {
+            batches += 1;
+            used = 0;
+            sent_gaps = None;
+            session.limit_rounds(rounds);
+            prompt = next;
+            continue;
+        }
         let unread = gaps();
         let progressed = sent_gaps.as_ref().is_none_or(|sent| *sent != unread);
         if unread.is_empty() || used >= rounds || !progressed {
@@ -1484,6 +1507,7 @@ pub async fn drive_walk_turns(
                 truncations,
                 continuations,
                 coverage_continuations,
+                batches,
                 findings_staged: kept.len(),
             };
         }
@@ -1673,6 +1697,7 @@ mod tests {
                 staged_finding_ids(run_dir, RUN_REL, "sink-walk")
             },
             Vec::new,
+            || None,
         )
         .await
     }
@@ -1742,9 +1767,40 @@ mod tests {
                 let c: &super::super::lyrik_coverage::Coverage = &coverage.lock().unwrap();
                 c.gaps(&files)
             },
+            || None,
         )
         .await;
         (out, session)
+    }
+
+    /// Further batches of a walk's work are sent one turn each, every
+    /// turn with the walk's full rounds, and none is dropped.
+    #[tokio::test]
+    async fn each_further_batch_is_sent_in_its_own_turn_with_full_rounds() {
+        let mut session = Reading {
+            turns: vec![(50, None, Ok(())), (55, None, Ok(())), (10, None, Ok(()))],
+            coverage: Default::default(),
+            prompts: Vec::new(),
+            limits: Vec::new(),
+        };
+        let mut batches: std::collections::VecDeque<String> =
+            ["batch 2".to_string(), "batch 3".to_string()].into();
+        let out = drive_walk_turns(
+            "lifetime-review",
+            "r1",
+            "first prompt".to_string(),
+            2,
+            60,
+            &mut session,
+            Vec::new,
+            Vec::new,
+            move || batches.pop_front(),
+        )
+        .await;
+        assert!(out.last.is_ok());
+        assert_eq!(out.batches, 2);
+        assert_eq!(session.prompts, vec!["first prompt", "batch 2", "batch 3"]);
+        assert_eq!(session.limits, vec![60, 60]);
     }
 
     /// A walk that ends with scoped lines unread is sent them, held to

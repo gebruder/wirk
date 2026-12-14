@@ -259,9 +259,14 @@ declared type, a struct or container rather than a string, is a copy of that
 container. Its expectation asks about the elements the copy shares, not about
 where the container is allocated.
 
-It groups the sites by enclosing function, at most 24 groups, callbacks first,
-then inserts, container copies, stores and releases. The run gets one more walk,
-`lifetime-review`, whose text the runner writes, in place of an installed walk.
+It groups the sites by enclosing function, callbacks first, then inserts,
+container copies, stores and releases, and splits the groups into batches of 24,
+at most 8 batches. The run gets one more walk, `lifetime-review`, whose text the
+runner writes, in place of an installed walk. The text carries the first batch;
+each further batch is sent in a later turn of the walk, with the walk's full
+tool rounds. A site in a batch never sent (past the eighth, or after the walk
+stopped) is not dropped silently: `findings.json` lists it under
+`sites_unreviewed`, and the run's summary line names it by file and line.
 For each group the text carries the function's code with line numbers, each site
 and its kind, and the documented expectation for that kind: the CWE entries
 (CWE-415, CWE-416, CWE-672, CWE-825), the CERT C rules (MEM30-C, MEM31-C,
@@ -1883,11 +1888,14 @@ change them:
   walk stopped at the tool round limit, and `stopped_at_cost_ceiling` with
   `ceiling_reached` for a walk stopped at any of the run's ceilings.
 - `lifetime_review`, a top-level object present when the run's scoped C files
-  have lifetime sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
+  have lifetime sites: `walk`, `sites_found`, `by_kind`, `batches`
+  (`groups_per_batch`, `total`, `sent`), `groups_given`,
   `sites_given` (`file`, `line`, `kind`, `callee`, `function`, and for a
   store `holder` and `sources`, for a container copy `shares`, and for a
   callback `reentry_paths`, the entry point of each listed path, and
-  `reentry_paths_unlisted`), `sites_not_given` and `verdicts`: `verdicts`,
+  `reentry_paths_unlisted`), `sites_not_given`, `sites_unreviewed` (`file`,
+  `line`, `kind`, `function` of each site found and not given) and `verdicts`:
+  `verdicts`,
   `sites_answered`, `verdicts_unreadable`, `verdicts_off_site` and `guards`,
   each with `file`, `line`, `guard`, `placed`, `unplaced` (why not),
   `paths_listed`, `paths_uncleared` and `finding_staged`. See lifetime review under
