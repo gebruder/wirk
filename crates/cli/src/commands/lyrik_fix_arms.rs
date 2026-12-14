@@ -593,7 +593,7 @@ impl PatchShape {
     }
 }
 
-fn is_test_path(path: &str) -> bool {
+pub fn is_test_path(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     path.split('/')
         .any(|c| matches!(c, "test" | "tests" | "spec" | "__tests__" | "testdata"))

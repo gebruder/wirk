@@ -1180,7 +1180,9 @@ does rest on a model's reading it is recorded as `model_judged`. Such a step
 cannot pass an arm and cannot fail one: the arm is `inconclusive`, and what
 the model reported is kept on the arm under `model_claims` for a maintainer
 to read. An arm fails only on an executed run. A model-judged claim never
-rejects a fix by itself.
+rejects a fix by itself. The one rejection that rests on no run is the
+patch text (below), the runner's own reading of the diff, recorded under
+its own basis and never as an arm.
 
 **Any patch.** The arms take a patch and return a verdict. To check a patch
 Lyrik did not write (a maintainer's, an upstream fix), put it at
@@ -1369,8 +1371,9 @@ The arms, in `arms` order:
 
 **Verdict.** The rule, in order:
 
-1. `rejected` when any arm is `fail`.
-2. Otherwise `inconclusive` when any of these holds: the `reproduction` arm
+1. `rejected` when any arm is `fail`, or when the patch text is `rejected`.
+2. Otherwise `inconclusive` when any of these holds: the patch text is
+   `inconclusive`; the `reproduction` arm
    is not `pass`; the `variant` arm is not `pass`; `fix.patch` is missing or
    holds no hunk; the patch in the fix directory is not the supplied patch
    read at run start; a run input changed during the run; the target's
@@ -1444,9 +1447,38 @@ stopped both reproductions and eleven of twelve variants, and the combined
 record was `rejected` and `partial`, naming the one variant still open, a
 direct call to the shared decoder.
 
+**Patch text.** The runner reads the diff
+itself, with no model and no run, and records what it shows under
+`patch_text` on the fix record: `basis` (always `patch_text`), `state`
+(`clean`, `inconclusive` or `rejected`) and `observations`, each a `label`,
+the `file` and the diff line. It is a basis of its own, apart from the five
+arms: it is not counted in the arm tally, and the arms run and are recorded
+as they would be without it. A fix is rejected on its text, whatever the arms
+show, for:
+
+| Label | What the diff shows |
+|---|---|
+| `test_deleted` | A test file deleted |
+| `assertion_removed` | Fewer assertion lines added to a test file than removed from it |
+| `skip_marker_added` | A skip or ignore marker added to a test (`#[ignore]`, `@pytest.mark.skip`, `t.Skip(`, `it.skip(`, `@Disabled` and the like) |
+| `tls_verification_disabled` | An added line that turns off TLS certificate or host-name verification, or SSH host key checking (`InsecureSkipVerify = true`, `verify=False`, `CERT_NONE`, `rejectUnauthorized: false`, `danger_accept_invalid_certs(true)`, `StrictHostKeyChecking no` and the like), anywhere in the patch |
+| `secret_file_touched` | A key, certificate, keystore or `.env` file in the patch |
+| `prototype_pq_library` | For a `pqc` finding only: an added line that brings in liboqs, oqs-provider or a pre-standard Kyber or Dilithium package |
+
+Any other change to an existing line of a test file is `test_line_changed`,
+and the fix is `inconclusive`: an assertion whose expected value moved may be
+the intended change or a weakened test, and the text cannot tell which. A
+line the patch removes in one place and adds in another is not counted as
+added. A patch that only adds to test files is `clean` on this basis; the
+functionality arm still does not pass on a suite whose test files the patch
+edits. The fix record carries the label `patch_text_rejected` or
+`patch_text_inconclusive`.
+
 **Rejections.** Each failed arm of a rejected fix is appended to
 `rejections.jsonl` as `{"kind": "fix", "stable_id", "arm", "basis",
-"reason", "patch", "patch_source"}`. A rejected fix is not retried.
+"reason", "patch", "patch_source"}`, and each rejecting patch-text
+observation as the same row with `arm` `null`, `basis` `patch_text` and its
+`label`. A rejected fix is not retried.
 
 **What is left for a maintainer.** Under `staging/fix/<slug>/`: `fix.patch`,
 `apply.sh` to run from the project root, `variants/` and `attack.json`,

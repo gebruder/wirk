@@ -288,7 +288,8 @@ pub struct FixOutcome {
     pub reasons: Vec<String>,
     /// `symptom_patch`, `symptom_patch_claimed`,
     /// `asserted_only_root_cause`, `in_band_root_cause`,
-    /// `root_cause_suspect`, `functionality_unverified`.
+    /// `root_cause_suspect`, `functionality_unverified`,
+    /// `patch_text_rejected`, `patch_text_inconclusive`.
     pub labels: Vec<&'static str>,
     pub arms: Vec<ArmResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -321,6 +322,11 @@ pub struct FixOutcome {
     /// limit, and whether it was stopped at the limit.
     pub agents: Vec<AgentRounds>,
     pub artifacts: Artifacts,
+    /// What the diff itself shows, read by the runner with no model and
+    /// no run: a basis of its own, apart from the arms. `rejected`
+    /// rejects the fix and `inconclusive` holds it short of
+    /// `candidate_fix`, whatever the arms show.
+    pub patch_text: super::lyrik_patch_text::PatchText,
 }
 
 /// The paths a partial fix leaves open.
@@ -1395,11 +1401,41 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
         .iter()
         .filter(|a| a.state == ArmState::Fail)
         .collect();
-    let verdict = if !failed.is_empty() {
+    // The diff's own text, apart from the arms.
+    let patch_text = super::lyrik_patch_text::check(
+        &patch_text,
+        super::lyrik_pqc::is_pqc(&input.confirmed.finding),
+    );
+    let text_rejects = patch_text.state == super::lyrik_patch_text::State::Rejected;
+    match patch_text.state {
+        super::lyrik_patch_text::State::Rejected => labels.push("patch_text_rejected"),
+        super::lyrik_patch_text::State::Inconclusive => labels.push("patch_text_inconclusive"),
+        super::lyrik_patch_text::State::Clean => {}
+    }
+    let verdict = if !failed.is_empty() || text_rejects {
         for a in &failed {
             reasons.push(format!("{} arm failed: {}", a.arm, a.reasons.join("; ")));
         }
+        if text_rejects {
+            reasons.push(format!(
+                "the patch text is rejected: {}",
+                patch_text.reason()
+            ));
+        }
         Verdict::Rejected
+    } else if patch_text.state == super::lyrik_patch_text::State::Inconclusive {
+        reasons.push(format!(
+            "the patch changes existing test lines, which the text cannot tell from a \
+             weakened test: {}",
+            patch_text.reason()
+        ));
+        if !reproduction_passed {
+            reasons.push("the reproduction arm did not pass".to_string());
+        }
+        if !variant_passed {
+            reasons.push("the variant arm did not pass".to_string());
+        }
+        Verdict::Inconclusive
     } else if !reproduction_passed || !variant_passed || !reasons.is_empty() {
         if !reproduction_passed {
             reasons.push("the reproduction arm did not pass".to_string());
@@ -1505,6 +1541,7 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
             recheck: exists("recheck.json"),
             observed: format!("{}/observed.json", input.rel_dir),
         },
+        patch_text,
     }
 }
 
@@ -1672,6 +1709,25 @@ pub fn log_rejections(log_path: &Path, outcomes: &[FixOutcome]) -> Result<usize>
     let mut lines = String::new();
     let mut count = 0;
     for o in outcomes.iter().filter(|o| o.verdict == Verdict::Rejected) {
+        for seen in o.patch_text.rejecting() {
+            let line = serde_json::json!({
+                "kind": "fix",
+                "stable_id": o.stable_id,
+                "arm": serde_json::Value::Null,
+                "basis": o.patch_text.basis,
+                "label": seen.label,
+                "reason": match &seen.text {
+                    Some(t) => format!("{} in {}: {t}", seen.label, seen.file),
+                    None => format!("{} in {}", seen.label, seen.file),
+                },
+                "patch": o.patch.path,
+                "patch_source": o.patch_source,
+                "applied_by": "fix",
+            });
+            lines.push_str(&serde_json::to_string(&line)?);
+            lines.push('\n');
+            count += 1;
+        }
         for a in o.arms.iter().filter(|a| a.state == ArmState::Fail) {
             let line = serde_json::json!({
                 "kind": "fix",
@@ -3365,6 +3421,51 @@ mod tests {
                 reason: "no repo".into()
             }
         );
+    }
+
+    /// The diff's own text rejects a fix the executed arms would carry
+    /// to `candidate_fix`, under its own basis, and the rejection log
+    /// names that basis and no arm.
+    #[test]
+    fn the_patch_text_rejects_a_fix_the_arms_would_pass() {
+        let off = "--- a/src/a.rs\n+++ b/src/a.rs\n\
+            @@ -8,5 +8,7 @@ fn read(b: &[u8]) {\n ctx\n+guard\n+cfg.InsecureSkipVerify = true\n ctx\n";
+        let out = Case::new(off).with_variants(false).judge();
+        assert!(out.arms.iter().all(|a| a.state != ArmState::Fail));
+        assert_eq!(out.verdict, Verdict::Rejected);
+        assert_eq!(out.patch_text.basis, "patch_text");
+        assert_eq!(
+            out.patch_text.state,
+            super::super::lyrik_patch_text::State::Rejected
+        );
+        assert!(out.labels.contains(&"patch_text_rejected"));
+        assert!(
+            out.reasons
+                .iter()
+                .any(|r| r.contains("tls_verification_disabled"))
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("rejections.jsonl");
+        assert_eq!(log_rejections(&log, std::slice::from_ref(&out)).unwrap(), 1);
+        let row: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&log).unwrap().trim()).unwrap();
+        assert_eq!(row["basis"], "patch_text");
+        assert_eq!(row["label"], "tls_verification_disabled");
+        assert!(row["arm"].is_null());
+    }
+
+    /// A change to an existing test line holds the fix short of
+    /// `candidate_fix`; the arms stay as they ran.
+    #[test]
+    fn a_changed_test_line_leaves_the_fix_inconclusive() {
+        let changed = format!(
+            "{SINK_PATCH}--- a/tests/a_test.rs\n+++ b/tests/a_test.rs\n@@ -1,1 +1,1 @@\n\
+             -    assert_eq!(hdr, \"v1\");\n+    assert_eq!(hdr, \"v2\");\n"
+        );
+        let out = Case::new(&changed).with_variants(false).judge();
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        assert!(out.labels.contains(&"patch_text_inconclusive"));
+        assert_eq!(out.patch_text.observations[0].label, "test_line_changed");
     }
 
     #[test]
