@@ -1771,8 +1771,18 @@ pub fn expectation(kind: SiteKind) -> &'static str {
             "After a free or release, no copy of the pointer is used or released again: the holder \
              is cleared or goes out of scope, and every other path that releases the same object, \
              a cleanup routine or a destructor included, either cannot run afterwards or sees the \
-             cleared holder. CWE-415 (double free), CWE-416, CWE-825; CERT C MEM30-C, MEM31-C \
-             (free dynamically allocated memory when no longer needed, exactly once)."
+             cleared holder. An object is also released by the function that matches how it was \
+             made and how it is owned. A reference-counted object, or one that owns \
+             sub-objects, has its own release or free function, which drops one reference and \
+             frees the object and what it owns only when the last goes. Freeing such an object \
+             with the general-purpose deallocator releases its top-level block while the count \
+             still says others hold it, and leaves what it owns behind. A holder that still \
+             points at it then reads freed memory, and its proper release frees it a second \
+             time. So at a release, check that the function called is the one paired with the \
+             object's type and its allocation, not only that the pointer is not used again. \
+             CWE-415 (double free), CWE-416, CWE-825, CWE-762 (mismatched memory management \
+             routines), CWE-763 (release of invalid pointer or reference); CERT C MEM30-C, \
+             MEM31-C (free dynamically allocated memory when no longer needed, exactly once)."
         }
     }
 }
@@ -3025,7 +3035,15 @@ static void f(struct a *x, struct b *y, struct r *r)
             text.contains("    7    m->socket_cb(m, e->fd, e->user);"),
             "{text}"
         );
-        for rule in ["CWE-416", "MEM30-C", "DCL30-C", "CWE-415", "apr_palloc"] {
+        for rule in [
+            "CWE-416",
+            "MEM30-C",
+            "DCL30-C",
+            "CWE-415",
+            "apr_palloc",
+            "CWE-762",
+            "reference-counted object",
+        ] {
             assert!(text.contains(rule), "{rule}");
         }
     }

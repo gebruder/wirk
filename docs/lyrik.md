@@ -269,7 +269,7 @@ stopped) is not dropped silently: `findings.json` lists it under
 `sites_unreviewed`, and the run's summary line names it by file and line.
 For each group the text carries the function's code with line numbers, each site
 and its kind, and the documented expectation for that kind: the CWE entries
-(CWE-415, CWE-416, CWE-672, CWE-825), the CERT C rules (MEM30-C, MEM31-C,
+(CWE-415, CWE-416, CWE-672, CWE-762, CWE-763, CWE-825), the CERT C rules (MEM30-C, MEM31-C,
 DCL30-C), and for stores the allocator's own rule, such as the Apache Portable
 Runtime's, that pool memory lives exactly as long as its pool.
 
