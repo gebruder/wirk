@@ -30,7 +30,8 @@ tagged.
   `lifetime-review` walk the runner writes: each callback, release,
   long-lived insert, and store of a pointer or shallow copy into a holder from
   storage it does not own (found by effect, with declarations read from the
-  file and the headers it includes), with its code and the CWE, CERT C and
+  file and the headers it includes; a copy of a container asks about the
+  elements it shares), with its code and the CWE, CERT C and
   allocator expectation for it. A site the walk clears by a guard is
   cleared only when the runner can place the guard from its cited lines: set
   before the site, and tested on the path to the release or use by an `if`

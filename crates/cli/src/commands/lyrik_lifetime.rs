@@ -44,6 +44,9 @@ pub enum SiteKind {
     HeldAcrossCall,
     /// An insert into a structure that outlives the call.
     LongLivedInsert,
+    /// A copy of another object's container stored into a holder, which
+    /// may share that container's elements.
+    SharedCopy,
     /// A pointer, or a shallow copy of a container of pointers, stored
     /// into a holder from storage the holder does not own.
     StoredReference,
@@ -56,6 +59,7 @@ impl SiteKind {
         match self {
             SiteKind::HeldAcrossCall => "call through a function pointer",
             SiteKind::LongLivedInsert => "insert into a longer-lived structure",
+            SiteKind::SharedCopy => "copy of another object's container stored into a holder",
             SiteKind::StoredReference => {
                 "pointer stored into a holder from storage it does not own"
             }
@@ -80,6 +84,9 @@ pub struct Site {
     /// For a store: the objects the stored value comes from.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// For a copy of a container: the container copied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shares: Option<String>,
 }
 
 /// The sites of one function, with its code.
@@ -347,6 +354,8 @@ pub struct Decls {
     arrays: HashSet<String>,
     /// Declared as neither: a scalar, a struct or a union object.
     others: HashSet<String>,
+    /// For a pointer: the types it is declared to point to.
+    types: HashMap<String, HashSet<String>>,
 }
 
 impl Decls {
@@ -354,8 +363,43 @@ impl Decls {
         self.pointers.extend(other.pointers.iter().cloned());
         self.arrays.extend(other.arrays.iter().cloned());
         self.others.extend(other.others.iter().cloned());
+        for (k, v) in &other.types {
+            self.types
+                .entry(k.clone())
+                .or_default()
+                .extend(v.iter().cloned());
+        }
+    }
+
+    /// Whether `a` and `b` are declared to point to a common type that
+    /// is not a scalar: a struct, a union or a typedef of one, such as a
+    /// container.
+    fn same_pointee(&self, a: &str, b: &str) -> bool {
+        match (self.types.get(a), self.types.get(b)) {
+            (Some(x), Some(y)) => x.intersection(y).any(|t| !is_scalar_type(t)),
+            _ => false,
+        }
     }
 }
+
+/// A type a pointer to which is a string or raw memory, not a container.
+fn is_scalar_type(t: &str) -> bool {
+    const SCALAR: &[&str] = &[
+        "char", "wchar_t", "void", "int", "short", "long", "float", "double", "bool", "_Bool",
+        "unsigned", "signed",
+    ];
+    let digits = t
+        .strip_suffix("_t")
+        .map(|b| b.trim_start_matches('u').trim_start_matches("int"))
+        .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()));
+    SCALAR.contains(&t) || digits || t.ends_with("size_t") || t.ends_with("off_t")
+}
+
+/// Words in a declaration that qualify a type and are not its name.
+const QUALIFIERS: &[&str] = &[
+    "const", "volatile", "restrict", "struct", "union", "enum", "static", "extern", "register",
+    "inline", "unsigned", "signed",
+];
 
 /// Words that start a statement and never a declaration.
 const NOT_A_TYPE: &[&str] = &[
@@ -496,7 +540,16 @@ fn declare(text: &str, d: &mut Decls) {
     if !is_declaration(first) {
         return;
     }
-    let one = |toks: &[Tok], d: &mut Decls| {
+    // The base type of a declaration: its last word before the name
+    // that is not a qualifier.
+    let base_of = |toks: &[Tok]| -> Option<String> {
+        let at = toks.iter().rposition(|t| matches!(t, Tok::Ident(_)))?;
+        toks[..at].iter().rev().find_map(|t| match t {
+            Tok::Ident(w) if !QUALIFIERS.contains(&w.as_str()) => Some(w.clone()),
+            _ => None,
+        })
+    };
+    let one = |toks: &[Tok], base: Option<&String>, d: &mut Decls| {
         let Some(at) = toks.iter().rposition(|t| matches!(t, Tok::Ident(_))) else {
             return;
         };
@@ -510,17 +563,22 @@ fn declare(text: &str, d: &mut Decls) {
         }
         if star || array {
             d.pointers.insert(name.clone());
+            if let Some(b) = base {
+                d.types.entry(name.clone()).or_default().insert(b.clone());
+            }
         } else {
             d.others.insert(name.clone());
         }
     };
-    one(&decl_tokens(first), d);
+    let first_toks = decl_tokens(first);
+    let base = base_of(&first_toks);
+    one(&first_toks, base.as_ref(), d);
     for p in parts.iter().skip(1) {
         let toks = decl_tokens(p);
         if toks.iter().filter(|t| matches!(t, Tok::Ident(_))).count() == 1
             && !toks.contains(&Tok::Other)
         {
-            one(&toks, d);
+            one(&toks, base.as_ref(), d);
         }
     }
 }
@@ -778,17 +836,39 @@ fn pool_alloc(callee: &str) -> bool {
         || ((n.contains("arena") || n.contains("pool")) && n.contains("alloc"))
 }
 
-/// What one right-hand side stores: whether the value is a pointer by
-/// its own shape, the objects it comes from, and the callee, if any.
-fn rhs_sources(rhs: &str, known: &Decls) -> Option<(bool, Vec<String>, Option<String>)> {
+/// What one right-hand side stores.
+struct Stored {
+    /// The value is a pointer by its own shape.
+    pointer: bool,
+    /// The roots of the objects it comes from.
+    sources: Vec<String>,
+    /// The callee, for a call.
+    callee: Option<String>,
+    /// For a call, each argument that is a field of an object: its root,
+    /// the field and its text.
+    fields: Vec<(String, String, String)>,
+}
+
+/// What one right-hand side stores, when it is an address, a path or a
+/// call.
+fn rhs_sources(rhs: &str, known: &Decls) -> Option<Stored> {
     let rhs = strip_casts(rhs);
     if let Some(rest) = rhs.strip_prefix('&') {
         let p = path_of(strip_casts(rest))?;
-        return Some((true, vec![p.root], None));
+        return Some(Stored {
+            pointer: true,
+            sources: vec![p.root],
+            callee: None,
+            fields: Vec::new(),
+        });
     }
     if let Some(p) = path_of(rhs) {
-        let pointer = known.pointers.contains(&p.leaf);
-        return Some((pointer, vec![p.root], None));
+        return Some(Stored {
+            pointer: known.pointers.contains(&p.leaf),
+            sources: vec![p.root],
+            callee: None,
+            fields: Vec::new(),
+        });
     }
     // A call, `callee(args)`, with nothing after it.
     let open = rhs.find('(')?;
@@ -812,6 +892,7 @@ fn rhs_sources(rhs: &str, known: &Decls) -> Option<(bool, Vec<String>, Option<St
         }
     }
     let mut sources = Vec::new();
+    let mut fields = Vec::new();
     for arg in split_top(inner, ',') {
         let arg = strip_casts(arg);
         let (p, addr) = match arg.strip_prefix('&') {
@@ -826,13 +907,18 @@ fn rhs_sources(rhs: &str, known: &Decls) -> Option<(bool, Vec<String>, Option<St
         if !addr && known.others.contains(&p.leaf) && !known.pointers.contains(&p.leaf) {
             continue;
         }
+        if !addr && p.members > 0 {
+            let text: String = arg.split_whitespace().collect();
+            fields.push((p.root.clone(), p.leaf.clone(), text));
+        }
         sources.push(p.root);
     }
-    Some((
-        pool_alloc(&callee_path.leaf),
+    Some(Stored {
+        pointer: pool_alloc(&callee_path.leaf),
         sources,
-        Some(callee_path.leaf),
-    ))
+        callee: Some(callee_path.leaf),
+        fields,
+    })
 }
 
 /// The stores of one function: a pointer, or a container that may hold
@@ -881,9 +967,28 @@ fn stores_in(path: &str, f: &Function, code: &str, header: &str, known: &Decls) 
         if leaf_scalar {
             continue;
         }
-        let Some((pointer, sources, callee)) = rhs_sources(rhs, &all) else {
+        let Some(Stored {
+            pointer,
+            sources,
+            callee,
+            fields,
+        }) = rhs_sources(rhs, &all)
+        else {
             continue;
         };
+        // A copy of a container: a call whose result, of the holder's
+        // declared type, is made from a field of another object of that
+        // same type.
+        let shares = (holder.members > 0)
+            .then(|| {
+                fields
+                    .iter()
+                    .find(|(root, leaf, _)| {
+                        *root != holder.root && all.same_pointee(&holder.leaf, leaf)
+                    })
+                    .map(|(_, _, text)| text.clone())
+            })
+            .flatten();
         let stack_source = sources.iter().any(|s| local.arrays.contains(s));
         if !(leaf_pointer || pointer || stack_source || rhs.trim_start().starts_with('&')) {
             continue;
@@ -901,11 +1006,16 @@ fn stores_in(path: &str, f: &Function, code: &str, header: &str, known: &Decls) 
         out.push(Site {
             file: path.to_string(),
             line,
-            kind: SiteKind::StoredReference,
+            kind: if shares.is_some() {
+                SiteKind::SharedCopy
+            } else {
+                SiteKind::StoredReference
+            },
             callee: callee.unwrap_or_else(|| shown.chars().take(48).collect()),
             function: Some(f.name.clone()),
             holder: Some(holder_text),
             sources,
+            shares,
         });
     }
     out
@@ -976,6 +1086,7 @@ pub fn sites_with(path: &str, text: &str, headers: &Decls) -> Vec<Site> {
                     function: Some(f.name.clone()),
                     holder: None,
                     sources: Vec::new(),
+                    shares: None,
                 });
             }
         }
@@ -1178,6 +1289,21 @@ pub fn expectation(kind: SiteKind) -> &'static str {
              CWE-825, CWE-672 (operation on a resource after expiration or release); CERT C DCL30-C \
              (declare objects with appropriate storage durations), MEM30-C."
         }
+        SiteKind::SharedCopy => {
+            "A copy of a container (an array, list, table or vector) made from another object's \
+             and stored into a holder may copy only the container: its header, its length, its \
+             array of element pointers. The elements, and whatever they point to, stay where the \
+             source put them, so the question at such a site is the elements' lifetime, not the \
+             container's. That the copied container is allocated from the holder's own pool says \
+             nothing about its elements. For each element the copy shares, what allocated it (the \
+             source's pool, a request, a stack frame, a configuration that is replaced), and does \
+             that storage live at least as long as the holder? Copying an array of pointers copies \
+             the pointers, not what they point to; in the Apache Portable Runtime an array or \
+             table copied from another shares the elements the source's pool allocated unless \
+             each element is copied. A holder that outlives the elements points at released \
+             memory. CWE-416, CWE-825, CWE-672; CERT C DCL30-C (declare objects with appropriate \
+             storage durations), MEM30-C."
+        }
         SiteKind::StoredReference => {
             "A pointer stored into a field of an object, into an element, or through a pointer, \
              and a shallow copy of a container that holds pointers (one that copies the container's \
@@ -1237,7 +1363,10 @@ pub fn skill_text(groups: &[Group]) -> String {
          group.\n\n## Verdicts\n\n\
          A verdict is a JSON object: `file` and `line` (the site's), `holds` (`true` when the code \
          shows the expectation holding), `guarantee` (one of `reference`, `relookup`, `deferred`, \
-         `ownership`, `same_lifetime`, `no_use_after`, `guard`, `none`) and `why`. A citation is \
+         `ownership`, `same_lifetime`, `no_use_after`, `guard`, `none`) and `why`. For a copy of a \
+         container, `why` names what allocated the elements the copy shares and whether that \
+         storage lives as long as the holder; where the container itself is allocated does not \
+         answer it. A citation is \
          `{{\"file\", \"line\", \"quote\"}}`, the quote copied from that line.\n\n\
          A site cleared by a guard (a flag, state, counter or lock that code tests to refuse the \
          operation that would break the expectation) has `guarantee` `guard` and a `guard` \
@@ -1266,9 +1395,15 @@ pub fn skill_text(groups: &[Group]) -> String {
         let func = g.function.as_deref().unwrap_or("(file scope)");
         out.push_str(&format!("\n### {}. `{}`, `{}()`\n\n", i + 1, g.file, func));
         for s in &g.sites {
-            let what = match &s.holder {
-                Some(h) => format!("`{}` from `{}`, `{}`", h, s.sources.join("`, `"), s.callee),
-                None => format!("`{}`", s.callee),
+            let what = match (&s.holder, &s.shares) {
+                (Some(h), Some(c)) => format!(
+                    "`{h}` copied from `{c}`, `{}`; answer for the elements the copy shares",
+                    s.callee
+                ),
+                (Some(h), None) => {
+                    format!("`{}` from `{}`, `{}`", h, s.sources.join("`, `"), s.callee)
+                }
+                (None, _) => format!("`{}`", s.callee),
             };
             out.push_str(&format!("- line {}: {} ({what})\n", s.line, s.kind.words()));
         }
@@ -1870,7 +2005,9 @@ fn open_class(kind: SiteKind) -> &'static str {
     match kind {
         SiteKind::HeldAcrossCall => "use_after_free",
         SiteKind::Release => "double_free",
-        SiteKind::LongLivedInsert | SiteKind::StoredReference => "dangling_reference",
+        SiteKind::LongLivedInsert | SiteKind::SharedCopy | SiteKind::StoredReference => {
+            "dangling_reference"
+        }
     }
 }
 
@@ -1885,7 +2022,7 @@ fn open_harm(kind: SiteKind) -> &'static str {
             "another path releases the same object, or uses it, after this release -> double \
              free or use after free"
         }
-        SiteKind::LongLivedInsert | SiteKind::StoredReference => {
+        SiteKind::LongLivedInsert | SiteKind::SharedCopy | SiteKind::StoredReference => {
             "the storage the stored pointer points into is released while the holder lives -> a \
              later use of the holder reads released memory"
         }
@@ -2133,7 +2270,7 @@ static void make(struct dir *dc, struct conn *l, void *r, int port, const char *
     fn stores(sites: &[Site]) -> Vec<(usize, String, Vec<String>)> {
         sites
             .iter()
-            .filter(|s| s.kind == SiteKind::StoredReference)
+            .filter(|s| matches!(s.kind, SiteKind::StoredReference | SiteKind::SharedCopy))
             .map(|s| (s.line, s.holder.clone().unwrap(), s.sources.clone()))
             .collect()
     }
@@ -2168,6 +2305,14 @@ static void make(struct dir *dc, struct conn *l, void *r, int port, const char *
         );
         let copy = all.iter().find(|s| s.line == 4).unwrap();
         assert_eq!(copy.callee, "copy_header_only");
+        // A copy of a container of the holder's type: it asks about the
+        // elements. A pointer from a parameter is a plain store.
+        assert_eq!(copy.kind, SiteKind::SharedCopy);
+        assert_eq!(copy.shares.as_deref(), Some("dc->certs"));
+        for line in [7, 10, 13] {
+            let s = all.iter().find(|s| s.line == line).unwrap();
+            assert_eq!(s.kind, SiteKind::StoredReference, "{s:?}");
+        }
         assert_eq!(copy.function.as_deref(), Some("make"));
     }
 
@@ -2265,6 +2410,7 @@ static void f(struct a *x, struct b *y, struct r *r)
         for k in [
             SiteKind::HeldAcrossCall,
             SiteKind::LongLivedInsert,
+            SiteKind::SharedCopy,
             SiteKind::StoredReference,
             SiteKind::Release,
         ] {
@@ -2578,6 +2724,37 @@ static void update(struct mod *m, struct entry *e)
         assert!(
             why[0].contains("not an identifier or a field expression"),
             "{why:?}"
+        );
+    }
+
+    /// The walk text for a copy of a container asks about the elements
+    /// it shares, not where the container lives.
+    #[test]
+    fn a_shared_copy_site_asks_about_the_elements() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("include")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("include/conn.h"), HEADER).unwrap();
+        std::fs::write(tmp.path().join("src/make.c"), STORES).unwrap();
+        let (groups, _) = review(
+            tmp.path(),
+            &[ScopedFile {
+                path: "src/make.c".into(),
+                lines: STORES.lines().count(),
+            }],
+        );
+        let text = skill_text(&groups);
+        assert!(
+            text.contains(
+                "- line 4: copy of another object's container stored into a holder \
+                 (`l->certs` copied from `dc->certs`, `copy_header_only`; answer for the \
+                 elements the copy shares)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("the question at such a site is the elements' lifetime"),
+            "{text}"
         );
     }
 }

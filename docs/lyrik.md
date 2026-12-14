@@ -253,10 +253,14 @@ field, element or pointee, not a variable of the function's own frame. The value
 is a pointer by the declarations (the file's own, its parameters and locals, and
 the headers it includes with `#include "..."`, found in the target) or by its
 shape (an address, or a pool allocator's result). It comes from an object other
-than the holder's root. A field the declarations make a scalar is not a site.
+than the holder's root. A field the declarations make a scalar is not a site. A
+store whose value is a call made from another object's field of the holder's own
+declared type, a struct or container rather than a string, is a copy of that
+container. Its expectation asks about the elements the copy shares, not about
+where the container is allocated.
 
 It groups the sites by enclosing function, at most 24 groups, callbacks first,
-then inserts, stores and releases. The run gets one more walk,
+then inserts, container copies, stores and releases. The run gets one more walk,
 `lifetime-review`, whose text the runner writes, in place of an installed walk.
 For each group the text carries the function's code with line numbers, each site
 and its kind, and the documented expectation for that kind: the CWE entries
@@ -1866,7 +1870,7 @@ change them:
 - `lifetime_review`, a top-level object present when the run's scoped C files
   have lifetime sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
   `sites_given` (`file`, `line`, `kind`, `callee`, `function`, and for a
-  store `holder` and `sources`), `sites_not_given` and `verdicts`: `verdicts`,
+  store `holder` and `sources`, and for a container copy `shares`), `sites_not_given` and `verdicts`: `verdicts`,
   `sites_answered`, `verdicts_unreadable`, `verdicts_off_site` and `guards`,
   each with `file`, `line`, `guard`, `placed`, `unplaced` (why not) and
   `finding_staged`. See lifetime review under
