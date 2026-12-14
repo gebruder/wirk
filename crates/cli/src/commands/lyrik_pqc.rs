@@ -480,6 +480,7 @@ pub fn rank_finding(finding: &mut Value) -> Ranked {
         .and_then(Value::as_object_mut)
         .expect("checked above");
     obj.insert("family".into(), json!(facts.family.map(Family::name)));
+    obj.insert("use".into(), json!(facts.usage.map(Usage::as_str)));
     if let Some(curve) = &facts.curve {
         obj.insert("curve".into(), json!(curve));
     }
@@ -567,7 +568,8 @@ pub fn class_section() -> String {
          cryptography; and RSA and DH under the 3072-bit minimum of the advisory's CNSA 1.0 \
          table. The advisory does not say any of these is broken. Never write that a curve \
          or algorithm is broken or weaker than another; every algorithm in the class is \
-         equally exposed to Shor's algorithm.\n\n\
+         equally exposed to Shor's algorithm. The advisory's actions are read against TLS \
+         servers at {PQPROBE_NSA_POST}.\n\n\
          **Threat model.** `attacker_capability` for a confidentiality finding is an \
          attacker who records the traffic or data today and later runs Shor's algorithm on a \
          cryptographically relevant quantum computer; for a signature finding, one who \

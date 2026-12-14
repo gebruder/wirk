@@ -4213,6 +4213,19 @@ async fn dispatch_fixes(
                         lyrik_fix_arms::registered_variants(&fix_dir, &layout, &runner.observed());
                     runner.run_variants(&layout, &registered).await;
                 }
+                // A `pqc` finding's compat checks, which the variant
+                // agent wrote and the runner runs: the writer in the
+                // baseline, its data read in both copies, and unknown
+                // identifiers in both.
+                if super::lyrik_pqc::is_pqc(&c.finding)
+                    && let Some(runner) = runner.as_mut()
+                    && runner.prepare(&layout, &revision).await
+                {
+                    let specs = lyrik_fix_arms::compat_specs(&fix_dir, &layout);
+                    for command in lyrik_fix_arms::compat_commands(&specs, &layout) {
+                        runner.run_once(&command).await;
+                    }
+                }
                 let prompt = lyrik_fix::build_recheck_prompt(
                     &c,
                     &run_id_t,

@@ -2249,6 +2249,168 @@ pub fn count_by_arm<'a>(
     out
 }
 
+/// The two checks a `pqc` finding's variant agent writes under
+/// `compat/`, found by their script files, never from a list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompatSpecs {
+    /// `(writer, reader)`, each as run from the project root.
+    pub old_data: Option<(String, String)>,
+    pub fail_closed: Option<String>,
+}
+
+fn compat_script(dir: &Path, stem: &str, layout_dir: &str, rel: &str) -> Option<String> {
+    [("sh", "sh"), ("py", "python3")]
+        .iter()
+        .find(|(ext, _)| dir.join(format!("{stem}.{ext}")).is_file())
+        .map(|(ext, interpreter)| format!("{interpreter} {layout_dir}/{rel}/{stem}.{ext}"))
+}
+
+/// The compat scripts under `fix_dir`.
+pub fn compat_specs(fix_dir: &Path, layout: &Layout) -> CompatSpecs {
+    let old = fix_dir.join("compat/old_data");
+    let writer = compat_script(&old, "write", &layout.dir, "compat/old_data");
+    let reader = compat_script(&old, "read", &layout.dir, "compat/old_data");
+    CompatSpecs {
+        old_data: writer.zip(reader),
+        fail_closed: compat_script(
+            &fix_dir.join("compat/fail_closed"),
+            "run",
+            &layout.dir,
+            "compat/fail_closed",
+        ),
+    }
+}
+
+/// The commands the runner runs for the compat checks, in order: the
+/// writer in the baseline, the reader in the baseline and then in the
+/// patched copy, and the fail-closed check in both.
+pub fn compat_commands(specs: &CompatSpecs, layout: &Layout) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some((writer, reader)) = &specs.old_data {
+        out.push(layout.in_copy("baseline", writer));
+        out.push(layout.in_copy("baseline", reader));
+        out.push(layout.in_copy("patched", reader));
+    }
+    if let Some(check) = &specs.fail_closed {
+        out.push(layout.in_copy("baseline", check));
+        out.push(layout.in_copy("patched", check));
+    }
+    out
+}
+
+/// What one compat check showed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompatResult {
+    /// `old_data` or `fail_closed`.
+    pub check: &'static str,
+    /// The reader or the check, as run from the project root.
+    pub command: String,
+    pub baseline: String,
+    pub patched: String,
+    /// `old_data`: `held` (the patched reader reads the baseline's
+    /// data), `broken` (it does not), `inconclusive` or `not_written`.
+    /// `fail_closed`: `held`, `introduced` (the patched reader accepts
+    /// what it should refuse and the baseline's does not),
+    /// `open_before` (both accept it), `inconclusive` or
+    /// `not_written`.
+    pub outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Read the compat checks from the log.
+pub fn compat_results(log: &Log, layout: &Layout, specs: &CompatSpecs) -> Vec<CompatResult> {
+    let mut out = Vec::new();
+    let unwritten = |check: &'static str, what: &str| CompatResult {
+        check,
+        command: String::new(),
+        baseline: "not_run".into(),
+        patched: "not_run".into(),
+        outcome: "not_written",
+        reason: Some(format!("no {what} under compat/")),
+    };
+    match &specs.old_data {
+        None => out.push(unwritten(
+            "old_data",
+            "old_data/write and old_data/read script",
+        )),
+        Some((writer, reader)) => {
+            let wrote = log.run(&layout.in_copy("baseline", writer));
+            let base = poc(&log.run(&layout.in_copy("baseline", reader)));
+            let patched = patched_poc(log, layout, &layout.in_copy("patched", reader));
+            let wrote_clean = matches!(wrote, Run::Done { success: true, .. });
+            let (outcome, reason) = match (wrote_clean, &base, &patched) {
+                (true, Poc::NotShown, Poc::NotShown) => ("held", None),
+                (true, Poc::NotShown, Poc::Shown) => (
+                    "broken",
+                    Some(
+                        "data the baseline wrote does not decrypt or verify in the patched copy"
+                            .to_string(),
+                    ),
+                ),
+                (true, Poc::NotShown, p) => (
+                    "inconclusive",
+                    Some(format!("the reader in the patched copy: {}", poc_word(p))),
+                ),
+                (true, b, _) => (
+                    "inconclusive",
+                    Some(format!(
+                        "the reader does not read the baseline's own data in the baseline: {}",
+                        poc_word(b)
+                    )),
+                ),
+                (false, _, _) => (
+                    "inconclusive",
+                    Some("the writer did not run clean in the baseline copy".to_string()),
+                ),
+            };
+            out.push(CompatResult {
+                check: "old_data",
+                command: reader.clone(),
+                baseline: poc_word(&base),
+                patched: poc_word(&patched),
+                outcome,
+                reason,
+            });
+        }
+    }
+    match &specs.fail_closed {
+        None => out.push(unwritten("fail_closed", "fail_closed/run script")),
+        Some(check) => {
+            let base = poc(&log.run(&layout.in_copy("baseline", check)));
+            let patched = patched_poc(log, layout, &layout.in_copy("patched", check));
+            let (outcome, reason) = match (&base, &patched) {
+                (_, Poc::NotShown) => ("held", None),
+                (Poc::Shown, Poc::Shown) => (
+                    "open_before",
+                    Some("the baseline's reader accepts it too".to_string()),
+                ),
+                (_, Poc::Shown) => (
+                    "introduced",
+                    Some(
+                        "the patched reader accepts an unknown or disallowed algorithm \
+                         identifier, or an altered header, that the baseline's does not"
+                            .to_string(),
+                    ),
+                ),
+                (_, p) => (
+                    "inconclusive",
+                    Some(format!("in the patched copy: {}", poc_word(p))),
+                ),
+            };
+            out.push(CompatResult {
+                check: "fail_closed",
+                command: check.clone(),
+                baseline: poc_word(&base),
+                patched: poc_word(&patched),
+                outcome,
+                reason,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

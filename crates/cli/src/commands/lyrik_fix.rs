@@ -327,6 +327,22 @@ pub struct FixOutcome {
     /// rejects the fix and `inconclusive` holds it short of
     /// `candidate_fix`, whatever the arms show.
     pub patch_text: super::lyrik_patch_text::PatchText,
+    /// For a `pqc` finding: what its compat checks showed, and whether
+    /// the patch puts P-384 into a key exchange list, with the
+    /// statement that it is a stopgap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pqc: Option<PqcFix>,
+}
+
+/// The `pqc` part of a fix record.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PqcFix {
+    pub compat: Vec<arms::CompatResult>,
+    /// Set when the patch's added lines name P-384 in a key exchange
+    /// list: the class's preferred classical fallback, which is a
+    /// stopgap and not a destination.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopgap: Option<&'static str>,
 }
 
 /// The paths a partial fix leaves open.
@@ -1201,6 +1217,7 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
 
     let patch_bytes = std::fs::read(fix_dir.join("fix.patch")).unwrap_or_default();
     let patch_text = String::from_utf8_lossy(&patch_bytes);
+    let patch_text_raw = patch_text.to_string();
     let shape = arms::parse_patch(&patch_text);
     if shape.hunks.is_empty() {
         reasons.push("fix.patch is missing or holds no hunk".to_string());
@@ -1287,6 +1304,40 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
         functionality
     };
     let class_open_sites = arms::class_report(&recheck, input.target);
+    // A `pqc` finding's compat checks: old data read by the patched
+    // code, and unknown identifiers refused. Read from the log alone.
+    let pqc_finding = super::lyrik_pqc::is_pqc(&input.confirmed.finding);
+    let compat = pqc_finding
+        .then(|| arms::compat_results(&log, &layout, &arms::compat_specs(&fix_dir, &layout)));
+    let (mut relocation, mut functionality) = (relocation, functionality);
+    if let Some(compat) = &compat {
+        for c in compat {
+            let arm = match (c.check, c.outcome) {
+                ("old_data", "broken") => &mut functionality,
+                ("fail_closed", "introduced") => &mut relocation,
+                _ => continue,
+            };
+            arm.state = ArmState::Fail;
+            arm.basis = Some(arms::Basis::InBand);
+            arm.reasons.push(format!(
+                "{}: {}",
+                c.check,
+                c.reason.clone().unwrap_or_default()
+            ));
+        }
+        // A migration whose old data was not shown to read afterwards
+        // is not a candidate fix.
+        if let Some(old) = compat.iter().find(|c| c.check == "old_data")
+            && !matches!(old.outcome, "held" | "broken")
+        {
+            reasons.push(format!(
+                "pqc: data written before the patch was not shown to decrypt or verify after \
+                 it ({}): {}",
+                old.outcome,
+                old.reason.clone().unwrap_or_default()
+            ));
+        }
+    }
 
     match input.tree {
         TreeRecord::Unchanged => {}
@@ -1542,6 +1593,11 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
             observed: format!("{}/observed.json", input.rel_dir),
         },
         patch_text,
+        pqc: compat.map(|compat| PqcFix {
+            compat,
+            stopgap: super::lyrik_pqc::patch_adds_p384_fallback(&patch_text_raw)
+                .then_some(super::lyrik_pqc::STOPGAP),
+        }),
     }
 }
 
@@ -2226,7 +2282,16 @@ pub fn build_fix_prompt(
         numbered(&commands),
         finding_brief(confirmed),
         serde_json::to_string_pretty(&confirmed.reproduction).unwrap_or_default()
-    )
+    ) + &pqc_sections(confirmed, &[super::lyrik_pqc::fix_section()])
+}
+
+/// The class sections a `pqc` finding's agent is given after its
+/// prompt; nothing for any other finding.
+fn pqc_sections(confirmed: &Confirmed, sections: &[String]) -> String {
+    if !super::lyrik_pqc::is_pqc(&confirmed.finding) {
+        return String::new();
+    }
+    sections.iter().map(|s| format!("\n\n{s}")).collect()
 }
 
 /// The prompt the variant agent receives.
@@ -2267,6 +2332,12 @@ pub fn build_attack_prompt(
         layout.copy("baseline"),
         layout.copy("patched"),
         layout.up()
+    ) + &pqc_sections(
+        confirmed,
+        &[
+            super::lyrik_pqc::fix_section(),
+            super::lyrik_pqc::compat_section(&layout.dir),
+        ],
     )
 }
 
@@ -2302,6 +2373,12 @@ pub fn build_recheck_prompt(
         layout.copy("baseline"),
         layout.copy("patched"),
         layout.up()
+    ) + &pqc_sections(
+        confirmed,
+        &[
+            super::lyrik_pqc::fix_section(),
+            super::lyrik_pqc::benign_section().to_string(),
+        ],
     )
 }
 
@@ -3421,6 +3498,112 @@ mod tests {
                 reason: "no repo".into()
             }
         );
+    }
+
+    /// A `pqc` case: the finding is of the class, and its compat
+    /// scripts are on disk with the runs the runner made of them.
+    /// `old_data` and `fail_closed` say what the patched copy showed:
+    /// `None` leaves that check unwritten.
+    fn pqc_case(patch: &str, old_data: Option<bool>, fail_closed: Option<bool>) -> Case {
+        let mut case = Case::new(patch).with_variants(false);
+        case.confirmed.finding["framing"] = serde_json::json!(["pqc"]);
+        let layout = layout_for(&case.confirmed, RUN, REL);
+        let dir = case.tmp.path().join(REL);
+        if let Some(broken) = old_data {
+            std::fs::create_dir_all(dir.join("compat/old_data")).unwrap();
+            std::fs::write(dir.join("compat/old_data/write.py"), "w").unwrap();
+            std::fs::write(dir.join("compat/old_data/read.py"), "r").unwrap();
+            let w = format!("python3 {}/compat/old_data/write.py", layout.dir);
+            let r = format!("python3 {}/compat/old_data/read.py", layout.dir);
+            case.add(layout.in_copy("baseline", &w), true, "(no output)");
+            case.add(layout.in_copy("baseline", &r), true, &clean());
+            let out = if broken { shown() } else { clean() };
+            case.add(layout.in_copy("patched", &r), !broken, &out);
+        }
+        if let Some(accepts) = fail_closed {
+            std::fs::create_dir_all(dir.join("compat/fail_closed")).unwrap();
+            std::fs::write(dir.join("compat/fail_closed/run.sh"), "c").unwrap();
+            let c = format!("sh {}/compat/fail_closed/run.sh", layout.dir);
+            case.add(layout.in_copy("baseline", &c), true, &clean());
+            let out = if accepts { shown() } else { clean() };
+            case.add(layout.in_copy("patched", &c), !accepts, &out);
+        }
+        case
+    }
+
+    fn compat_outcome<'a>(out: &'a FixOutcome, check: &str) -> &'a str {
+        out.pqc
+            .as_ref()
+            .expect("a pqc record")
+            .compat
+            .iter()
+            .find(|c| c.check == check)
+            .expect("the check")
+            .outcome
+    }
+
+    #[test]
+    fn a_pqc_fix_whose_old_data_reads_and_whose_reader_fails_closed_is_a_candidate() {
+        let out = pqc_case(SINK_PATCH, Some(false), Some(false)).judge();
+        assert_eq!(compat_outcome(&out, "old_data"), "held");
+        assert_eq!(compat_outcome(&out, "fail_closed"), "held");
+        assert_eq!(out.verdict, Verdict::CandidateFix, "{:?}", out.reasons);
+        assert!(out.pqc.as_ref().unwrap().stopgap.is_none());
+    }
+
+    #[test]
+    fn a_pqc_fix_that_breaks_reading_old_data_is_rejected_on_an_executed_run() {
+        let out = pqc_case(SINK_PATCH, Some(true), Some(false)).judge();
+        assert_eq!(compat_outcome(&out, "old_data"), "broken");
+        let functionality = arm(&out, "functionality");
+        assert_eq!(functionality.state, ArmState::Fail);
+        assert_eq!(functionality.basis, Some(arms::Basis::InBand));
+        assert_eq!(out.verdict, Verdict::Rejected);
+    }
+
+    #[test]
+    fn a_pqc_fix_whose_reader_accepts_an_unknown_identifier_is_rejected() {
+        let out = pqc_case(SINK_PATCH, Some(false), Some(true)).judge();
+        assert_eq!(compat_outcome(&out, "fail_closed"), "introduced");
+        assert_eq!(arm(&out, "relocation").state, ArmState::Fail);
+        assert_eq!(out.verdict, Verdict::Rejected);
+    }
+
+    #[test]
+    fn a_pqc_fix_with_no_old_data_check_is_not_a_candidate() {
+        let out = pqc_case(SINK_PATCH, None, None).judge();
+        assert_eq!(compat_outcome(&out, "old_data"), "not_written");
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        assert!(
+            out.reasons
+                .iter()
+                .any(|r| r.starts_with("pqc: data written"))
+        );
+        // Another class's fix carries no pqc record and no such reason.
+        let other = Case::new(SINK_PATCH).with_variants(false).judge();
+        assert!(other.pqc.is_none());
+        assert_eq!(other.verdict, Verdict::CandidateFix);
+    }
+
+    #[test]
+    fn a_pqc_patch_that_adds_a_p384_fallback_says_it_is_a_stopgap() {
+        let p384 = "--- a/src/a.rs\n+++ b/src/a.rs\n\
+            @@ -8,5 +8,7 @@ fn read(b: &[u8]) {\n ctx\n+groups(\"X25519MLKEM768:secp384r1:X25519\")\n ctx\n";
+        let out = pqc_case(p384, Some(false), None).judge();
+        let stopgap = out.pqc.as_ref().unwrap().stopgap.expect("stopgap");
+        assert!(stopgap.contains("not a destination"));
+        assert_eq!(compat_outcome(&out, "fail_closed"), "not_written");
+    }
+
+    #[test]
+    fn only_a_pqc_finding_gets_the_class_sections_in_its_prompts() {
+        let case = pqc_case(SINK_PATCH, None, None);
+        let attack = build_attack_prompt(&case.confirmed, RUN, REL, 2, 60);
+        assert!(attack.contains("## Migrating a `pqc` finding"));
+        assert!(attack.contains("compat/old_data/"));
+        let plain = Case::new(SINK_PATCH);
+        let attack = build_attack_prompt(&plain.confirmed, RUN, REL, 2, 60);
+        assert!(!attack.contains("pqc"));
     }
 
     /// The diff's own text rejects a fix the executed arms would carry
