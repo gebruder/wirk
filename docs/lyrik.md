@@ -103,7 +103,9 @@ scorers into a consensus, and does not send findings to any delivery channel.
 - **Opt-in Semgrep prescreen.** With `scanner.semgrep.enabled` set, the runner
   invokes a pinned Semgrep version before the LLM passes, materializes
   taint/dataflow candidates as seeds the model rules on, and records
-  `lyrik.scanner.dispatched` with the binary version and ruleset sha. A
+  `lyrik.scanner.dispatched` with the binary version and ruleset sha; a run
+  that sets `pqc.enabled` also passes the `pqc` class's ruleset and records
+  its sha. A
   missing binary or version mismatch degrades to LLM-only.
 - **Tool-call preflight.** Before any target-touching work the runner probes
   the configured model through the same dispatch path, with one tool defined
@@ -136,6 +138,12 @@ scorers into a consensus, and does not send findings to any delivery channel.
   `funnel` nor `inference`, the rate-limit and context-overflow paths carry
   `inference` only, and `--use-fixture` carries none. See
   [Reports and audit](#reports-and-audit).
+- **The `pqc` class**, with `pqc.enabled` in the run config: classical
+  public-key cryptography that Shor's algorithm breaks, ranked by the NSA
+  advisory PP-26-4956 inventory list inside each use, seeded by its own
+  Semgrep rules, and migrated in defender mode with checks that old data
+  still reads and unknown algorithm identifiers fail closed. See
+  [The `pqc` class](#the-pqc-class).
 - **JSON findings schema** with a reference validator and a SARIF emitter.
 
 ## Setup
@@ -403,7 +411,8 @@ Confidentiality is the pin: there is no `confidential: true` flag, so pinning
 the resolved phase to Privatemode or Tinfoil is the mechanism. A `score` pin
 does not apply while a `framing` pin is present.
 
-The bundled single-call skill assesses two framings, `auth` and `injection`.
+The bundled single-call skill assesses two framings, `auth` and `injection`,
+and the [`pqc` class](#the-pqc-class) too when the run sets `pqc.enabled`.
 A walk may report a finding of any class: `framing` is the finding's class, a
 lower-case name such as `memory_safety`, `unbounded_alloc` or
 `race_condition`. The SARIF emitter carries named rules for nine classes
@@ -1858,6 +1867,298 @@ arm it feeds carries that note; the arm's state is still what the commands that
 did run show.
 
 
+## The `pqc` class
+
+The `pqc` class covers classical public-key cryptography that Shor's
+algorithm breaks on a cryptographically relevant quantum computer. In
+defender mode the fix step proposes a migration to post-quantum cryptography
+for each confirmed `pqc` finding, and the arms check it like any other fix.
+A run assesses the class when its config sets:
+
+```json
+{ "pqc": { "enabled": true } }
+```
+
+The staged Lyrik skill and every staged walk then carry the class's section
+(`class_section`, `crates/cli/src/commands/lyrik_pqc.rs`), and the per-run
+log records `lyrik.pqc.enabled`. A run without the setting stages the same
+prompts and scans with the same ruleset as before. A walk can still report a
+`pqc` finding in such a run; the runner ranks it the same way.
+
+**What it covers.** RSA (encryption, key wrapping and signatures, at any
+size), finite-field Diffie-Hellman, DSA, ECDH, ECDSA, EdDSA (Ed25519, Ed448),
+X25519 and X448, and pairing-based cryptography (BLS signatures, BN curves).
+
+**What it leaves alone.** Password hashing (argon2id, scrypt, bcrypt,
+PBKDF2); HMAC-SHA-256 and HS256 tokens; SHA-256 where a protocol fixes it
+(git object IDs, AWS SigV4, webhook signatures, TLS cipher suites,
+Subresource Integrity, lockfile digests); hashes with no security purpose
+(cache keys, ETags, deduplication); AES-128, which is not an emergency; and
+the classical half inside a hybrid (`X25519MLKEM768`, `SecP256r1MLKEM768`,
+`SecP384r1MLKEM1024`, `mlkem768x25519-sha256`, X-Wing, an HPKE ML-KEM
+hybrid). A hybrid stays secure as long as either half holds. A finding that
+declares itself inside a hybrid is ranked `INFO` with that reason. A
+dependency that is declared and never called is not a finding.
+
+**Keys and secrets.** The class text tells walks and fix agents not to open,
+print, copy, rotate or delete private keys, certificates, keystores, `.env`
+files or tokens in the target, and to name such a file by its path only; a
+harness that needs a key generates a throwaway one. The pqc ruleset excludes
+those paths from every rule, and a patch that touches one is rejected on its
+text. The file tools do not refuse a read of such a file: the rule is the
+text's, and the run's session log shows any read that broke it.
+
+### The `pqc` object and the ranking
+
+Every `pqc` finding carries an object `pqc`. The walk writes what the code
+shows: `algorithm`, `curve`, `key_bits` (the RSA or DH modulus), `dh_group`,
+`use` (`key_exchange`, `key_wrapping`, `encryption_to_public_key`,
+`signature_long_lived` or `signature_short_lived`), `hybrid`, `library` and
+`blocked_on` (what the use waits on when the installed library has no
+post-quantum primitive for it). The runner reads those facts and writes the
+rest:
+
+- `tier`, replacing the staged one. A staged tier that differs is recorded as
+  `lyrik.finding.tier_corrected` with the original and the new value, and
+  counted in the walk's `funnel` entry as `tier_corrected`. A `pqc` finding
+  without an algorithm of the class and a use is recorded as
+  `lyrik.pqc.unranked` and keeps its staged tier.
+- `family`, and `curve` and `use` in one spelling (`P-256` for
+  `prime256v1`, `secp256r1` and `ES256`).
+- `quantum_exposure`: `attack` (`shor`), a `statement` that is the same for
+  every algorithm in the class, P-384 and P-521 included, and
+  `harvest_now_decrypt_later`, true for key exchange, key wrapping and
+  encryption to a public key.
+- `advisory_inventory`: `rank` (`flagged`, `not_flagged` or
+  `undetermined`), the `statement` behind it, the advisory text it rests on
+  (`quote`) and the advisory's URL (`source`). It is kept apart from
+  `quantum_exposure`, so a reader can tell the ranking reason from the
+  quantum exposure.
+- `stopgap`, on a key exchange finding with `blocked_on` set: where no hybrid
+  ML-KEM group is available, prefer P-384 for the classical key exchange, as
+  a stopgap and not a destination.
+
+The tier follows the use first, then the advisory's inventory list inside
+each use:
+
+| Use | Listed or undetermined | Not listed |
+|---|---|---|
+| `key_exchange`, `key_wrapping`, `encryption_to_public_key` | `HIGH` | `MEDIUM` |
+| `signature_long_lived` | `MEDIUM` | `LOW` |
+| `signature_short_lived` | `LOW` | `INFO` |
+
+Traffic and data recorded today can be decrypted once a quantum computer
+exists, so the uses that protect confidentiality come first; a signature can
+only be forged by someone who holds one when it is checked, so short-lived
+signatures come last. No `pqc` finding is `CRITICAL`: none of these
+algorithms is broken today.
+
+The inventory list is the first action of NSA Cybersecurity Advisory
+PP-26-4956, [Immediate Actions to Push Toward Post-Quantum][nsa-pp-26-4956]
+(December 2026), which asks organizations to record the algorithms each
+system uses, "particularly checking for algorithms not approved in CNSA 2.0
+or CNSA 1.0 (e.g., DSA, elliptic curves other than P-384 or P-521 for ECDH or
+ECDSA, EdDSA, deprecated Diffie-Hellman groups, pairing-based
+cryptography)". Its second action names "deprecated DH options (e.g., IKE
+groups 22-24)", and its CNSA 1.0 table sets, for RSA and for DH, a "Minimum
+3072-bit modulus for all classification levels". So `flagged` is:
+
+- DSA, EdDSA, and pairing-based cryptography;
+- ECDH or ECDSA on any curve other than P-384 or P-521 (X25519, X448,
+  P-256, secp256k1 and the rest);
+- RSA under a 3072-bit modulus;
+- finite-field DH under a 3072-bit modulus, and the RFC 5114 groups (IKE
+  groups 22 to 24).
+
+`not_flagged` is P-384, P-521, and RSA and DH at 3072 bits or more. P-521
+is not in the advisory's CNSA 1.0 table; it ranks with P-384 because the
+first action names curves other than P-384 or P-521. `undetermined` is a
+finding whose curve, modulus or group the code does not show; it ranks with
+the listed uses until they are shown.
+
+The advisory does not say any of the listed algorithms is broken, and the
+reason it lists them may not be quantum at all. A finding says that the
+ranking follows the advisory's list, and nothing in a finding, a patch or
+this page says a listed curve is broken or weaker than P-384. Every
+algorithm in the class is equally exposed to Shor's algorithm. The
+quantum-safe scanner the seeds are adapted from gives P-256 and P-384 the
+same severity; this class does not.
+[What the NSA's Immediate Post-Quantum Actions Ask of TLS Servers][pqp-nsa]
+reads the advisory's actions against TLS servers, and the
+[pqprobe.com timeline][pqp-timeline] places it among the other deadlines and
+statements.
+
+### Seeds
+
+With `scanner.semgrep.enabled` and `pqc.enabled` both set, the runner passes
+a second embedded ruleset to the pinned Semgrep beside the base one,
+`crates/cli/src/commands/lyrik_semgrep_pqc_rules.yml`, and adds
+`pqc_ruleset_url` and `pqc_ruleset_sha` to the `lyrik.scanner.dispatched`
+row. A run without `pqc.enabled` scans with the base ruleset alone. Each rule
+id starts `lyrik.pqc.`; a seed carries the rule id as the ruleset declares
+it, with no directory before it, and a rule that matches a line more than
+once gives one seed for it. A seed is a candidate the walks rule on, as for
+any seed.
+
+| Rules | What they raise |
+|---|---|
+| `rsa-encryption`, `pgp-encrypt` | RSA encryption and key wrapping, OpenPGP public-key encryption |
+| `kex-curve-listed`, `kex-curve-p384-p521`, `kex-curve-unstated` | Key agreement on X25519, X448 or P-256; on P-384 or P-521; on a curve not named on the line |
+| `dh-group-under-minimum`, `dh-group-minimum-met`, `dh-unstated` | Finite-field DH groups under 3072 bits and the RFC 5114 groups; groups of 3072 bits or more; DH with no group on the line |
+| `tls-groups-pinned`, `ssh-kex-pinned`, `godebug-pq-off` | A TLS group list or SSH `KexAlgorithms` set without a hybrid; `GODEBUG` turning Go's hybrid off |
+| `kms-key-spec-listed`, `kms-key-spec-p384-rsa3072` | Cloud KMS asymmetric key specs, split the same way |
+| `rsa-signature`, `sig-listed`, `sig-p384-p521`, `ecdsa-curve-unstated`, `dsa`, `pairing` | RSA keys and signatures; EdDSA and ECDSA on P-256 or secp256k1; ECDSA on P-384 or P-521; ECDSA with no curve on the line; DSA; pairing-based cryptography |
+| `curve-listed`, `curve-p384-p521` | A curve named alone, split the same way |
+| `cert-or-key-generation` | Certificate and key generation in code and scripts |
+| `dependency-listed`, `dependency-p384` | Declared dependencies that provide only classical public-key cryptography |
+
+A rule that names a curve raises a listed curve and P-384 or P-521 under
+different rule ids, so the walks see the ranking in the seed. A line that
+names a hybrid is left out of the key exchange and signature rules. Key,
+certificate, keystore and `.env` files, and test paths (`test/`, `tests/`,
+`testdata/`, `fixtures/`, `*_test.go`, `test_*.py` and the like), are
+excluded from every rule.
+
+The patterns are adapted from the quantum-safe skill's scanner. Its rules for
+legacy TLS versions, DES, RC4, ECB, MD5, SHA-1, JWT `none`, non-cryptographic
+random numbers and CBC are not ported: none is a quantum problem. Its AES-128
+rule is not ported, since AES-128 is on the list above. Pre-standard Kyber
+and Dilithium names are not something Shor's algorithm breaks and have no
+rule; liboqs and oqs-provider are a patch-text rejection, not a seed. Its
+inline-private-key rule and its key file scan are not ported, because they
+read key files. A run has no Python at run time: the rules run under the
+Semgrep binary the scanner already pins. CI runs the rule tests
+(`crates/cli/tests/lyrik_pqc_semgrep_rules.rs`) under that version in the
+`pqc-rules` job, installed from `.github/semgrep-requirements.txt` with every
+package checked against its hash.
+
+### Citation
+
+A `pqc` finding's citation is checked by its own sub-gate,
+`pqc_structural`, whatever its title says. The cited line and the two lines
+either side, with every post-quantum hybrid name taken out, must name the
+family `pqc.algorithm` states: an RSA, DH, DSA, ECDH, ECDSA, EdDSA or
+pairing token. A line whose only classical algorithm sits inside a hybrid
+does not resolve, and neither does a finding that names no algorithm of the
+class. A primitive chosen two or more lines from the cited one is not seen.
+`findings.json` carries the sub-gate's counts in `citation_check` only when
+the run had a `pqc` finding.
+
+### How a migration is checked
+
+The fix agents of a `pqc` finding get the class's rules after their prompt:
+
+- **Never implement cryptography.** The language's standard library, the
+  platform TLS stack, or a mature audited library only. liboqs, oqs-provider
+  and pre-standard Kyber or Dilithium packages are prototypes. Where the
+  installed library has no hybrid or post-quantum primitive for the use, no
+  patch is written.
+- **Key exchange** moves to a hybrid ML-KEM group, `X25519MLKEM768`, or
+  `SecP384r1MLKEM1024` where a policy calls for it, with a classical
+  fallback kept for peers that cannot do the hybrid. In that fallback, and
+  wherever the stack has no hybrid, P-384 goes ahead of P-256 and X25519,
+  marked at the line as a stopgap until a hybrid is available, not a
+  destination. Mozilla recommends enabling P-384 for key exchange where
+  X25519MLKEM768 cannot be deployed, and Firefox will put P-384 ahead of
+  X25519 and P-256 where the hybrid is unavailable, as
+  [Chrome's Date for P-256 CA Keys and Firefox's P-384 Order][pqp-browsers]
+  sets out with what Chrome, Edge, Firefox, Apple and Vivaldi announced. The
+  same post found that in nginx an explicit list of classical groups switches
+  the hybrid off, so a list that puts P-384 first must still name the hybrid.
+- **Signatures** move to ML-DSA (FIPS 204), or SLH-DSA (FIPS 205) where
+  verification must hold for many years. Verifiers accept old and new
+  signatures while signers switch.
+- **Readers accept old and new formats; writers switch.**
+
+A run reaches no network, so a reproduction runs the cited code in process
+and shows which primitive ran: through a spy on the library call, the
+algorithm identifier in what the code wrote, or the TLS or SSH configuration
+a function builds, with any handshake run over an in-memory pipe. The five
+arms then run as for any finding. The benign-input harness prints round-trip
+results (the decrypted text, `verified` or `rejected`, the class of group
+negotiated), never ciphertexts or signatures, which differ on every run and
+by design after the patch.
+
+Two more checks are written by the `fix-attack` agent under the fix
+directory's `compat/` and run by the runner, after the variants. The reader
+and the fail-closed check follow the reach marker and exit status contract of
+a reproduction; the writer only has to exit zero:
+
+- `compat/old_data/`: a writer runs in the baseline copy, calls the project's
+  own code to encrypt, wrap or sign a fixed input under a throwaway key, and
+  leaves its output in `fixture/`. A reader then runs in the baseline copy,
+  as a control, and in the patched copy, and fails when the baseline's data no
+  longer decrypts or verifies. For a TLS or SSH configuration the reader
+  instead runs an in-process handshake with a client that offers only P-384,
+  then only X25519. Shown in the patched copy (`broken`), the functionality
+  arm fails and the fix is rejected. Anything short of `held` (the check
+  unwritten, the writer not clean, the control not passing, a run that did
+  not reach its marker) leaves the verdict `inconclusive`: a `pqc` migration
+  is not a `candidate_fix` until old data was shown to read after it.
+- `compat/fail_closed/`: the reader is handed an unknown algorithm
+  identifier, a disallowed one and an altered header, in both copies. Accepted
+  in the patched copy and not in the baseline (`introduced`), the relocation
+  arm fails and the fix is rejected. Accepted in both is `open_before` and
+  recorded. Where the code has no algorithm identifier the check is left
+  unwritten.
+
+The patch text rejects a `pqc` fix that turns off TLS or SSH verification,
+deletes or skips a test, removes an assertion, touches a key or secret file,
+or adds a prototype post-quantum library; see the patch-text paragraph under
+[Defender fix step](#defender-fix-step). The fix record carries `pqc`: the
+`compat` results (`check`, `command`, `baseline`, `patched`, `outcome`,
+`reason`) and, when the patch's added lines put P-384 into a group list,
+`stopgap` with the statement that it is a stopgap and not a destination. The
+compat scripts are written after the plan is shown, so each of their
+commands is asked on its own.
+
+**What these checks do not catch.** A hand-written combiner, KDF or padding
+inside a patch is a model's reading, not a run: the patch text catches the
+prototype libraries by name and nothing more. Nothing checks that the library
+a patch uses is mature or that the installed version offers the primitive in
+production. Data the target keeps outside the repository (backups, a
+managed database, a cloud KMS) is not read, and neither is infrastructure
+outside it.
+
+### Sources
+
+- National Security Agency, [Immediate Actions to Push Toward
+  Post-Quantum][nsa-pp-26-4956], Cybersecurity Advisory PP-26-4956 (December
+  2026): actions 1 and 2 and Table II, quoted above.
+- [What the NSA's Immediate Post-Quantum Actions Ask of TLS Servers][pqp-nsa],
+  [Chrome's Date for P-256 CA Keys and Firefox's P-384 Order][pqp-browsers],
+  and the [timeline][pqp-timeline], pqprobe.com.
+- The class rules, the migration guidance and the scanner patterns are
+  adapted from the quantum-safe agent skill,
+  <https://github.com/DrCintas/quantum-safe>, commit bd93c57, under the MIT
+  licence:
+
+  > Copyright (c) 2026 dr_cintas
+  >
+  > Permission is hereby granted, free of charge, to any person obtaining a
+  > copy of this software and associated documentation files (the
+  > "Software"), to deal in the Software without restriction, including
+  > without limitation the rights to use, copy, modify, merge, publish,
+  > distribute, sublicense, and/or sell copies of the Software, and to permit
+  > persons to whom the Software is furnished to do so, subject to the
+  > following conditions:
+  >
+  > The above copyright notice and this permission notice shall be included
+  > in all copies or substantial portions of the Software.
+  >
+  > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  > IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  > FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+  > THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+  > FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  > DEALINGS IN THE SOFTWARE.
+
+[nsa-pp-26-4956]: https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF
+[pqp-nsa]: https://pqprobe.com/blog/nsa-immediate-actions-cohort-scans
+[pqp-browsers]: https://pqprobe.com/blog/chrome-p256-ca-keys-firefox-p384-check
+[pqp-timeline]: https://pqprobe.com/timeline
+
 ## Agent configuration in the scanned repository
 
 Some tracked files make an agent or editor session that is opened in a
@@ -2055,7 +2356,7 @@ without a marker and exits zero.
 
 ### Carried outside the schema
 
-Fifteen additions sit outside the schema contract. The validator tolerates unknown
+Sixteen additions sit outside the schema contract. The validator tolerates unknown
 keys, so they do not change `schema_version`, and a later minor release may
 change them:
 
@@ -2135,7 +2436,9 @@ change them:
   `patch_source` (`supplied` or `generated`), `inputs`, `reasons`, `labels`,
   `arms`, `fix_locality`, `variant_minimum`, `root_cause_claim`, `variants`,
   `partial` (when the fix is partial), `untested_paths`, `class_open_sites`,
-  `patch`, `fix_model`, `target_tree`, `agents` and `artifacts`.
+  `patch`, `fix_model`, `target_tree`, `agents`, `artifacts`, `patch_text`
+  (the [patch-text basis](#defender-fix-step)) and, for a `pqc` finding,
+  `pqc` (its compat checks and any `stopgap`).
   A `verdict` of `fix` in a `findings.json` from 3.3.1 or earlier was read
   from the fix agent's own report and is unverified. See
   [Defender fix step](#defender-fix-step).
@@ -2146,6 +2449,9 @@ change them:
 - `origin` on a finding, when the walk traced it: `file`, `line_start` and
   `function`, the code where the invariant violation starts, as distinct from
   `location`, where it surfaces.
+- `pqc` on a `pqc` finding: the facts the walk stated, and `family`,
+  `advisory_inventory`, `quantum_exposure` and, where it applies, `stopgap`,
+  which the runner writes. See [The `pqc` class](#the-pqc-class).
 
 ## Reports and audit
 
@@ -2181,7 +2487,10 @@ sub-gate, and `corrected`, `mismatch` and `unquoted` across them; what the run
 set aside is in
 `audit.log`, one row each: `lyrik.candidate.declined`,
 `lyrik.candidate.unaddressed`, `lyrik.finding.refused`,
-`lyrik.finding.framing_stripped` and `lyrik.finding.grade_corrected`.
+`lyrik.finding.framing_stripped` and `lyrik.finding.grade_corrected`, and
+for the `pqc` class `lyrik.finding.tier_corrected` and `lyrik.pqc.unranked`.
+The `pqc_structural` sub-gate's counts are in the block only when the run had
+a `pqc` finding.
 
 **Unparseable staged findings.** After each walk turn the runner rewrites any
 staged finding or rejection whose strings hold raw control characters (a tab
@@ -2196,7 +2505,8 @@ run is kept.
 and the SARIF report carries it under the run's `properties.lyrik.funnel`:
 
 - `walks`, one entry per walk (`lyrik` for single-call mode): `emitted`,
-  `refused`, `framing_stripped`, `grade_corrected`, `brocard_removed`
+  `refused`, `framing_stripped`, `grade_corrected`, `tier_corrected` (when
+  above zero: `pqc` findings whose staged tier differed), `brocard_removed`
   (candidates a defender-mode rejection removed), `checks_not_executed` (step
   records naming a command the run has no `exec` row for), and the `skipped`
   steps from its `lyrik.walk.completed` row.

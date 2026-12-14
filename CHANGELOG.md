@@ -62,6 +62,22 @@ tagged.
   it a finding with executed evidence; without one it stays unreviewed, as
   `no_driver` where the review gave no driver after a second ask
   ([lyrik.md](docs/lyrik.md#the-run-config-configjson)).
+- Lyrik's `pqc` class, with `"pqc": {"enabled": true}` in the run config:
+  RSA, finite-field DH, DSA, ECDH, ECDSA, EdDSA, X25519, X448 and
+  pairing-based cryptography, which Shor's algorithm breaks. The runner sets
+  a `pqc` finding's tier from the facts it states: confidentiality uses
+  first, long-lived signatures next, short-lived last, and inside each use
+  the algorithms NSA advisory PP-26-4956 lists to inventory (DSA, EdDSA,
+  curves other than P-384 or P-521, RSA and DH under 3072 bits, deprecated
+  DH groups, pairings) above the rest. The ranking reason and the quantum
+  exposure are recorded apart. With `scanner.semgrep.enabled` a second
+  ruleset seeds the walks; CI runs its tests under the pinned Semgrep. A
+  defender-mode migration is a candidate fix only when data written before
+  the patch still decrypts or verifies after it, and is rejected when the
+  patched reader accepts an unknown algorithm identifier. Rules, migration
+  guidance and scanner patterns adapted from the MIT-licensed quantum-safe
+  skill (Copyright (c) 2026 dr_cintas)
+  ([lyrik.md](docs/lyrik.md#the-pqc-class), `lyrik_pqc_semgrep_rules.rs`).
 - A per-walk Lyrik run whose scoped files include C source gets a
   `lifetime-review` walk the runner writes: each callback, release,
   long-lived insert, and store of a pointer or shallow copy into a holder from
@@ -112,6 +128,14 @@ tagged.
   with them escaped after each walk turn, and one that still cannot be parsed
   is dropped on its own and listed under `unparseable_findings`; the rest of
   the run is kept (`an_unparseable_staged_finding_is_dropped_alone_and_listed`).
+- A defender-mode fix is rejected on its patch text, a basis recorded apart
+  from the arms, when it deletes a test, removes assertions, adds a skip
+  marker, turns off TLS or SSH verification or touches a key or secret file;
+  another change to an existing test line leaves it inconclusive
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
+- A Semgrep seed's rule id is the id its ruleset declares, without the run
+  directory Semgrep put before it, and a rule matching a line twice gives one
+  seed.
 - The Lyrik sign-off's `envelope` line names the runtime its commands run
   under, as an approval card does (`runtime: gVisor (runsc)`), and why it cannot
   run there when it is not registered (`the_envelope_line_names_the_runtime`).
