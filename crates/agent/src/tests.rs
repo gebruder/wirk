@@ -14689,8 +14689,8 @@ mod obo_identity {
 // and assert the client actually ran (exit 127 is failed, not passed),
 // and the raw-socket test asserts bash reached the connect attempt.
 //
-// Requires rootful Docker (the proxy binds the bridge gateway, which is
-// not a host interface under a rootless runtime) plus the
+// Requires rootful Docker (under a rootless runtime the sidecar cannot
+// open the broker socket) plus the
 // `curlimages/curl` and `debian:bookworm-slim` images. Skips cleanly
 // otherwise.
 // ---------------------------------------------------------------------------

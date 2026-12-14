@@ -1,13 +1,12 @@
 //! The networks and sidecar container that give one sandbox its only
 //! route out.
 //!
-//! Two networks, because the sandbox and its proxy need different
-//! reach. The internal network is `Internal`, so nothing on it has a
-//! route off the host; the sandbox joins only this one. The sidecar
-//! joins it too, plus the egress network, which is an ordinary bridge
-//! and is the only path to the internet. The sandbox therefore cannot
-//! reach anything except the sidecar, and the sidecar is the only
-//! thing that can reach out, to addresses the broker hands it.
+//! The sandbox joins only the internal network: an `Internal` bridge,
+//! with no route off the host and inter-container traffic on, whose one
+//! other member is the sidecar. The sidecar also joins the egress
+//! network, an ordinary bridge, and connects only to addresses the
+//! broker hands it. The host's own address on the internal bridge,
+//! where the runtime gives it one, is not filtered here.
 
 use std::collections::HashMap;
 use std::net::IpAddr;

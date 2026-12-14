@@ -15,13 +15,11 @@
 //!
 //! # Topology
 //!
-//! The sandbox container is attached to a per-exec Docker network
-//! created with `Internal: true` and inter-container communication
-//! disabled, so it has no default route and no reach to any sibling
-//! container. The single reachable endpoint is this proxy, listening
-//! on the network's gateway address. A process in the container that
-//! ignores `HTTP_PROXY` and opens a raw socket does not bypass the
-//! allowlist; it fails to route anywhere.
+//! The sandbox joins only a per-exec `Internal` bridge network whose one
+//! other member is its sidecar, the `HTTP_PROXY` it is given
+//! (`wirken_sandbox::egress_net`). A raw socket that ignores the proxy
+//! has no route off the host; the host's own address on that bridge is
+//! not filtered here.
 //!
 //! # Properties
 //!
