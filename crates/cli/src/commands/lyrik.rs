@@ -2768,6 +2768,22 @@ async fn dispatch_via_agent_runtime(
         audit,
     )
     .context("aggregate findings");
+    if let Ok(funnel) = &aggregated
+        && funnel.merged.unparseable > 0
+    {
+        let by_walk: Vec<String> = funnel
+            .walks
+            .iter()
+            .filter(|(_, w)| w.unparseable > 0)
+            .map(|(name, w)| format!("{name} {}", w.unparseable))
+            .collect();
+        println!(
+            "{} staged finding(s) could not be parsed and were dropped ({}); every other finding \
+             is kept; findings.json lists them under unparseable_findings",
+            funnel.merged.unparseable,
+            by_walk.join(", ")
+        );
+    }
     // Defender mode: a fix per confirmed finding, before the chain
     // closes so the fix agents' rows land on it. Writes only under
     // staging/fix/, which is why the parent staging/ stays behind.
@@ -5806,6 +5822,7 @@ fn aggregate_findings_multi(
         })
         .collect();
     let mut tagged: Vec<(Option<String>, serde_json::Value)> = Vec::new();
+    let mut unparseable: Vec<serde_json::Value> = Vec::new();
     let mut consumed: Vec<PathBuf> = Vec::new();
     let mut rejected: Vec<lyrik_brocards::Rejection> = Vec::new();
     let mut step_records: Vec<lyrik_steps::AcceptedStep> = Vec::new();
@@ -5970,10 +5987,26 @@ fn aggregate_findings_multi(
         }
         let mut walk_side_matched = vec![false; walk_side.len()];
         for p in &entries {
-            let body =
-                std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
-            let mut parsed: serde_json::Value = serde_json::from_str(&body)
-                .with_context(|| format!("parse staged finding {}", p.display()))?;
+            // A staged finding that cannot be read even with the control
+            // characters in its strings escaped is dropped on its own,
+            // with why; every other finding of the run is kept.
+            let mut parsed = match super::lyrik_walks::read_staged_json(p) {
+                Ok(v) => v,
+                Err(why) => {
+                    counts.unparseable += 1;
+                    let file = p
+                        .strip_prefix(dest.parent().unwrap_or(Path::new("")))
+                        .unwrap_or(p)
+                        .display()
+                        .to_string();
+                    let entry = serde_json::json!({
+                        "walk": walk_name, "file": file, "error": why,
+                    });
+                    audit.emit("lyrik.finding.unparseable", entry.clone())?;
+                    unparseable.push(entry);
+                    continue;
+                }
+            };
             counts.emitted += 1;
             match conform_framing(&mut parsed) {
                 FramingOutcome::Kept => {}
@@ -6183,6 +6216,7 @@ fn aggregate_findings_multi(
     let funnel = Funnel {
         merged: MergedFunnel {
             emitted: walks.values().map(|w| w.emitted).sum(),
+            unparseable: walks.values().map(|w| w.unparseable).sum(),
             refused: walks.values().map(|w| w.refused).sum(),
             brocard_removed: walks.values().map(|w| w.brocard_removed).sum(),
             collapsed,
@@ -6246,7 +6280,11 @@ fn aggregate_findings_multi(
         "reproductions": reproductions,
         "findings": findings,
     });
-    write_findings_with_funnel(dest, with_extras(body, extras), &funnel, audit)?;
+    let mut body = with_extras(body, extras);
+    if !unparseable.is_empty() {
+        body["unparseable_findings"] = serde_json::Value::Array(unparseable);
+    }
+    write_findings_with_funnel(dest, body, &funnel, audit)?;
     for source in consumed {
         std::fs::remove_dir_all(&source)
             .with_context(|| format!("remove staging dir {}", source.display()))?;
@@ -6334,6 +6372,10 @@ fn finding_evidence<'a>(
     best
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Funnel key for the single-call turn, which has no walk name.
 const SINGLE_CALL_KEY: &str = "lyrik";
 
@@ -6343,6 +6385,10 @@ const SINGLE_CALL_KEY: &str = "lyrik";
 struct WalkFunnel {
     /// Staged findings read.
     emitted: usize,
+    /// Staged findings that could not be parsed, dropped, and listed
+    /// under `unparseable_findings`; not counted in `emitted`.
+    #[serde(skip_serializing_if = "is_zero")]
+    unparseable: usize,
     /// Not written: no framing in the 1.1 enum.
     refused: usize,
     framing_stripped: usize,
@@ -6360,6 +6406,9 @@ struct WalkFunnel {
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
 struct MergedFunnel {
     emitted: usize,
+    /// Staged findings dropped because they could not be parsed.
+    #[serde(skip_serializing_if = "is_zero")]
+    unparseable: usize,
     refused: usize,
     /// Candidates removed by a defender-mode brocard rejection.
     brocard_removed: usize,
@@ -7092,19 +7141,26 @@ fn aggregate_findings(source: &Path, dest: &Path, run_id: &str) -> Result<()> {
     }
     entries.sort();
     let mut findings = Vec::with_capacity(entries.len());
+    let mut unparseable = Vec::new();
     for p in &entries {
-        let body = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
-        let parsed: serde_json::Value = serde_json::from_str(&body)
-            .with_context(|| format!("parse staged finding {}", p.display()))?;
-        findings.push(parsed);
+        match super::lyrik_walks::read_staged_json(p) {
+            Ok(v) => findings.push(v),
+            Err(why) => unparseable.push(serde_json::json!({
+                "file": p.file_name().map(|n| n.to_string_lossy().to_string()),
+                "error": why,
+            })),
+        }
     }
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "schema_version": super::lyrik_validate::schema_version_for(&findings),
         "run_id": run_id,
         "produced_at": wirken_time::now().to_rfc3339(),
         "lyrik_version": LYRIK_VERSION,
         "findings": findings,
     });
+    if !unparseable.is_empty() {
+        body["unparseable_findings"] = serde_json::Value::Array(unparseable);
+    }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -9431,6 +9487,96 @@ mod tests {
     /// aggregator collapses the shared one and keeps the unique
     /// one, producing a findings.json with two entries plus the
     /// dedup contract on the merged record.
+    /// A staged finding with a raw tab in a quote is read with the tab
+    /// escaped; one that cannot be read at all is dropped on its own,
+    /// listed under `unparseable_findings` and counted in the funnel, and
+    /// every other finding of the run is kept.
+    #[test]
+    fn an_unparseable_staged_finding_is_dropped_alone_and_listed() {
+        let tmp = tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        let sink_dir = staging.join("sink-walk").join("findings");
+        let diff_dir = staging.join("differential-walk").join("findings");
+        write_finding(
+            &sink_dir,
+            "finding-001.json",
+            &finding("src/a.c", 10, "auth", "MEDIUM"),
+        );
+        // A quote copied from tab-indented source, the tab written raw.
+        let mut tabbed = serde_json::to_string(&finding("src/b.c", 20, "auth", "LOW")).unwrap();
+        tabbed = tabbed.replacen("\"src/b.c\"", "\"src/b.c\",\"note\":\"\t\tmemcpy(x)\"", 1);
+        std::fs::create_dir_all(&diff_dir).unwrap();
+        std::fs::write(diff_dir.join("finding-001.json"), &tabbed).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&tabbed).is_err());
+        std::fs::write(diff_dir.join("finding-002.json"), "{\"id\": \"cut off").unwrap();
+
+        let dest = tmp.path().join("findings.json");
+        let sources = vec![
+            (Some("sink-walk".to_string()), sink_dir),
+            (Some("differential-walk".to_string()), diff_dir),
+        ];
+        let mut audit =
+            super::AuditLogger::open(&tmp.path().join("audit.log"), "sample/run-009", true)
+                .unwrap();
+        let funnel = aggregate_findings_multi(
+            &sources,
+            &dest,
+            "sample/run-009",
+            true,
+            &Default::default(),
+            tmp.path(),
+            &super::Extras::new(),
+            &Default::default(),
+            None,
+            lyrik_brocards::Mode::Pentest,
+            None,
+            &mut audit,
+        )
+        .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dest).unwrap()).unwrap();
+        let files: Vec<&str> = body["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["location"]["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(files.len(), 2, "{body}");
+        assert!(
+            files.contains(&"src/a.c") && files.contains(&"src/b.c"),
+            "{files:?}"
+        );
+        let dropped = body["unparseable_findings"].as_array().unwrap();
+        assert_eq!(dropped.len(), 1, "{body}");
+        assert_eq!(dropped[0]["walk"], "differential-walk");
+        assert!(
+            dropped[0]["file"]
+                .as_str()
+                .unwrap()
+                .ends_with("finding-002.json")
+        );
+        assert_eq!(funnel.merged.unparseable, 1);
+        assert_eq!(body["funnel"]["merged"]["unparseable"], 1, "{body}");
+    }
+
+    /// After a turn the runner rewrites a staged finding whose strings
+    /// hold raw control characters, so it parses as written.
+    #[test]
+    fn a_raw_tab_in_a_staged_quote_is_escaped_after_the_turn() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("staging/sink-walk/findings");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("finding-001.json"),
+            "{\"quote\": \"\tx\", \"n\": 1}",
+        )
+        .unwrap();
+        super::super::lyrik_walks::repair_staged(tmp.path());
+        let text = std::fs::read_to_string(dir.join("finding-001.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["quote"], "\tx");
+    }
+
     #[test]
     fn aggregate_findings_multi_dedups_per_walk_inputs() {
         let tmp = tempdir().unwrap();
@@ -10525,6 +10671,7 @@ mod tests {
             .into(),
             merged: super::MergedFunnel {
                 emitted: 4,
+                unparseable: 0,
                 refused: 1,
                 brocard_removed: 0,
                 collapsed: 0,

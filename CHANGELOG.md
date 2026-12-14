@@ -65,6 +65,10 @@ tagged.
 
 ### Changed
 
+- A staged Lyrik finding whose strings hold raw control characters is rewritten
+  with them escaped after each walk turn, and one that still cannot be parsed
+  is dropped on its own and listed under `unparseable_findings`; the rest of
+  the run is kept (`an_unparseable_staged_finding_is_dropped_alone_and_listed`).
 - The Lyrik sign-off's `envelope` line names the runtime its commands run
   under, as an approval card does (`runtime: gVisor (runsc)`), and why it cannot
   run there when it is not registered (`the_envelope_line_names_the_runtime`).

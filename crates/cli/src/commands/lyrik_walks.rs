@@ -1320,6 +1320,7 @@ pub fn staged_index(run_dir: &Path, run_rel: &str) -> Vec<IndexEntry> {
 /// Write `staging/index.json` for a run. Written whole to a temporary
 /// file and renamed, so a walk reading it never sees half of it.
 pub fn write_staged_index(run_dir: &Path, run_rel: &str) -> Result<usize> {
+    repair_staged(run_dir);
     let entries = staged_index(run_dir, run_rel);
     let staging = run_dir.join("staging");
     std::fs::create_dir_all(&staging).with_context(|| format!("create {}", staging.display()))?;
@@ -1329,6 +1330,94 @@ pub fn write_staged_index(run_dir: &Path, run_rel: &str) -> Result<usize> {
         .with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, &dest).with_context(|| format!("write {}", dest.display()))?;
     Ok(entries.len())
+}
+
+/// `text` with each control character inside a JSON string written as
+/// its escape (`\t`, `\n`, `\r`, `\u00XX`): a walk that copies a quote
+/// from tab-indented source writes the tab raw, which strict JSON
+/// refuses. Characters outside strings are left as they are.
+pub fn escape_string_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                out.push(c);
+                continue;
+            }
+            match c {
+                '\\' => {
+                    escaped = true;
+                    out.push(c);
+                }
+                '"' => {
+                    in_string = false;
+                    out.push(c);
+                }
+                '\t' => out.push_str("\\t"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        } else {
+            if c == '"' {
+                in_string = true;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Read a staged record: as written, or with control characters in its
+/// strings escaped when it does not parse as written. The error is why
+/// neither parses.
+pub fn read_staged_json(path: &Path) -> std::result::Result<serde_json::Value, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    match serde_json::from_str(&text) {
+        Ok(v) => Ok(v),
+        Err(first) => {
+            serde_json::from_str(&escape_string_controls(&text)).map_err(|_| first.to_string())
+        }
+    }
+}
+
+/// Rewrite each staged finding and rejection that parses only once the
+/// control characters in its strings are escaped, so every later reader
+/// of the staging sees valid JSON. Run after each walk turn.
+pub fn repair_staged(run_dir: &Path) {
+    let staging = run_dir.join("staging");
+    let walks = std::fs::read_dir(&staging).into_iter().flatten().flatten();
+    for walk in walks.filter(|e| e.path().is_dir()) {
+        for sub in ["findings", "rejections"] {
+            let files = std::fs::read_dir(walk.path().join(sub))
+                .into_iter()
+                .flatten()
+                .flatten();
+            for f in files {
+                let p = f.path();
+                if p.extension().is_none_or(|x| x != "json") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                if serde_json::from_str::<serde_json::Value>(&text).is_ok() {
+                    continue;
+                }
+                let fixed = escape_string_controls(&text);
+                if fixed != text && serde_json::from_str::<serde_json::Value>(&fixed).is_ok() {
+                    let tmp = p.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+                    if std::fs::write(&tmp, &fixed).is_ok() {
+                        let _ = std::fs::rename(&tmp, &p);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The ids of the findings a walk has staged, in file order.

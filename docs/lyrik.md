@@ -2048,6 +2048,15 @@ set aside is in
 `lyrik.candidate.unaddressed`, `lyrik.finding.refused`,
 `lyrik.finding.framing_stripped` and `lyrik.finding.grade_corrected`.
 
+**Unparseable staged findings.** After each walk turn the runner rewrites any
+staged finding or rejection whose strings hold raw control characters (a tab
+copied from tab-indented source, say) with those characters escaped, so it
+parses. A staged finding that still cannot be parsed at aggregation is dropped
+on its own: `findings.json` lists it under `unparseable_findings` (`walk`,
+`file`, `error`), the per-run log records `lyrik.finding.unparseable`, the run
+prints how many were dropped from which walks, and every other finding of the
+run is kept.
+
 **Funnel.** `findings.json` carries `funnel`, the run prints it at the end,
 and the SARIF report carries it under the run's `properties.lyrik.funnel`:
 
@@ -2056,6 +2065,9 @@ and the SARIF report carries it under the run's `properties.lyrik.funnel`:
   (candidates a defender-mode rejection removed), `checks_not_executed` (step
   records naming a command the run has no `exec` row for), and the `skipped`
   steps from its `lyrik.walk.completed` row.
+- `unparseable`, in a walk's entry and in `merged`, when any of its staged
+  findings could not be parsed: counted apart from `emitted`, and outside
+  the check below.
 - `merged`: `emitted`, `refused`, `brocard_removed`, `collapsed` (findings
   folded into another at the same location by dedup) and `kept` (this run's
   own findings in `findings.json`). When the run carried findings from the
