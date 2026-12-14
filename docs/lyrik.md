@@ -273,7 +273,10 @@ A verdict that clears a site by a guard (a flag, state, counter or lock the code
 tests) cites three chains of lines: where the guard is set, from the site's
 function before the site; the path from the site to the release or use the guard
 prevents; and the `if` on that path that tests it, through to the line that
-reads the guard. Each list is one chain or a list of chains; one `set` chain
+reads the guard. The guard is named by its variable or by a field or pointer
+expression, which names the field it ends in (`m->busy` and `m->state.busy`
+both name `busy`); a name that is neither, such as a call, leaves the site open.
+Each list is one chain or a list of chains; one `set` chain
 must hold, and every path given must be stopped by a `checked` chain on it. Each
 line after the first in a chain is in a function the line before calls, or later
 in the same function; after a call through a function

@@ -1241,7 +1241,8 @@ pub fn skill_text(groups: &[Group]) -> String {
          `{{\"file\", \"line\", \"quote\"}}`, the quote copied from that line.\n\n\
          A site cleared by a guard (a flag, state, counter or lock that code tests to refuse the \
          operation that would break the expectation) has `guarantee` `guard` and a `guard` \
-         object: `name`, the guard's identifier, and three lists: `set`, `path` and `checked`. \
+         object: `name`, the guard's variable or field (a field expression names the field it ends \
+         in), and three lists: `set`, `path` and `checked`. \
          Each is a chain of citations, or a list of chains when there is more than one, and in a \
          chain every line after the first is in a function the line before it calls, or later \
          in the same function. Every path the called code can take to the release or the use \
@@ -1698,6 +1699,33 @@ fn site_cite(site: &Site) -> Cite {
     }
 }
 
+/// The variable or field a guard names: `busy`, or the field a field
+/// or pointer expression ends in (`m->busy`, `s.busy`, `(*m).busy`,
+/// `m->state.busy` all name `busy`). `None` for anything else, such as a
+/// call or a phrase.
+fn guard_field(name: &str) -> Option<String> {
+    let mut n = name.trim();
+    while let Some(rest) = n.strip_prefix('&') {
+        n = rest.trim_start();
+    }
+    let mut flat: String = n.chars().filter(|c| *c != '(' && *c != ')').collect();
+    if n.contains('(') && !n.starts_with("(*") {
+        return None;
+    }
+    for op in ["->", "."] {
+        while flat.contains(&format!(" {op}")) || flat.contains(&format!("{op} ")) {
+            flat = flat
+                .replace(&format!(" {op}"), op)
+                .replace(&format!("{op} "), op);
+        }
+    }
+    // A phrase is not a guard.
+    if flat.chars().any(char::is_whitespace) {
+        return None;
+    }
+    path_of(&flat).map(|p| p.leaf)
+}
+
 /// Why `guard` does not clear `site`, if it does not. Every citation
 /// must resolve. One `set` chain must show the guard assigned before
 /// the site. Every `path` chain must be a path from the site to a
@@ -1705,11 +1733,14 @@ fn site_cite(site: &Site) -> Cite {
 /// `if` that tests the guard and stops the path.
 fn guard_unplaced(sources: &mut Sources, site: &Site, guard: &Guard) -> Vec<String> {
     let mut why = Vec::new();
-    let name = guard.name.trim();
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        why.push("the guard has no identifier".to_string());
+    let Some(field) = guard_field(&guard.name) else {
+        why.push(format!(
+            "the guard `{}` is not an identifier or a field expression",
+            guard.name.trim()
+        ));
         return why;
-    }
+    };
+    let name = field.as_str();
     for (list, chains) in [
         ("set", &guard.set),
         ("path", &guard.path),
@@ -2519,5 +2550,34 @@ static void update(struct mod *m, struct entry *e)
         assert_eq!(g.guard, "busy");
         assert!(g.unplaced[0].contains("does not parse"), "{g:?}");
         assert!(g.finding_staged.is_some());
+    }
+
+    /// A guard written as a field or pointer expression names the field
+    /// it ends in; anything else does not name a guard.
+    #[test]
+    fn a_guard_named_by_a_field_expression_resolves_to_its_field() {
+        for (written, field) in [
+            ("busy", Some("busy")),
+            ("m->busy", Some("busy")),
+            ("m->state.busy", Some("busy")),
+            ("(*m).busy", Some("busy")),
+            ("&m->busy", Some("busy")),
+            ("is_busy(m)", None),
+            ("the busy flag", None),
+            ("", None),
+        ] {
+            assert_eq!(guard_field(written).as_deref(), field, "{written}");
+        }
+        let (tmp, site) = guarded();
+        let mut g = guard_via("api_remove");
+        g.name = "m->busy".into();
+        let why = guard_unplaced(&mut Sources::new(tmp.path()), &site, &g);
+        assert!(why.is_empty(), "{why:?}");
+        g.name = "is_busy(m)".into();
+        let why = guard_unplaced(&mut Sources::new(tmp.path()), &site, &g);
+        assert!(
+            why[0].contains("not an identifier or a field expression"),
+            "{why:?}"
+        );
     }
 }
