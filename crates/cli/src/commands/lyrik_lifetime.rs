@@ -2292,7 +2292,10 @@ fn guard_unplaced(sources: &mut Sources, site: &Site, guard: &Guard) -> Vec<Stri
         ("path", &guard.path),
         ("checked", &guard.checked),
     ] {
-        if chains.is_empty() && !(listed && list == "path") {
+        if listed && list == "path" {
+            continue;
+        }
+        if chains.is_empty() {
             why.push(format!("no `{list}` citation"));
         }
         for c in chains.iter().flatten() {
@@ -3367,10 +3370,15 @@ static void update(struct mod *m, struct entry *e)
 
         let (tmp, site) = api_target("    m->deferred = 1;");
         let pause = guard_via("api_pause").checked[0].clone();
-        let g = settle_one(&tmp, &site, verdict(vec![remove.clone(), pause]));
+        let mut v = verdict(vec![remove.clone(), pause.clone()]);
+        // A path the walk cites there is not read, even one that does not
+        // resolve.
+        v["guard"]["path"] = serde_json::json!([{"file": "m.c", "line": 1, "quote": "nothing"}]);
+        let g = settle_one(&tmp, &site, v);
         assert!(!g.placed, "{g:?}");
         assert_eq!(g.paths_listed, 2);
         assert_eq!(g.paths_uncleared, vec!["P1 api_pause"]);
+        assert_eq!(g.unplaced.len(), 1, "{g:?}");
         assert!(g.unplaced[0].starts_with("P1 from `api_pause`"), "{g:?}");
         assert!(g.finding_staged.is_some());
 
