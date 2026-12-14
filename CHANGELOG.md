@@ -44,7 +44,8 @@ tagged.
   under `unreviewed_sites` and never a finding. Evidence chains and the
   re-entry call graph follow the target's function-like macros, and the
   functions its token-pasting macros generate where the compiler's preprocessor
-  can run in the exec sandbox. Its findings go through the same
+  can run in the exec sandbox on the target's own headers; a target header
+  taken from the system include path stops it. Its findings go through the same
   gates; `findings.json` carries `lifetime_review`
   ([lyrik.md](docs/lyrik.md#the-run-config-configjson), `lyrik_lifetime_review.rs`).
 - A Lyrik run scoped to files (`scope.include` entries that name files) tracks

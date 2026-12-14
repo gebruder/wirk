@@ -3152,6 +3152,54 @@ pub fn has_pasting_macros(target: &Path) -> bool {
         .any(|d| !d.pasted.is_empty())
 }
 
+/// The system include directories a header resolved from outside the
+/// target can sit under, most specific first.
+const SYSTEM_INCLUDE_ROOTS: &[&str] = &[
+    "/usr/include/x86_64-linux-gnu/",
+    "/usr/include/aarch64-linux-gnu/",
+    "/usr/local/include/",
+    "/usr/include/",
+];
+
+/// The headers a preprocessed file took from the system include path
+/// that are the target's own: `deps` is `cc -M` output, and a header is
+/// the target's when the target holds it, or its template (`.h.in`), at
+/// the same include path, or owns its top directory under `include/`
+/// (an `include/openssl/` makes every `openssl/...` header the target's).
+/// Each comes back as the system path it resolved to.
+pub fn shadowed_headers(deps: &str, target: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let paths = deps
+        .split_whitespace()
+        .filter(|t| *t != "\\" && !t.ends_with(':'))
+        .filter(|t| t.starts_with('/') && !t.starts_with("/workspace/"));
+    for path in paths {
+        let rel = SYSTEM_INCLUDE_ROOTS
+            .iter()
+            .find_map(|root| path.strip_prefix(root))
+            .or_else(|| {
+                // A compiler's own include directory.
+                path.strip_prefix("/usr/lib/gcc/")
+                    .and_then(|r| r.split_once("/include/").map(|(_, rest)| rest))
+            });
+        let Some(rel) = rel else {
+            continue;
+        };
+        let held = [target.join(rel), target.join("include").join(rel)]
+            .iter()
+            .any(|p| p.is_file() || p.with_extension("h.in").is_file());
+        let top_owned = rel
+            .split_once('/')
+            .is_some_and(|(top, _)| target.join("include").join(top).is_dir());
+        if held || top_owned {
+            out.push(path.to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// What one check of a site's verdict came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Eval {
@@ -4735,5 +4783,28 @@ static void req_free(struct req *x) { release(x); }
         let again = f.next_turn().unwrap();
         assert!(again.contains("`h.c:4`"), "{again}");
         assert!(again.contains("no finding is staged"), "{again}");
+    }
+
+    /// A header the target owns, taken from the system include path, is
+    /// named; a C library header the target does not own is not.
+    #[test]
+    fn a_target_header_from_the_system_include_path_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("include/openssl")).unwrap();
+        std::fs::write(tmp.path().join("include/openssl/x509.h.in"), "").unwrap();
+        std::fs::write(tmp.path().join("include/own.h"), "").unwrap();
+        let deps = "ssl/statem/statem_lib.o: ssl/statem/statem_lib.c \\
+ /usr/include/stdio.h /usr/include/openssl/x509.h \\
+ /usr/include/x86_64-linux-gnu/openssl/configuration.h /usr/include/own.h \\
+ /usr/lib/gcc/x86_64-linux-gnu/12/include/stddef.h include/internal/x.h";
+        assert_eq!(
+            shadowed_headers(deps, tmp.path()),
+            vec![
+                "/usr/include/openssl/x509.h",
+                "/usr/include/own.h",
+                "/usr/include/x86_64-linux-gnu/openssl/configuration.h",
+            ]
+        );
+        assert!(shadowed_headers("a.o: a.c /usr/include/stdio.h", tmp.path()).is_empty());
     }
 }
