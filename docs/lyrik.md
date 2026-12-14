@@ -273,14 +273,17 @@ A verdict that clears a site by a guard (a flag, state, counter or lock the code
 tests) cites three chains of lines: where the guard is set, from the site's
 function before the site; the path from the site to the release or use the guard
 prevents; and the `if` on that path that tests it, through to the line that
-reads the guard. Each line after the first in a chain is in a function the line
-before calls, or later in the same function; after a call through a function
+reads the guard. Each list is one chain or a list of chains; one `set` chain
+must hold, and every path given must be stopped by a `checked` chain on it. Each
+line after the first in a chain is in a function the line before calls, or later
+in the same function; after a call through a function
 pointer, the walk names where the called code re-enters. The runner checks each
 quote against its line and each chain against the code: the guard must be
 assigned, the `if` must sit on the path before it goes on, and its branch must
 leave the path or hold the rest of it. A guard it cannot place leaves the site
 open: the runner stages a finding for it in the walk's staging, unless the walk
-staged one there, and the finding goes through the gates like any other. The expectations are class knowledge;
+staged one there, and the finding goes through the gates like any other. So does
+a verdict that clears its site by a guard and does not parse. The expectations are class knowledge;
 they name no project and no line. The walk runs like any other: the same
 wrapper, envelope, staging, citation gate, brocards and replay. It gets no
 coverage turns, since it is handed its code. `findings.json` carries

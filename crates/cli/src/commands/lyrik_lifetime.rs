@@ -1241,9 +1241,11 @@ pub fn skill_text(groups: &[Group]) -> String {
          `{{\"file\", \"line\", \"quote\"}}`, the quote copied from that line.\n\n\
          A site cleared by a guard (a flag, state, counter or lock that code tests to refuse the \
          operation that would break the expectation) has `guarantee` `guard` and a `guard` \
-         object: `name`, the guard's identifier, and three lists of citations, each a chain in \
-         which every line after the first is in a function the line before it calls, or later in \
-         the same function:\n\n\
+         object: `name`, the guard's identifier, and three lists: `set`, `path` and `checked`. \
+         Each is a chain of citations, or a list of chains when there is more than one, and in a \
+         chain every line after the first is in a function the line before it calls, or later \
+         in the same function. Every path the called code can take to the release or the use \
+         belongs in `path`:\n\n\
          - `set`: from a line in the site's function before the site to the line that assigns \
          the guard;\n\
          - `path`: from the site to the release, or the use, the guard is said to prevent, \
@@ -1303,12 +1305,30 @@ pub struct Cite {
 pub struct Guard {
     #[serde(default)]
     pub name: String,
-    #[serde(default)]
-    pub set: Vec<Cite>,
-    #[serde(default)]
-    pub path: Vec<Cite>,
-    #[serde(default)]
-    pub checked: Vec<Cite>,
+    #[serde(default, deserialize_with = "chains")]
+    pub set: Vec<Vec<Cite>>,
+    #[serde(default, deserialize_with = "chains")]
+    pub path: Vec<Vec<Cite>>,
+    #[serde(default, deserialize_with = "chains")]
+    pub checked: Vec<Vec<Cite>>,
+}
+
+/// A guard's list: one chain of citations, or a list of chains. Empty
+/// chains are dropped.
+fn chains<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<Cite>>, D::Error> {
+    use serde::Deserialize;
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Shape {
+        One(Vec<Cite>),
+        Many(Vec<Vec<Cite>>),
+    }
+    let all = match Option::<Shape>::deserialize(d)? {
+        None => Vec::new(),
+        Some(Shape::One(c)) => vec![c],
+        Some(Shape::Many(m)) => m,
+    };
+    Ok(all.into_iter().filter(|c| !c.is_empty()).collect())
 }
 
 /// The walk's answer for one site.
@@ -1531,78 +1551,55 @@ fn if_branch(text: &str) -> Option<(usize, usize, bool)> {
     Some((first, last, leaves))
 }
 
-/// Why `guard` does not clear `site`, if it does not: each citation must
-/// resolve, each chain link, the guard be assigned before the site on
-/// the way to it, and tested on the path by an `if` that leaves the
-/// path or holds the rest of it.
-fn guard_unplaced(sources: &mut Sources, site: &Site, guard: &Guard) -> Vec<String> {
-    let mut why = Vec::new();
-    let name = guard.name.trim();
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        why.push("the guard has no identifier".to_string());
-        return why;
-    }
-    for (list, cites) in [
-        ("set", &guard.set),
-        ("path", &guard.path),
-        ("checked", &guard.checked),
-    ] {
-        if cites.is_empty() {
-            why.push(format!("no `{list}` citation"));
-        }
-        for c in cites {
-            if let Some(r) = sources.unresolved(c) {
-                why.push(format!("`{list}` {r}"));
-            }
+/// The links of `cites` that do not hold, the first `skip` not
+/// checked.
+fn broken_links(sources: &mut Sources, list: &str, cites: &[Cite], skip: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, w) in cites.windows(2).enumerate() {
+        if i >= skip && !sources.links(&w[0], &w[1]) {
+            out.push(format!(
+                "`{list}`: {}:{} is not reached from {}:{}",
+                w[1].file, w[1].line, w[0].file, w[0].line
+            ));
         }
     }
-    if !why.is_empty() {
-        return why;
-    }
-    let site_cite = Cite {
-        file: site.file.clone(),
-        line: site.line,
-        quote: String::new(),
-    };
-    let site_fn = sources.function_of(&site_cite);
-    let chain = |sources: &mut Sources, list: &str, cites: &[Cite], skip: usize| {
-        let mut out = Vec::new();
-        for (i, w) in cites.windows(2).enumerate() {
-            if i >= skip && !sources.links(&w[0], &w[1]) {
-                out.push(format!(
-                    "`{list}`: {}:{} is not reached from {}:{}",
-                    w[1].file, w[1].line, w[0].file, w[0].line
-                ));
-            }
-        }
-        out
-    };
+    out
+}
 
-    // Set: before the site, in its function, through calls, to an
-    // assignment of the guard.
-    let first = &guard.set[0];
-    let before_site = first.file == site.file
+/// Why a `set` chain does not show the guard assigned before the site:
+/// it starts in the site's function before the site and ends at an
+/// assignment of the guard.
+fn set_unplaced(sources: &mut Sources, site: &Site, name: &str, set: &[Cite]) -> Vec<String> {
+    let mut why = Vec::new();
+    let site_fn = sources.function_of(&site_cite(site));
+    let first = &set[0];
+    let first_fn = sources.function_of(first);
+    if !(first.file == site.file
         && first.line < site.line
-        && sources.function_of(first).is_some() == site_fn.is_some()
-        && sources.function_of(first) == site_fn;
-    if !before_site {
+        && site_fn.is_some()
+        && first_fn == site_fn)
+    {
         why.push(format!(
             "`set` does not start in the site's function before line {}",
             site.line
         ));
     }
-    why.extend(chain(sources, "set", &guard.set, 0));
-    let last_set = guard.set.last().expect("not empty");
-    if !assigns(&sources.masked_line(last_set), name) {
+    why.extend(broken_links(sources, "set", set, 0));
+    let last = set.last().expect("not empty");
+    if !assigns(&sources.masked_line(last), name) {
         why.push(format!(
             "`set` ends at {}:{}, which does not assign `{name}`",
-            last_set.file, last_set.line
+            last.file, last.line
         ));
     }
+    why
+}
 
-    // Path: from the site, through what the call can run, to a release
-    // or to a use after the site in its function.
-    let path = &guard.path;
+/// Why a `path` chain is not a path from the site to a release or a
+/// use after it.
+fn path_unplaced(sources: &mut Sources, site: &Site, path: &[Cite]) -> Vec<String> {
+    let mut why = Vec::new();
+    let site_fn = sources.function_of(&site_cite(site));
     if path[0].file != site.file || path[0].line != site.line {
         why.push(format!(
             "`path` does not start at the site, line {}",
@@ -1615,7 +1612,7 @@ fn guard_unplaced(sources: &mut Sources, site: &Site, guard: &Guard) -> Vec<Stri
     // Code a call through a function pointer runs is not in the
     // target: where it re-enters is the walk's to name.
     let skip = usize::from(site.kind == SiteKind::HeldAcrossCall);
-    why.extend(chain(sources, "path", path, skip));
+    why.extend(broken_links(sources, "path", path, skip));
     let end = path.last().expect("not empty");
     let ends_at_release = calls(&sources.masked_line(end))
         .iter()
@@ -1623,59 +1620,143 @@ fn guard_unplaced(sources: &mut Sources, site: &Site, guard: &Guard) -> Vec<Stri
     let ends_at_use = path.len() >= 2
         && end.file == site.file
         && end.line > site.line
-        && sources.function_of(end) == site_fn
-        && site_fn.is_some();
+        && site_fn.is_some()
+        && sources.function_of(end) == site_fn;
     if !(ends_at_release || ends_at_use) {
         why.push(format!(
             "`path` ends at {}:{}, neither a release nor a use after the site",
             end.file, end.line
         ));
     }
+    why
+}
 
-    // Checked: an `if` on the path, before the path goes on from that
-    // function, whose branch leaves or holds the rest of the path.
-    let test = &guard.checked[0];
+/// Why a `checked` chain does not test the guard on `path`: an `if` on
+/// the path, before the path goes on from that function, whose branch
+/// leaves the path or holds the rest of it, through to a line that
+/// reads the guard.
+fn checked_unplaced(
+    sources: &mut Sources,
+    name: &str,
+    checked: &[Cite],
+    path: &[Cite],
+) -> Vec<String> {
+    let mut why = Vec::new();
+    let test = &checked[0];
     let test_fn = sources.function_of(test);
-    let on_path = path.iter().enumerate().skip(1).find(|(_, hop)| {
-        hop.file == test.file
+    let mut hop_line = None;
+    for hop in path.iter().skip(1) {
+        if hop.file == test.file
             && test.line <= hop.line
             && test_fn.is_some()
             && sources.function_of(hop) == test_fn
-    });
-    match on_path {
+        {
+            hop_line = Some(hop.line);
+            break;
+        }
+    }
+    match hop_line {
         None => why.push(format!(
             "`checked` {}:{} is not on the path before it goes on",
             test.file, test.line
         )),
-        Some((_, hop)) => {
-            let hop_line = hop.line;
-            match sources
-                .rest_of_function(test)
-                .and_then(|(text, from)| if_branch(&text).map(|b| (b, from)))
-            {
-                None => why.push(format!(
-                    "`checked` {}:{} is not an `if`",
-                    test.file, test.line
-                )),
-                Some(((first, last, leaves), from)) => {
-                    let holds_rest = hop_line >= from + first && hop_line <= from + last;
-                    if !(leaves || holds_rest) {
-                        why.push(format!(
-                            "the `if` at {}:{} neither leaves the path nor holds the rest of it",
-                            test.file, test.line
-                        ));
-                    }
+        Some(hop_line) => match sources
+            .rest_of_function(test)
+            .and_then(|(text, from)| if_branch(&text).map(|b| (b, from)))
+        {
+            None => why.push(format!(
+                "`checked` {}:{} is not an `if`",
+                test.file, test.line
+            )),
+            Some(((first, last, leaves), from)) => {
+                let holds_rest = hop_line >= from + first && hop_line <= from + last;
+                if !(leaves || holds_rest) {
+                    why.push(format!(
+                        "the `if` at {}:{} neither leaves the path nor holds the rest of it",
+                        test.file, test.line
+                    ));
                 }
+            }
+        },
+    }
+    why.extend(broken_links(sources, "checked", checked, 0));
+    let last = checked.last().expect("not empty");
+    if !has_ident(&sources.masked_line(last), name) {
+        why.push(format!(
+            "`checked` ends at {}:{}, which does not read `{name}`",
+            last.file, last.line
+        ));
+    }
+    why
+}
+
+fn site_cite(site: &Site) -> Cite {
+    Cite {
+        file: site.file.clone(),
+        line: site.line,
+        quote: String::new(),
+    }
+}
+
+/// Why `guard` does not clear `site`, if it does not. Every citation
+/// must resolve. One `set` chain must show the guard assigned before
+/// the site. Every `path` chain must be a path from the site to a
+/// release or a use, and on each one a `checked` chain must show an
+/// `if` that tests the guard and stops the path.
+fn guard_unplaced(sources: &mut Sources, site: &Site, guard: &Guard) -> Vec<String> {
+    let mut why = Vec::new();
+    let name = guard.name.trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        why.push("the guard has no identifier".to_string());
+        return why;
+    }
+    for (list, chains) in [
+        ("set", &guard.set),
+        ("path", &guard.path),
+        ("checked", &guard.checked),
+    ] {
+        if chains.is_empty() {
+            why.push(format!("no `{list}` citation"));
+        }
+        for c in chains.iter().flatten() {
+            if let Some(r) = sources.unresolved(c) {
+                why.push(format!("`{list}` {r}"));
             }
         }
     }
-    why.extend(chain(sources, "checked", &guard.checked, 0));
-    let last_check = guard.checked.last().expect("not empty");
-    if !has_ident(&sources.masked_line(last_check), name) {
-        why.push(format!(
-            "`checked` ends at {}:{}, which does not read `{name}`",
-            last_check.file, last_check.line
-        ));
+    if !why.is_empty() {
+        return why;
+    }
+    let sets: Vec<Vec<String>> = guard
+        .set
+        .iter()
+        .map(|c| set_unplaced(sources, site, name, c))
+        .collect();
+    if !sets.iter().any(Vec::is_empty) {
+        why.extend(sets.into_iter().flatten());
+    }
+    let many = guard.path.len() > 1;
+    for (k, path) in guard.path.iter().enumerate() {
+        let label = |w: String| {
+            if many {
+                format!("path {}: {w}", k + 1)
+            } else {
+                w
+            }
+        };
+        let p = path_unplaced(sources, site, path);
+        if !p.is_empty() {
+            why.extend(p.into_iter().map(label));
+            continue;
+        }
+        let checks: Vec<Vec<String>> = guard
+            .checked
+            .iter()
+            .map(|c| checked_unplaced(sources, name, c, path))
+            .collect();
+        if !checks.iter().any(Vec::is_empty) {
+            why.extend(checks.into_iter().flatten().map(label));
+        }
     }
     why
 }
@@ -1703,6 +1784,54 @@ pub struct Settled {
     pub verdicts_unreadable: usize,
     pub verdicts_off_site: usize,
     pub guards: Vec<GuardCheck>,
+}
+
+/// One verdict, and why its guard could not be read, when it could
+/// not. A verdict that does not parse as a whole but names its site and
+/// clears it by a guard is kept with that reason, so the site is left
+/// open rather than dropped. `None` for anything else that does not
+/// parse.
+fn read_verdict(v: serde_json::Value) -> Option<(Verdict, Option<String>)> {
+    match serde_json::from_value::<Verdict>(v.clone()) {
+        Ok(verdict) => Some((verdict, None)),
+        Err(e) => {
+            let file = v.get("file")?.as_str()?.to_string();
+            let line = usize::try_from(v.get("line")?.as_u64()?).ok()?;
+            let holds = v.get("holds").and_then(|h| h.as_bool()).unwrap_or(false);
+            let guarantee = v
+                .get("guarantee")
+                .and_then(|g| g.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let claims_guard = v.get("guard").is_some_and(|g| !g.is_null()) || guarantee == "guard";
+            (holds && claims_guard).then(|| {
+                let why = v
+                    .get("why")
+                    .and_then(|w| w.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let name = v
+                    .pointer("/guard/name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                (
+                    Verdict {
+                        file,
+                        line,
+                        holds,
+                        guarantee,
+                        why,
+                        guard: Some(Guard {
+                            name,
+                            ..Guard::default()
+                        }),
+                    },
+                    Some(e.to_string()),
+                )
+            })
+        }
+    }
 }
 
 /// The class a finding for an open site of `kind` is staged under.
@@ -1776,22 +1905,21 @@ pub fn settle(target: &Path, staging: &Path, sites: &[Site]) -> Settled {
     let mut answered: HashSet<(String, usize)> = HashSet::new();
     for p in paths {
         let small = std::fs::metadata(&p).is_ok_and(|m| m.len() <= VERDICT_BYTES);
-        let parsed: Vec<Verdict> = match std::fs::read_to_string(&p) {
+        let values: Vec<serde_json::Value> = match std::fs::read_to_string(&p) {
             Ok(t) if small => match serde_json::from_str::<serde_json::Value>(&t) {
-                Ok(serde_json::Value::Array(a)) => a
-                    .into_iter()
-                    .filter_map(|v| serde_json::from_value(v).ok())
-                    .collect(),
-                Ok(v) => serde_json::from_value(v).ok().into_iter().collect(),
+                Ok(serde_json::Value::Array(a)) => a,
+                Ok(v) => vec![v],
                 Err(_) => Vec::new(),
             },
             _ => Vec::new(),
         };
+        let parsed: Vec<(Verdict, Option<String>)> =
+            values.into_iter().filter_map(read_verdict).collect();
         if parsed.is_empty() {
             settled.verdicts_unreadable += 1;
             continue;
         }
-        for v in parsed {
+        for (v, unread) in parsed {
             settled.verdicts += 1;
             let Some(site) = sites.iter().find(|s| s.file == v.file && s.line == v.line) else {
                 settled.verdicts_off_site += 1;
@@ -1800,12 +1928,17 @@ pub fn settle(target: &Path, staging: &Path, sites: &[Site]) -> Settled {
             answered.insert((site.file.clone(), site.line));
             // A site cleared by a guard: a `guard` object, or the
             // guarantee named with none.
-            if !(v.holds && (v.guard.is_some() || v.guarantee.trim() == "guard")) {
+            if !(v.holds
+                && (v.guard.is_some() || v.guarantee.trim() == "guard" || unread.is_some()))
+            {
                 continue;
             }
             let none = Guard::default();
             let guard = v.guard.as_ref().unwrap_or(&none);
-            let unplaced = guard_unplaced(&mut sources, site, guard);
+            let unplaced = match unread {
+                Some(e) => vec![format!("the verdict's guard does not parse: {e}")],
+                None => guard_unplaced(&mut sources, site, guard),
+            };
             let mut check = GuardCheck {
                 file: site.file.clone(),
                 line: site.line,
@@ -2180,13 +2313,13 @@ static void update(struct mod *m, struct entry *e)
         let entry = at(&format!("int {api}("), 0).line;
         Guard {
             name: "busy".into(),
-            set: vec![at("set_busy(m, 1);", 0), at("m->busy = v;", 0)],
-            path: vec![
+            set: vec![vec![at("set_busy(m, 1);", 0), at("m->busy = v;", 0)]],
+            path: vec![vec![
                 at("m->cb(m, e);", 0),
                 at("drop_entry(m, e);", entry),
                 at("free(e);", 0),
-            ],
-            checked: vec![at("if(m->busy)", entry)],
+            ]],
+            checked: vec![vec![at("if(m->busy)", entry)]],
         }
     }
 
@@ -2228,7 +2361,7 @@ static void update(struct mod *m, struct entry *e)
         assert!(why.iter().any(|w| w.contains("not on the path")), "{why:?}");
 
         let mut misquoted = guard_via("api_remove");
-        misquoted.checked[0].quote = "if(m->idle)".into();
+        misquoted.checked[0][0].quote = "if(m->idle)".into();
         let why = guard_unplaced(&mut Sources::new(tmp.path()), &site, &misquoted);
         assert!(
             why.iter().any(|w| w.contains("quote is not on that line")),
@@ -2236,7 +2369,7 @@ static void update(struct mod *m, struct entry *e)
         );
 
         let mut late = guard_via("api_remove");
-        late.set = vec![at("set_busy(m, 0);", 0), at("m->busy = v;", 0)];
+        late.set = vec![vec![at("set_busy(m, 0);", 0), at("m->busy = v;", 0)]];
         let why = guard_unplaced(&mut Sources::new(tmp.path()), &site, &late);
         assert!(why.iter().any(|w| w.contains("before line")), "{why:?}");
     }
@@ -2245,12 +2378,14 @@ static void update(struct mod *m, struct entry *e)
         serde_json::json!({"file": c.file, "line": c.line, "quote": c.quote})
     }
 
+    /// `g` as a walk writes it: each list one chain.
     fn guard_json(g: &Guard) -> serde_json::Value {
+        let one = |c: &[Vec<Cite>]| c[0].iter().map(cite_json).collect::<Vec<_>>();
         serde_json::json!({
             "name": g.name,
-            "set": g.set.iter().map(cite_json).collect::<Vec<_>>(),
-            "path": g.path.iter().map(cite_json).collect::<Vec<_>>(),
-            "checked": g.checked.iter().map(cite_json).collect::<Vec<_>>(),
+            "set": one(&g.set),
+            "path": one(&g.path),
+            "checked": one(&g.checked),
         })
     }
 
@@ -2322,5 +2457,67 @@ static void update(struct mod *m, struct entry *e)
         write("site-002.json", &serde_json::json!("x"));
         let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
         assert_eq!((s.verdicts_off_site, s.verdicts_unreadable), (1, 1));
+    }
+
+    /// Each list may be a list of chains. One `set` chain that holds is
+    /// enough; every `path` must be stopped by a `checked` chain on it.
+    #[test]
+    fn with_several_paths_every_one_must_be_stopped_by_the_guard() {
+        let (tmp, site) = guarded();
+        let remove = guard_via("api_remove");
+        let pause = guard_via("api_pause");
+        let both = Guard {
+            name: "busy".into(),
+            set: vec![pause.set[0].clone(), remove.set[0].clone()],
+            path: vec![remove.path[0].clone(), pause.path[0].clone()],
+            checked: vec![remove.checked[0].clone(), pause.checked[0].clone()],
+        };
+        let why = guard_unplaced(&mut Sources::new(tmp.path()), &site, &both);
+        assert!(!why.is_empty(), "{why:?}");
+        assert!(why.iter().all(|w| w.starts_with("path 2: ")), "{why:?}");
+        let only = Guard {
+            path: vec![remove.path[0].clone()],
+            ..both
+        };
+        assert!(guard_unplaced(&mut Sources::new(tmp.path()), &site, &only).is_empty());
+
+        // The nested shape reads as the same chains.
+        let nested: Guard = serde_json::from_value(serde_json::json!({
+            "name": "busy",
+            "set": [remove.set[0].iter().map(cite_json).collect::<Vec<_>>()],
+            "path": [remove.path[0].iter().map(cite_json).collect::<Vec<_>>(), []],
+            "checked": remove.checked[0].iter().map(cite_json).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        assert_eq!(
+            (nested.set.len(), nested.path.len(), nested.checked.len()),
+            (1, 1, 1)
+        );
+        assert!(guard_unplaced(&mut Sources::new(tmp.path()), &site, &nested).is_empty());
+    }
+
+    /// A verdict that clears its site by a guard and does not parse
+    /// leaves the site open, and says so.
+    #[test]
+    fn a_guard_verdict_that_does_not_parse_leaves_the_site_open() {
+        let (tmp, site) = guarded();
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        std::fs::write(
+            staging.join(VERDICTS_DIR).join("site-001.json"),
+            serde_json::json!({
+                "file": "m.c", "line": site.line, "holds": true, "guarantee": "guard",
+                "guard": {"name": "busy", "set": "before the call"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
+        assert_eq!((s.verdicts, s.verdicts_unreadable), (1, 0));
+        let g = &s.guards[0];
+        assert!(!g.placed);
+        assert_eq!(g.guard, "busy");
+        assert!(g.unplaced[0].contains("does not parse"), "{g:?}");
+        assert!(g.finding_staged.is_some());
     }
 }
