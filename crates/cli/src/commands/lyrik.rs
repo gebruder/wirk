@@ -4898,8 +4898,8 @@ fn lifetime_guards_line(s: &super::lyrik_lifetime::Settled) -> String {
         .filter(|g| g.finding_staged.is_some())
         .count();
     format!(
-        "lifetime review: {} verdicts for {} sites; {} sites cleared by a guard, {} of them not \
-         placed on the path and left open ({} findings staged)",
+        "lifetime review: {} verdicts for {} sites; {} sites checked for a guard (cleared by \
+         one, or a callback with listed re-entry paths), {} of them left open ({} findings staged)",
         s.verdicts,
         s.sites_answered,
         s.guards.len(),

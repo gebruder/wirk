@@ -273,7 +273,7 @@ fn a_site_cleared_by_a_guard_not_placed_on_the_path_is_left_open() {
     assert_eq!(f["citation_check"]["status"], "resolved", "{f}");
     assert!(
         ran.report
-            .contains("1 of them not placed on the path and left open"),
+            .contains("1 of them left open (1 findings staged)"),
         "{}",
         ran.report
     );

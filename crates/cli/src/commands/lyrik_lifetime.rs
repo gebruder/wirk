@@ -87,6 +87,38 @@ pub struct Site {
     /// For a copy of a container: the container copied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shares: Option<String>,
+    /// For a call through a function pointer: the call paths the runner
+    /// found from the target's entry points, which the called code can
+    /// call, to a release in the site's file.
+    #[serde(skip)]
+    pub paths: Vec<ReentryPath>,
+    /// For a call through a function pointer: the entry point each listed
+    /// path starts at.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reentry_paths: Vec<String>,
+    /// Paths found past [`MAX_PATHS`], not listed. A site with any cannot
+    /// be cleared by a guard.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reentry_paths_unlisted: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// One call path from an entry point of the target to a release in a
+/// callback site's file: the site, then the line in each function where
+/// the path goes on, then the release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReentryPath {
+    /// `P1`, `P2`, ... within the site.
+    pub id: String,
+    /// The entry point the called code re-enters by.
+    pub entry: String,
+    /// The function each hop after the site is in.
+    pub functions: Vec<String>,
+    /// The site, then one line per function on the path.
+    pub hops: Vec<Cite>,
 }
 
 /// The sites of one function, with its code.
@@ -921,6 +953,25 @@ fn rhs_sources(rhs: &str, known: &Decls) -> Option<Stored> {
     })
 }
 
+/// What a function's parameters (in `header`) and locals (in `body`)
+/// declare.
+fn function_decls(header: &str, body: &str) -> Decls {
+    let mut d = Decls::default();
+    if let (Some(open), Some(close)) = (header.find('('), header.rfind(')'))
+        && close > open
+    {
+        for p in split_top(header.get(open + 1..close).unwrap_or_default(), ',') {
+            declare(p, &mut d);
+        }
+    }
+    for (piece, _) in pieces(body, 1) {
+        if !piece.contains('(') || piece.contains("(*") {
+            declare(&piece, &mut d);
+        }
+    }
+    d
+}
+
 /// The stores of one function: a pointer, or a container that may hold
 /// pointers, stored into a field of an object (or through a pointer, or
 /// into an element) from storage rooted in another object.
@@ -1016,6 +1067,9 @@ fn stores_in(path: &str, f: &Function, code: &str, header: &str, known: &Decls) 
             holder: Some(holder_text),
             sources,
             shares,
+            paths: Vec::new(),
+            reentry_paths: Vec::new(),
+            reentry_paths_unlisted: 0,
         });
     }
     out
@@ -1087,6 +1141,9 @@ pub fn sites_with(path: &str, text: &str, headers: &Decls) -> Vec<Site> {
                     holder: None,
                     sources: Vec::new(),
                     shares: None,
+                    paths: Vec::new(),
+                    reentry_paths: Vec::new(),
+                    reentry_paths_unlisted: 0,
                 });
             }
         }
@@ -1262,7 +1319,329 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
     }
     groups.sort_by_key(|g| g.sites.iter().map(|s| s.kind).min());
     groups.truncate(MAX_GROUPS);
+    // A call through a function pointer: the paths the called code can
+    // take back into the target to a release, from the call graph.
+    let callbacks = groups
+        .iter()
+        .flat_map(|g| &g.sites)
+        .any(|s| s.kind == SiteKind::HeldAcrossCall);
+    if callbacks {
+        let graph = CallGraph::build(target);
+        let mut sources = Sources::new(target);
+        for site in groups.iter_mut().flat_map(|g| g.sites.iter_mut()) {
+            if site.kind == SiteKind::HeldAcrossCall {
+                let (paths, unlisted) = graph.reentry_paths(site, &mut sources);
+                site.reentry_paths = paths.iter().map(|p| p.entry.clone()).collect();
+                site.paths = paths;
+                site.reentry_paths_unlisted = unlisted;
+            }
+        }
+    }
     (groups, all)
+}
+
+/// The most C files of a target read for the call graph.
+const GRAPH_FILES: usize = 20_000;
+
+/// The most bytes of one C file read for the call graph.
+const GRAPH_FILE_BYTES: u64 = 4 << 20;
+
+/// The longest call path searched, in functions.
+const GRAPH_DEPTH: usize = 24;
+
+/// The most re-entry paths listed for one callback site.
+pub const MAX_PATHS: usize = 64;
+
+/// A function definition in the call graph.
+struct Def {
+    file: String,
+    name: String,
+    start: usize,
+    end: usize,
+    is_static: bool,
+    /// The types its parameters and locals are declared to point to.
+    pointees: HashSet<String>,
+    /// Each direct call by name: its line and the callee.
+    calls: Vec<(usize, String)>,
+    /// The lines with a free or release.
+    releases: Vec<usize>,
+}
+
+/// The target's functions and the direct calls between them, read
+/// lexically from every C file: the calls a line makes by name, not
+/// through a function pointer or a macro.
+struct CallGraph {
+    defs: Vec<Def>,
+    by_name: HashMap<String, Vec<usize>>,
+    /// The functions code outside the target can call: those declared
+    /// in a header under the target's `include/`, or every function not
+    /// declared `static` when there are none.
+    entries: Vec<usize>,
+}
+
+/// The target's files whose name ends in `suffix`, dot directories
+/// skipped, sorted.
+fn files_named(root: &Path, suffix: &str, cap: usize) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(kind) = e.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && !name.starts_with('.') {
+                stack.push(e.path());
+            } else if kind.is_file() && name.ends_with(suffix) {
+                out.push(e.path());
+                if out.len() >= cap {
+                    out.sort();
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+impl CallGraph {
+    fn build(target: &Path) -> CallGraph {
+        let mut defs = Vec::new();
+        for path in files_named(target, ".c", GRAPH_FILES) {
+            if std::fs::metadata(&path).map_or(true, |m| m.len() > GRAPH_FILE_BYTES) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(target)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let code = blank_preprocessor(&mask(&text));
+            let lines: Vec<&str> = code.lines().collect();
+            for f in functions(&code) {
+                let header = lines
+                    .get(f.start.saturating_sub(1)..f.body.min(lines.len()))
+                    .unwrap_or_default()
+                    .join(" ");
+                let mut calls_by_line = Vec::new();
+                let mut releases = Vec::new();
+                for n in f.body..=f.end.min(lines.len()) {
+                    for (callee, member, _) in calls(lines.get(n - 1).copied().unwrap_or_default())
+                    {
+                        if member || (n == f.body && callee == f.name) {
+                            continue;
+                        }
+                        if classify(&callee, false) == Some(SiteKind::Release) {
+                            releases.push(n);
+                        }
+                        calls_by_line.push((n, callee));
+                    }
+                }
+                let body = lines
+                    .get(f.body.saturating_sub(1)..f.end.min(lines.len()))
+                    .unwrap_or_default()
+                    .join("\n");
+                let decls = function_decls(&header, &body);
+                defs.push(Def {
+                    file: rel.clone(),
+                    is_static: has_ident(&header, "static"),
+                    start: f.start,
+                    end: f.end,
+                    pointees: decls
+                        .types
+                        .values()
+                        .flatten()
+                        .filter(|t| !is_scalar_type(t))
+                        .cloned()
+                        .collect(),
+                    name: f.name,
+                    calls: calls_by_line,
+                    releases,
+                });
+            }
+        }
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, d) in defs.iter().enumerate() {
+            by_name.entry(d.name.clone()).or_default().push(i);
+        }
+        let mut declared: HashSet<String> = HashSet::new();
+        for h in files_named(&target.join("include"), ".h", GRAPH_FILES) {
+            if let Ok(t) = std::fs::read_to_string(&h) {
+                for (piece, _) in pieces(&blank_preprocessor(&mask(&t)), 1) {
+                    if piece.contains('(')
+                        && !has_ident(&piece, "typedef")
+                        && let Some(name) = header_name(piece.trim())
+                    {
+                        declared.insert(name);
+                    }
+                }
+            }
+        }
+        let mut entries: Vec<usize> = (0..defs.len())
+            .filter(|&i| !defs[i].is_static && declared.contains(&defs[i].name))
+            .collect();
+        if entries.is_empty() {
+            entries = (0..defs.len()).filter(|&i| !defs[i].is_static).collect();
+        }
+        entries.sort_by(|&a, &b| defs[a].name.cmp(&defs[b].name).then(a.cmp(&b)));
+        CallGraph {
+            defs,
+            by_name,
+            entries,
+        }
+    }
+
+    /// The definitions a call to `name` from `from` reaches: one in the
+    /// same file, else in the same directory, else any.
+    fn resolve(&self, from: usize, name: &str) -> Vec<usize> {
+        let Some(all) = self.by_name.get(name) else {
+            return Vec::new();
+        };
+        let file = &self.defs[from].file;
+        let dir = |f: &str| Path::new(f).parent().map(|p| p.to_path_buf());
+        let same: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&d| self.defs[d].file == *file)
+            .collect();
+        if !same.is_empty() {
+            return same;
+        }
+        let near: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&d| !self.defs[d].is_static && dir(&self.defs[d].file) == dir(file))
+            .collect();
+        if !near.is_empty() {
+            return near;
+        }
+        all.iter()
+            .copied()
+            .filter(|&d| !self.defs[d].is_static)
+            .collect()
+    }
+
+    /// The types of what the site's function still uses after the
+    /// site: its parameters and locals declared as pointers and named on
+    /// a later line of it.
+    fn held_types(&self, site: &Site, sources: &mut Sources) -> HashSet<String> {
+        let Some(def) = self
+            .defs
+            .iter()
+            .find(|d| d.file == site.file && d.start <= site.line && site.line <= d.end)
+        else {
+            return HashSet::new();
+        };
+        let (start, end) = (def.start, def.end);
+        let Some(src) = sources.get(&site.file) else {
+            return HashSet::new();
+        };
+        let lines = &src.masked;
+        let header = lines
+            .get(start.saturating_sub(1)..site.line.min(lines.len()))
+            .unwrap_or_default()
+            .join("\n");
+        let after = lines
+            .get(site.line..end.min(lines.len()))
+            .unwrap_or_default()
+            .join("\n");
+        let decls = function_decls(&header, "");
+        decls
+            .types
+            .iter()
+            .filter(|(name, _)| has_ident(&after, name))
+            .flat_map(|(_, t)| t.iter().cloned())
+            .filter(|t| !is_scalar_type(t))
+            .collect()
+    }
+
+    /// For a callback site: from each entry point, the shortest call
+    /// path to each release in the site's file that the called code could
+    /// use to release what the site's function still holds (a release in
+    /// a function handling a pointer of a type the site's function uses
+    /// after the call), and how many paths past [`MAX_PATHS`] were found
+    /// and not listed.
+    fn reentry_paths(&self, site: &Site, sources: &mut Sources) -> (Vec<ReentryPath>, usize) {
+        let held = self.held_types(site, sources);
+        let ends: HashSet<usize> = (0..self.defs.len())
+            .filter(|&d| {
+                let def = &self.defs[d];
+                def.file == site.file
+                    && !def.releases.is_empty()
+                    && (held.is_empty() || def.pointees.iter().any(|t| held.contains(t)))
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut unlisted = 0;
+        for &entry in &self.entries {
+            let mut pred: HashMap<usize, (usize, usize)> = HashMap::new();
+            let mut depth: HashMap<usize, usize> = HashMap::from([(entry, 0)]);
+            let mut queue = std::collections::VecDeque::from([entry]);
+            let mut reached = Vec::new();
+            while let Some(d) = queue.pop_front() {
+                if ends.contains(&d) {
+                    reached.push(d);
+                }
+                let k = depth[&d];
+                if k >= GRAPH_DEPTH {
+                    continue;
+                }
+                for (line, callee) in &self.defs[d].calls {
+                    for next in self.resolve(d, callee) {
+                        if let std::collections::hash_map::Entry::Vacant(v) = depth.entry(next) {
+                            v.insert(k + 1);
+                            pred.insert(next, (d, *line));
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+            reached.sort();
+            for end in reached {
+                if out.len() >= MAX_PATHS {
+                    unlisted += 1;
+                    continue;
+                }
+                // Back from the release to the entry point.
+                let mut chain = vec![(end, self.defs[end].releases[0])];
+                let mut at = end;
+                while let Some(&(prev, line)) = pred.get(&at) {
+                    chain.push((prev, line));
+                    at = prev;
+                }
+                chain.reverse();
+                let mut hops = vec![Cite {
+                    file: site.file.clone(),
+                    line: site.line,
+                    quote: String::new(),
+                }];
+                let mut functions = Vec::new();
+                for (d, line) in chain {
+                    let file = self.defs[d].file.clone();
+                    let quote = sources
+                        .get(&file)
+                        .and_then(|s| s.lines.get(line.wrapping_sub(1)))
+                        .map(|l| l.trim().to_string())
+                        .unwrap_or_default();
+                    functions.push(self.defs[d].name.clone());
+                    hops.push(Cite { file, line, quote });
+                }
+                out.push(ReentryPath {
+                    id: format!("P{}", out.len() + 1),
+                    entry: self.defs[entry].name.clone(),
+                    functions,
+                    hops,
+                });
+            }
+        }
+        (out, unlisted)
+    }
 }
 
 /// The documented expectation for a kind of site: what has to hold,
@@ -1383,6 +1762,12 @@ pub fn skill_text(groups: &[Group]) -> String {
          the second line is where that code re-enters);\n\
          - `checked`: from an `if` on that path, before the path goes on, whose branch leaves \
          the path or holds the rest of it, to the line that reads the guard.\n\n\
+         At a call through a function pointer whose re-entry paths the runner lists (`P1`, \
+         `P2`, ... under the site), `path` is not needed and not read: the runner checks the \
+         listed paths, each of which must have a `checked` chain whose `if` sits on it, in a \
+         function the path passes through and before the line where it goes on there. One chain \
+         can serve every path through the same function. Such a site is cleared only by a guard \
+         that stops every listed path; any other answer leaves it open.\n\n\
          The runner checks each citation against the file and each chain against the code. A \
          guard it cannot place on the path leaves the site open: the runner stages a finding for \
          it, which goes through the same gates as yours.\n\n## Expectations\n\n"
@@ -1406,6 +1791,29 @@ pub fn skill_text(groups: &[Group]) -> String {
                 (None, _) => format!("`{}`", s.callee),
             };
             out.push_str(&format!("- line {}: {} ({what})\n", s.line, s.kind.words()));
+            if !s.paths.is_empty() || s.reentry_paths_unlisted > 0 {
+                out.push_str(&format!(
+                    "  Re-entry paths the runner found from the target's entry points to a \
+                     release of what `{}()` uses after the call; each must be stopped by the \
+                     guard:\n",
+                    s.function.as_deref().unwrap_or("this function")
+                ));
+            }
+            for p in &s.paths {
+                let hops: Vec<String> = p
+                    .functions
+                    .iter()
+                    .zip(p.hops.iter().skip(1))
+                    .map(|(f, h)| format!("`{f}` {}:{}", h.file, h.line))
+                    .collect();
+                out.push_str(&format!("  - {}: {}\n", p.id, hops.join(" -> ")));
+            }
+            if s.reentry_paths_unlisted > 0 {
+                out.push_str(&format!(
+                    "  - and {} more not listed: this site cannot be cleared by a guard\n",
+                    s.reentry_paths_unlisted
+                ));
+            }
         }
         out.push_str("\n```c\n");
         for (k, l) in g.code.iter().enumerate() {
@@ -1876,12 +2284,15 @@ fn guard_unplaced(sources: &mut Sources, site: &Site, guard: &Guard) -> Vec<Stri
         return why;
     };
     let name = field.as_str();
+    // At a callback site with listed paths the runner's paths are the
+    // ones checked; the walk cites none.
+    let listed = !site.paths.is_empty();
     for (list, chains) in [
         ("set", &guard.set),
         ("path", &guard.path),
         ("checked", &guard.checked),
     ] {
-        if chains.is_empty() {
+        if chains.is_empty() && !(listed && list == "path") {
             why.push(format!("no `{list}` citation"));
         }
         for c in chains.iter().flatten() {
@@ -1900,6 +2311,21 @@ fn guard_unplaced(sources: &mut Sources, site: &Site, guard: &Guard) -> Vec<Stri
         .collect();
     if !sets.iter().any(Vec::is_empty) {
         why.extend(sets.into_iter().flatten());
+    }
+    if listed {
+        for p in &site.paths {
+            let cleared = guard
+                .checked
+                .iter()
+                .any(|c| checked_unplaced(sources, name, c, &p.hops).is_empty());
+            if !cleared {
+                why.push(format!(
+                    "{} from `{}`: no `checked` chain tests `{name}` on it and stops it",
+                    p.id, p.entry
+                ));
+            }
+        }
+        return why;
     }
     let many = guard.path.len() > 1;
     for (k, path) in guard.path.iter().enumerate() {
@@ -1936,6 +2362,12 @@ pub struct GuardCheck {
     pub placed: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unplaced: Vec<String>,
+    /// For a callback site: the re-entry paths the runner listed, and
+    /// those no guard was shown to stop.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub paths_listed: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths_uncleared: Vec<String>,
     /// The finding the runner staged for the site left open, when the
     /// walk had staged none there.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1998,6 +2430,65 @@ fn read_verdict(v: serde_json::Value) -> Option<(Verdict, Option<String>)> {
             })
         }
     }
+}
+
+/// The finding the runner stages for a site left open.
+fn open_finding(
+    sources: &mut Sources,
+    site: &Site,
+    check: &GuardCheck,
+    why: &str,
+    id: &str,
+) -> serde_json::Value {
+    let quote = sources
+        .get(&site.file)
+        .and_then(|s| s.lines.get(site.line - 1).cloned())
+        .unwrap_or_default();
+    let class = open_class(site.kind);
+    let func = site.function.as_deref().unwrap_or("(file scope)");
+    let guard = if check.guard.trim().is_empty() {
+        "no guard".to_string()
+    } else {
+        format!("the guard `{}`", check.guard.trim())
+    };
+    let paths = if check.paths_uncleared.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Re-entry paths not shown stopped: {}.",
+            check.paths_uncleared.join(", ")
+        )
+    };
+    let reason = if why.is_empty() {
+        String::new()
+    } else {
+        format!(" The review's own reason: {why}")
+    };
+    serde_json::json!({
+        "id": id,
+        "stable_id": format!("{class}::{}:{}", site.file, site.line),
+        "framing": [class],
+        "location": {
+            "file": site.file,
+            "line_start": site.line,
+            "quote": quote,
+        },
+        "title": format!("{} in {func}() left open: {guard} not shown on the path", site.kind.words()),
+        "summary": format!(
+            "In {func}() at {}:{} ({}, `{}`), nothing the review cited shows the expectation \
+             holding against {guard}: {}.{paths}{reason}",
+            site.file,
+            site.line,
+            site.kind.words(),
+            site.callee,
+            check.unplaced.join("; "),
+        ),
+        "tier": "MEDIUM",
+        "threat_model": {
+            "attacker_capability": "drives the code path that reaches the site",
+            "harm_path": open_harm(site.kind),
+        },
+    })
 }
 
 /// The class a finding for an open site of `kind` is staged under.
@@ -2070,7 +2561,8 @@ pub fn settle(target: &Path, staging: &Path, sites: &[Site]) -> Settled {
         }
     }
     let mut sources = Sources::new(target);
-    let mut answered: HashSet<(String, usize)> = HashSet::new();
+    // Each site's verdict, the last read for it.
+    let mut verdicts: HashMap<(String, usize), (Verdict, Option<String>)> = HashMap::new();
     for p in paths {
         let small = std::fs::metadata(&p).is_ok_and(|m| m.len() <= VERDICT_BYTES);
         let values: Vec<serde_json::Value> = match std::fs::read_to_string(&p) {
@@ -2089,89 +2581,91 @@ pub fn settle(target: &Path, staging: &Path, sites: &[Site]) -> Settled {
         }
         for (v, unread) in parsed {
             settled.verdicts += 1;
-            let Some(site) = sites.iter().find(|s| s.file == v.file && s.line == v.line) else {
+            if !sites.iter().any(|s| s.file == v.file && s.line == v.line) {
                 settled.verdicts_off_site += 1;
                 continue;
-            };
-            answered.insert((site.file.clone(), site.line));
-            // A site cleared by a guard: a `guard` object, or the
-            // guarantee named with none.
-            if !(v.holds
-                && (v.guard.is_some() || v.guarantee.trim() == "guard" || unread.is_some()))
-            {
-                continue;
             }
-            let none = Guard::default();
-            let guard = v.guard.as_ref().unwrap_or(&none);
-            let unplaced = match unread {
-                Some(e) => vec![format!("the verdict's guard does not parse: {e}")],
-                None => guard_unplaced(&mut sources, site, guard),
-            };
-            let mut check = GuardCheck {
-                file: site.file.clone(),
-                line: site.line,
-                guard: guard.name.clone(),
-                placed: unplaced.is_empty(),
-                unplaced,
-                finding_staged: None,
-            };
-            if !check.placed && !staged_at.contains(&(site.file.clone(), site.line)) {
-                let quote = sources
-                    .get(&site.file)
-                    .and_then(|s| s.lines.get(site.line - 1).cloned())
-                    .unwrap_or_default();
-                let class = open_class(site.kind);
-                let id = format!("{LIFETIME_WALK}-open-{next:03}");
-                let func = site.function.as_deref().unwrap_or("(file scope)");
-                let finding = serde_json::json!({
-                    "id": id,
-                    "stable_id": format!("{class}::{}:{}", site.file, site.line),
-                    "framing": [class],
-                    "location": {
-                        "file": site.file,
-                        "line_start": site.line,
-                        "quote": quote,
-                    },
-                    "title": format!(
-                        "{} in {func}() left open: guard `{}` not placed on the path",
-                        site.kind.words(),
-                        guard.name
-                    ),
-                    "summary": format!(
-                        "In {func}() at {}:{} ({}, `{}`), the review cleared the site by the guard \
-                         `{}`, but the guard could not be placed on the path from the call to the \
-                         use: {}. Nothing else cited shows the expectation holding. The review's \
-                         own reason: {}",
-                        site.file,
-                        site.line,
-                        site.kind.words(),
-                        site.callee,
-                        guard.name,
-                        check.unplaced.join("; "),
-                        v.why.trim()
-                    ),
-                    "tier": "MEDIUM",
-                    "threat_model": {
-                        "attacker_capability": "drives the code path that reaches the site",
-                        "harm_path": open_harm(site.kind),
-                    },
-                });
-                let written = std::fs::create_dir_all(&findings_dir).is_ok()
-                    && std::fs::write(
-                        findings_dir.join(format!("finding-{next:03}.json")),
-                        serde_json::to_string_pretty(&finding).unwrap_or_default(),
-                    )
-                    .is_ok();
-                if written {
-                    check.finding_staged = Some(id);
-                    staged_at.insert((site.file.clone(), site.line));
-                    next += 1;
-                }
-            }
-            settled.guards.push(check);
+            verdicts.insert((v.file.clone(), v.line), (v, unread));
         }
     }
-    settled.sites_answered = answered.len();
+    settled.sites_answered = verdicts.len();
+    for site in sites {
+        let listed = !site.paths.is_empty() || site.reentry_paths_unlisted > 0;
+        let verdict = verdicts.get(&(site.file.clone(), site.line));
+        let claims_guard = verdict.is_some_and(|(v, unread)| {
+            v.holds && (v.guard.is_some() || v.guarantee.trim() == "guard" || unread.is_some())
+        });
+        // A site outside a callback's listed paths is checked only when
+        // its verdict clears it by a guard.
+        if !listed && !claims_guard {
+            continue;
+        }
+        let none = Guard::default();
+        let guard = verdict.and_then(|(v, _)| v.guard.as_ref()).unwrap_or(&none);
+        let n = site.paths.len() + site.reentry_paths_unlisted;
+        let unplaced = match verdict {
+            _ if site.reentry_paths_unlisted > 0 => vec![format!(
+                "{} of its {n} re-entry paths are past the {MAX_PATHS} listed",
+                site.reentry_paths_unlisted
+            )],
+            None => vec![format!("no verdict clears its {n} listed re-entry paths")],
+            Some((v, _)) if !v.holds => {
+                vec!["the verdict says the expectation does not hold".to_string()]
+            }
+            Some((_, Some(e))) => vec![format!("the verdict's guard does not parse: {e}")],
+            Some((v, None)) if !claims_guard => vec![format!(
+                "cleared by `{}`, not by a guard set and tested on each of its {n} listed \
+                 re-entry paths",
+                v.guarantee.trim()
+            )],
+            Some(_) => guard_unplaced(&mut sources, site, guard),
+        };
+        // The listed paths no guard was shown to stop: each one, unless
+        // the verdict's guard was read and tested on it.
+        let mut paths_uncleared = Vec::new();
+        if !unplaced.is_empty() {
+            let tested = guard_field(&guard.name)
+                .filter(|_| claims_guard && verdict.is_some_and(|(_, u)| u.is_none()));
+            for p in &site.paths {
+                let cleared = tested.as_ref().is_some_and(|n| {
+                    guard
+                        .checked
+                        .iter()
+                        .any(|c| checked_unplaced(&mut sources, n, c, &p.hops).is_empty())
+                });
+                if !cleared {
+                    paths_uncleared.push(format!("{} {}", p.id, p.entry));
+                }
+            }
+        }
+        let mut check = GuardCheck {
+            file: site.file.clone(),
+            line: site.line,
+            guard: guard.name.clone(),
+            placed: unplaced.is_empty(),
+            unplaced,
+            paths_listed: site.paths.len(),
+            paths_uncleared,
+            finding_staged: None,
+        };
+        if !check.placed && !staged_at.contains(&(site.file.clone(), site.line)) {
+            let why = verdict.map(|(v, _)| v.why.trim()).unwrap_or_default();
+            let id = format!("{LIFETIME_WALK}-open-{next:03}");
+            let finding = open_finding(&mut sources, site, &check, why, &id);
+            let written = std::fs::create_dir_all(&findings_dir).is_ok()
+                && std::fs::write(
+                    findings_dir.join(format!("finding-{next:03}.json")),
+                    serde_json::to_string_pretty(&finding).unwrap_or_default(),
+                )
+                .is_ok();
+            if written {
+                check.finding_staged = Some(id);
+                staged_at.insert((site.file.clone(), site.line));
+                next += 1;
+            }
+        }
+        settled.guards.push(check);
+    }
     settled
 }
 
@@ -2756,5 +3250,150 @@ static void update(struct mod *m, struct entry *e)
             text.contains("the question at such a site is the elements' lifetime"),
             "{text}"
         );
+    }
+
+    /// `GUARDED` in a target with a public header naming its two entry
+    /// points, `pause` being how `api_pause` handles the guard.
+    fn api_target(pause: &str) -> (tempfile::TempDir, Site) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("include")).unwrap();
+        std::fs::write(
+            tmp.path().join("include/mod.h"),
+            "int api_pause(struct mod *m, struct entry *e);\n\
+             int api_remove(struct mod *m, struct entry *e);\n",
+        )
+        .unwrap();
+        let src = GUARDED.replace("    m->deferred = 1;", pause);
+        std::fs::write(tmp.path().join("m.c"), &src).unwrap();
+        let (groups, _) = review(
+            tmp.path(),
+            &[ScopedFile {
+                path: "m.c".into(),
+                lines: src.lines().count(),
+            }],
+        );
+        let site = groups
+            .into_iter()
+            .flat_map(|g| g.sites)
+            .find(|s| s.kind == SiteKind::HeldAcrossCall)
+            .unwrap();
+        (tmp, site)
+    }
+
+    /// The runner lists a path from every entry point to the release the
+    /// callback could reach, whether or not the walk would cite it.
+    #[test]
+    fn a_callback_site_lists_a_path_from_every_entry_point_to_the_release() {
+        let (_tmp, site) = api_target("    m->deferred = 1;");
+        let got: Vec<(String, Vec<String>, Vec<usize>)> = site
+            .paths
+            .iter()
+            .map(|p| {
+                (
+                    p.entry.clone(),
+                    p.functions.clone(),
+                    p.hops.iter().map(|h| h.line).collect(),
+                )
+            })
+            .collect();
+        let drop_in = |api: &str| at("drop_entry(m, e);", at(&format!("int {api}("), 0).line).line;
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "api_pause".to_string(),
+                    vec!["api_pause".to_string(), "drop_entry".to_string()],
+                    vec![site.line, drop_in("api_pause"), at("free(e);", 0).line],
+                ),
+                (
+                    "api_remove".to_string(),
+                    vec!["api_remove".to_string(), "drop_entry".to_string()],
+                    vec![site.line, drop_in("api_remove"), at("free(e);", 0).line],
+                ),
+            ]
+        );
+        assert_eq!(site.reentry_paths, vec!["api_pause", "api_remove"]);
+        let text = skill_text(&[Group {
+            file: "m.c".into(),
+            function: Some("update".into()),
+            sites: vec![site.clone()],
+            first_line: 1,
+            code: vec![],
+        }]);
+        assert!(
+            text.contains(&format!(
+                "  - P1: `api_pause` m.c:{} -> `drop_entry` m.c:{}",
+                drop_in("api_pause"),
+                at("free(e);", 0).line
+            )),
+            "{text}"
+        );
+    }
+
+    fn settle_one(tmp: &tempfile::TempDir, site: &Site, verdict: serde_json::Value) -> GuardCheck {
+        let staging = tmp.path().join("staging");
+        let _ = std::fs::remove_dir_all(&staging);
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        std::fs::write(
+            staging.join(VERDICTS_DIR).join("site-001.json"),
+            verdict.to_string(),
+        )
+        .unwrap();
+        let s = settle(tmp.path(), &staging, std::slice::from_ref(site));
+        s.guards.into_iter().next().unwrap()
+    }
+
+    /// A guard that stops the path the walk chose but not another listed
+    /// one leaves the site open, naming the path; one that stops every
+    /// listed path clears it.
+    #[test]
+    fn a_callback_site_is_cleared_only_by_a_guard_on_every_listed_path() {
+        let verdict = |checked: Vec<Vec<Cite>>| {
+            let g = guard_via("api_remove");
+            serde_json::json!({
+                "file": "m.c", "line": at("m->cb(m, e);", 0).line, "holds": true,
+                "guarantee": "guard", "why": "the flag refuses re-entrant removal",
+                "guard": {
+                    "name": "m->busy",
+                    "set": g.set[0].iter().map(cite_json).collect::<Vec<_>>(),
+                    "checked": checked
+                        .iter()
+                        .map(|c| c.iter().map(cite_json).collect::<Vec<_>>())
+                        .collect::<Vec<_>>(),
+                },
+            })
+        };
+        let remove = guard_via("api_remove").checked[0].clone();
+
+        let (tmp, site) = api_target("    m->deferred = 1;");
+        let pause = guard_via("api_pause").checked[0].clone();
+        let g = settle_one(&tmp, &site, verdict(vec![remove.clone(), pause]));
+        assert!(!g.placed, "{g:?}");
+        assert_eq!(g.paths_listed, 2);
+        assert_eq!(g.paths_uncleared, vec!["P1 api_pause"]);
+        assert!(g.unplaced[0].starts_with("P1 from `api_pause`"), "{g:?}");
+        assert!(g.finding_staged.is_some());
+
+        // No verdict, or one that clears it some other way, leaves it open.
+        let g = settle_one(&tmp, &site, serde_json::json!([]));
+        assert!(!g.placed && g.unplaced[0].contains("no verdict"), "{g:?}");
+        let g = settle_one(
+            &tmp,
+            &site,
+            serde_json::json!({"file": "m.c", "line": site.line, "holds": true,
+                               "guarantee": "reference", "why": "a reference is held"}),
+        );
+        assert!(
+            !g.placed && g.unplaced[0].contains("cleared by `reference`"),
+            "{g:?}"
+        );
+        assert_eq!(g.paths_uncleared.len(), 2);
+
+        // Both entry points refuse while the guard is set: cleared.
+        let (tmp, site) = api_target("    return -1;");
+        let pause = guard_via("api_pause").checked[0].clone();
+        let g = settle_one(&tmp, &site, verdict(vec![remove, pause]));
+        assert!(g.placed, "{g:?}");
+        assert!(g.finding_staged.is_none());
     }
 }

@@ -290,7 +290,22 @@ assigned, the `if` must sit on the path before it goes on, and its branch must
 leave the path or hold the rest of it. A guard it cannot place leaves the site
 open: the runner stages a finding for it in the walk's staging, unless the walk
 staged one there, and the finding goes through the gates like any other. So does
-a verdict that clears its site by a guard and does not parse. The expectations are class knowledge;
+a verdict that clears its site by a guard and does not parse.
+
+At a call through a function pointer the runner lists the paths itself. It reads
+every C file of the target into a call graph: each function and the calls its
+lines make by name (not through a function pointer or a macro), a callee
+resolved in the same file, then the same directory, then anywhere. The entry
+points are the functions declared in a header under the target's `include/`, or
+every function not declared `static` when there are none. From each entry point
+it finds the shortest path to each function of the site's file that releases
+something and handles a pointer of a type the site's function uses after the
+call, and lists them under the site (at most 64; a site with more cannot be
+cleared). The walk's own `path` is not read there. The site is cleared only by a
+guard set before the call and stopped on every listed path by a `checked` chain
+whose `if` sits on that path; any other verdict, or none, leaves it open. The
+call graph is lexical: it can list paths that cannot carry the object the site
+holds, and it misses calls made through a function pointer or a macro. The expectations are class knowledge;
 they name no project and no line. The walk runs like any other: the same
 wrapper, envelope, staging, citation gate, brocards and replay. It gets no
 coverage turns, since it is handed its code. `findings.json` carries
@@ -1870,10 +1885,12 @@ change them:
 - `lifetime_review`, a top-level object present when the run's scoped C files
   have lifetime sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
   `sites_given` (`file`, `line`, `kind`, `callee`, `function`, and for a
-  store `holder` and `sources`, and for a container copy `shares`), `sites_not_given` and `verdicts`: `verdicts`,
+  store `holder` and `sources`, for a container copy `shares`, and for a
+  callback `reentry_paths`, the entry point of each listed path, and
+  `reentry_paths_unlisted`), `sites_not_given` and `verdicts`: `verdicts`,
   `sites_answered`, `verdicts_unreadable`, `verdicts_off_site` and `guards`,
-  each with `file`, `line`, `guard`, `placed`, `unplaced` (why not) and
-  `finding_staged`. See lifetime review under
+  each with `file`, `line`, `guard`, `placed`, `unplaced` (why not),
+  `paths_listed`, `paths_uncleared` and `finding_staged`. See lifetime review under
   [the run config](#the-run-config-configjson).
 - `scope_coverage`, a top-level array present when the run is scoped to files,
   one entry per scoped file: `file`, `lines`, `lines_read_by_any_walk`,
