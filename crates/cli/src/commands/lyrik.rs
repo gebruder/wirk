@@ -6136,6 +6136,37 @@ fn aggregate_findings_multi(
                     }),
                 )?;
             }
+            // A `pqc` finding's tier and its two reasons come from its
+            // facts, not from the walk's wording.
+            if super::lyrik_pqc::is_pqc(&parsed) {
+                match super::lyrik_pqc::rank_finding(&mut parsed) {
+                    super::lyrik_pqc::Ranked::Ranked {
+                        tier,
+                        from: Some(from),
+                    } => {
+                        counts.tier_corrected += 1;
+                        audit.emit(
+                            "lyrik.finding.tier_corrected",
+                            serde_json::json!({
+                                "stable_id": parsed.get("stable_id").and_then(|v| v.as_str()),
+                                "walk": walk_name,
+                                "class": super::lyrik_pqc::CLASS,
+                                "original": from,
+                                "new": tier,
+                            }),
+                        )?;
+                    }
+                    super::lyrik_pqc::Ranked::Ranked { from: None, .. } => {}
+                    super::lyrik_pqc::Ranked::Unranked => audit.emit(
+                        "lyrik.pqc.unranked",
+                        serde_json::json!({
+                            "stable_id": parsed.get("stable_id").and_then(|v| v.as_str()),
+                            "walk": walk_name,
+                            "reason": "no `pqc` object naming an algorithm of the class and its use",
+                        }),
+                    )?,
+                }
+            }
 
             // Brocard rules that apply to this candidate: structural
             // (rule 1) plus the walk's own. Every applied rule is
@@ -6487,6 +6518,10 @@ struct WalkFunnel {
     refused: usize,
     framing_stripped: usize,
     grade_corrected: usize,
+    /// `pqc` findings whose staged tier differed from the one their
+    /// facts give.
+    #[serde(skip_serializing_if = "is_zero")]
+    tier_corrected: usize,
     /// Steps the turn skipped, as on its `lyrik.walk.completed` row.
     skipped: Vec<String>,
     /// Candidates a defender-mode brocard rejection removed.
@@ -10292,6 +10327,66 @@ mod tests {
         assert!(read_no_findings_marker(&path).is_err());
         std::fs::write(&path, "not json").unwrap();
         assert!(read_no_findings_marker(&path).is_err());
+    }
+
+    #[test]
+    fn aggregate_findings_multi_ranks_a_pqc_finding_from_its_facts() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp
+            .path()
+            .join("staging")
+            .join("crypto-walk")
+            .join("findings");
+        let mut f = finding("src/tls.go", 7, "pqc", "CRITICAL");
+        f["threat_model"] = serde_json::json!({
+            "attacker_capability": "records the handshake today",
+            "harm_path": "recovers the session key with a quantum computer later",
+        });
+        f["pqc"] = serde_json::json!({
+            "algorithm": "ECDH", "curve": "prime256v1", "use": "key_exchange",
+        });
+        write_finding(&dir, "finding-001.json", &f);
+        let mut bare = finding("src/sig.go", 3, "pqc", "LOW");
+        bare["threat_model"] = f["threat_model"].clone();
+        write_finding(&dir, "finding-002.json", &bare);
+        let dest = tmp.path().join("findings.json");
+        let seeds: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let log = tmp.path().join("audit.log");
+        let mut audit = super::AuditLogger::open(&log, "sample/run-012", true).unwrap();
+        aggregate_findings_multi(
+            &[(Some("crypto-walk".to_string()), dir)],
+            &dest,
+            "sample/run-012",
+            true,
+            &seeds,
+            tmp.path(),
+            &super::Extras::new(),
+            &Default::default(),
+            None,
+            lyrik_brocards::Mode::Pentest,
+            None,
+            &mut audit,
+        )
+        .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dest).unwrap()).unwrap();
+        let ranked = &body["findings"][0];
+        assert_eq!(ranked["tier"], "HIGH");
+        assert_eq!(ranked["pqc"]["curve"], "P-256");
+        assert_eq!(ranked["pqc"]["advisory_inventory"]["rank"], "flagged");
+        assert_eq!(body["findings"][1]["tier"], "LOW");
+        assert_eq!(
+            audit_details(&log, "lyrik.finding.tier_corrected"),
+            vec![serde_json::json!({
+                "stable_id": "pqc::src/tls.go:7",
+                "walk": "crypto-walk",
+                "class": "pqc",
+                "original": "CRITICAL",
+                "new": "HIGH",
+            })]
+        );
+        assert_eq!(audit_details(&log, "lyrik.pqc.unranked").len(), 1);
+        assert_eq!(body["schema_version"], "1.2");
     }
 
     #[test]
