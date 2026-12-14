@@ -5950,6 +5950,8 @@ fn aggregate_findings_multi(
     let mut prompt_injection_deferred_unresolved: usize = 0;
     let mut sql_injection_structural_resolved: usize = 0;
     let mut sql_injection_structural_unresolved: usize = 0;
+    let mut pqc_structural_resolved: usize = 0;
+    let mut pqc_structural_unresolved: usize = 0;
     let mut broken_comparison_structural_resolved: usize = 0;
     let mut broken_comparison_structural_unresolved: usize = 0;
     let mut race_condition_deferred_resolved: usize = 0;
@@ -6291,6 +6293,8 @@ fn aggregate_findings_multi(
                 (Gate::CommandInjectionStructural, Status::Unresolved) => {
                     command_injection_structural_unresolved += 1
                 }
+                (Gate::PqcStructural, Status::Resolved) => pqc_structural_resolved += 1,
+                (Gate::PqcStructural, Status::Unresolved) => pqc_structural_unresolved += 1,
                 (Gate::FileLineOnly, Status::Resolved) => file_line_only_resolved += 1,
                 (Gate::FileLineOnly, Status::Unresolved) => file_line_only_unresolved += 1,
             }
@@ -6434,6 +6438,14 @@ fn aggregate_findings_multi(
     let mut body = with_extras(body, extras);
     if !unparseable.is_empty() {
         body["unparseable_findings"] = serde_json::Value::Array(unparseable);
+    }
+    // Only a run with `pqc` findings carries the class's gate, so every
+    // other run's block is as it was.
+    if pqc_structural_resolved + pqc_structural_unresolved > 0 {
+        body["citation_check"]["pqc_structural"] = serde_json::json!({
+            "resolved": pqc_structural_resolved,
+            "unresolved": pqc_structural_unresolved,
+        });
     }
     write_findings_with_funnel(dest, body, &funnel, audit)?;
     for source in consumed {

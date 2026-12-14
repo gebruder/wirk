@@ -112,7 +112,18 @@
 //!    underlying claim is about a different interpreter sink,
 //!    but the check is generic). The gate tag discloses what
 //!    ran; other classes have no detector here.
-//! 8. `file_line_only` (fallback): no claim-class keywords
+//! 8. `pqc_structural` (real): the finding's class is `pqc`, whatever
+//!    its title says. The cited window, with every post-quantum
+//!    hybrid name taken out (`X25519MLKEM768`, `SecP256r1MLKEM768`,
+//!    `SecP384r1MLKEM1024`, `mlkem768x25519`, X-Wing), must name the
+//!    algorithm family the finding's `pqc.algorithm` states: an RSA,
+//!    DH, DSA, ECDH, ECDSA, EdDSA or pairing token. A line whose only
+//!    classical algorithm sits inside a hybrid does NOT resolve, and
+//!    neither does a `pqc` finding that names no algorithm of the
+//!    class. Limits: a primitive chosen two or more lines away from
+//!    the cited one (a curve passed in a variable set elsewhere) is
+//!    not seen.
+//! 9. `file_line_only` (fallback): no claim-class keywords
 //!    matched. The file exists and the line resolves; nothing
 //!    further is checked.
 //!
@@ -427,6 +438,7 @@ pub enum Gate {
     RaceConditionDeferred,
     AccessControlDeferred,
     CommandInjectionStructural,
+    PqcStructural,
 }
 
 impl Gate {
@@ -440,6 +452,7 @@ impl Gate {
             Gate::RaceConditionDeferred => "race_condition_deferred",
             Gate::AccessControlDeferred => "access_control_deferred",
             Gate::CommandInjectionStructural => "command_injection_structural",
+            Gate::PqcStructural => "pqc_structural",
         }
     }
 }
@@ -544,6 +557,31 @@ pub fn check(finding: &serde_json::Value, workspace: &Path) -> Outcome {
     let window_hi = (line_idx + STRUCTURAL_WINDOW).min(lines.len() - 1);
     let snippet = lines[line_idx].trim();
 
+    if super::lyrik_pqc::is_pqc(finding) {
+        let family = finding
+            .get("pqc")
+            .and_then(|p| p.get("algorithm"))
+            .and_then(|a| a.as_str())
+            .and_then(super::lyrik_pqc::family_of);
+        let Some(family) = family else {
+            return unresolved(
+                Gate::PqcStructural,
+                format!(
+                    "a pqc finding at {file}:{line} names no algorithm of the class in pqc.algorithm"
+                ),
+            );
+        };
+        if (window_lo..=window_hi).any(|i| line_names_family(lines[i], family)) {
+            return resolved(Gate::PqcStructural);
+        }
+        return unresolved(
+            Gate::PqcStructural,
+            format!(
+                "a pqc finding claims {} but {file}:{line} window names it nowhere outside a post-quantum hybrid (line content: {snippet:?})",
+                family.name()
+            ),
+        );
+    }
     if claims_literal(finding) {
         if (window_lo..=window_hi).any(|i| line_has_literal(lines[i])) {
             return resolved(Gate::LiteralClaim);
@@ -636,6 +674,111 @@ pub fn check(finding: &serde_json::Value, workspace: &Path) -> Outcome {
     }
     let _ = snippet;
     resolved(Gate::FileLineOnly)
+}
+
+/// Hybrid names, taken out of a line before its classical tokens are
+/// read: the classical half of a hybrid is not a finding.
+const HYBRID_NAMES: &[&str] = &[
+    "x25519mlkem768",
+    "secp256r1mlkem768",
+    "secp384r1mlkem1024",
+    "mlkem768x25519",
+    "mlkem768nistp256",
+    "mlkem1024nistp384",
+    "x25519kyber768",
+    "x-wing",
+    "xwing",
+];
+
+/// Whether `text` holds `word` with no letter or digit either side.
+fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(i, _)| {
+        let before = text.get(..i).and_then(|t| t.chars().next_back());
+        let after = text.get(i + word.len()..).and_then(|t| t.chars().next());
+        !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether a line names `family` outside a post-quantum hybrid.
+fn line_names_family(line: &str, family: super::lyrik_pqc::Family) -> bool {
+    use super::lyrik_pqc::Family;
+    let mut l = line.to_ascii_lowercase().replace(['_', '-'], "");
+    for h in HYBRID_NAMES {
+        l = l.replace(&h.replace('-', ""), " ");
+    }
+    let any = |words: &[&str]| words.iter().any(|w| l.contains(w));
+    let any_word = |words: &[&str]| words.iter().any(|w| has_word(&l, w));
+    let curves = [
+        "p256",
+        "p384",
+        "p521",
+        "secp256r1",
+        "secp384r1",
+        "secp521r1",
+        "prime256v1",
+        "secp256k1",
+        "nistp256",
+        "nistp384",
+        "nistp521",
+        "curvep256",
+        "curvep384",
+        "curvep521",
+    ];
+    match family {
+        Family::Rsa => {
+            any(&["rsa", "oaep", "pkcs1"])
+                || any_word(&["rs256", "rs384", "rs512", "ps256", "ps384", "ps512"])
+        }
+        Family::Dh => {
+            any(&[
+                "diffiehellman",
+                "ffdhe",
+                "modp",
+                "dhcompute",
+                "dhgenerate",
+                "evppkeydh",
+            ]) || any_word(&["dh", "dhe", "ffdh"])
+        }
+        Family::Dsa => {
+            any(&["sshdss", "withdsa"])
+                || l.match_indices("dsa").any(|(i, _)| {
+                    let before = l.get(..i).unwrap_or_default();
+                    !["ec", "ed", "ml", "slh", "fn"]
+                        .iter()
+                        .any(|p| before.ends_with(p))
+                })
+        }
+        Family::Ecdh => {
+            any(&[
+                "ecdh",
+                "x25519",
+                "x448",
+                "curve25519",
+                "ecies",
+                "xdh",
+                "scalarmult",
+                "keyagreement",
+                "cryptobox",
+                "sealedbox",
+                "naclbox",
+            ]) || any(&curves)
+        }
+        Family::Ecdsa => {
+            any(&[
+                "ecdsa",
+                "elliptic",
+                "generateprivatekey",
+                "evppkeyec",
+                "ecparam",
+            ]) || any_word(&["es256", "es256k", "es384", "es512", "ec"])
+                || any(&curves)
+        }
+        Family::Eddsa => any(&["eddsa", "ed25519", "ed448", "cryptosign", "naclsigning"]),
+        Family::Pairing => {
+            any(&["bls12", "bn254", "bn256", "altbn128", "pairing", "pyecc"]) || any_word(&["blst"])
+        }
+    }
 }
 
 fn resolved(gate: Gate) -> Outcome {
@@ -1991,5 +2134,60 @@ struct Reader {
         // guard if someone runs it on purpose.
         assert_eq!(outcome.status, Status::Unresolved);
         assert_eq!(outcome.gate, Gate::CommandInjectionStructural);
+    }
+
+    fn pqc_finding(file: &str, line: u64, algorithm: &str) -> serde_json::Value {
+        serde_json::json!({
+            "framing": ["pqc"],
+            "title": "hardcoded classical key exchange",
+            "summary": "s",
+            "location": {"file": file, "line_start": line},
+            "pqc": {"algorithm": algorithm, "use": "key_exchange"},
+        })
+    }
+
+    #[test]
+    fn pqc_gate_resolves_on_the_named_family_and_not_on_a_hybrid() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("tls.go"),
+            "package tls\n\n\n\n\
+             cfg.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}\n\n\n\n\n\
+             pq.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}\n\n\n\n\n\
+             k, _ := rsa.GenerateKey(rand.Reader, 2048)\n",
+        )
+        .unwrap();
+        let out = check(&pqc_finding("tls.go", 5, "X25519"), tmp.path());
+        assert_eq!(
+            (out.gate, out.status),
+            (Gate::PqcStructural, Status::Resolved)
+        );
+        let hybrid = check(&pqc_finding("tls.go", 10, "X25519"), tmp.path());
+        assert_eq!(
+            (hybrid.gate, hybrid.status),
+            (Gate::PqcStructural, Status::Unresolved)
+        );
+        let wrong = check(&pqc_finding("tls.go", 15, "ECDSA"), tmp.path());
+        assert_eq!(wrong.status, Status::Unresolved);
+        let rsa = check(&pqc_finding("tls.go", 15, "RSA-PSS"), tmp.path());
+        assert_eq!(rsa.status, Status::Resolved);
+        let mut none = pqc_finding("tls.go", 15, "AES-128");
+        assert_eq!(check(&none, tmp.path()).status, Status::Unresolved);
+        none["pqc"] = serde_json::Value::Null;
+        assert_eq!(check(&none, tmp.path()).gate, Gate::PqcStructural);
+    }
+
+    #[test]
+    fn pqc_gate_tells_dsa_from_ecdsa_and_dh_from_words_that_hold_it() {
+        use super::super::lyrik_pqc::Family;
+        assert!(line_names_family("key := dsa.GenerateKey()", Family::Dsa));
+        assert!(!line_names_family("sig := ecdsa.Sign(k)", Family::Dsa));
+        assert!(!line_names_family("ML-DSA-65 signer", Family::Dsa));
+        assert!(line_names_family(
+            "ssl_dhparam dh2048.pem; # DH",
+            Family::Dh
+        ));
+        assert!(!line_names_family("width = 4; dhcp = true", Family::Dh));
+        assert!(line_names_family("Groups = ffdhe2048", Family::Dh));
     }
 }
