@@ -2476,7 +2476,11 @@ fn open_finding(
             "line_start": site.line,
             "quote": quote,
         },
-        "title": format!("{} in {func}() left open: {guard} not shown on the path", site.kind.words()),
+        "title": if check.guard.trim().is_empty() {
+            format!("{} in {func}() left open: no guard shown on the path", site.kind.words())
+        } else {
+            format!("{} in {func}() left open: {guard} not shown on the path", site.kind.words())
+        },
         "summary": format!(
             "In {func}() at {}:{} ({}, `{}`), nothing the review cited shows the expectation \
              holding against {guard}: {}.{paths}{reason}",
@@ -3385,6 +3389,17 @@ static void update(struct mod *m, struct entry *e)
         // No verdict, or one that clears it some other way, leaves it open.
         let g = settle_one(&tmp, &site, serde_json::json!([]));
         assert!(!g.placed && g.unplaced[0].contains("no verdict"), "{g:?}");
+        let f: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("staging/findings/finding-001.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            f["title"]
+                .as_str()
+                .unwrap()
+                .ends_with("left open: no guard shown on the path"),
+            "{f}"
+        );
         let g = settle_one(
             &tmp,
             &site,
