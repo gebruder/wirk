@@ -489,6 +489,31 @@ fn text_of(content: &Value) -> String {
     }
 }
 
+/// The text of a completions prompt: a string, or a list of strings
+/// one per line. A prompt of token ids has no text to show.
+fn prompt_text(prompt: &Value) -> String {
+    match prompt {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) if parts.iter().all(Value::is_string) => parts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Array(_) => "[token ids]".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The text of a completions answer's first choice, in a whole body or
+/// in one stream event.
+fn first_choice_text(value: &Value) -> Option<&str> {
+    value["choices"]
+        .as_array()?
+        .iter()
+        .find(|c| c["index"].as_u64().unwrap_or(0) == 0)?["text"]
+        .as_str()
+}
+
 /// The turns one request message stands for.
 fn message_turns(shape: ProxyShape, message: &Value) -> Vec<Turn> {
     let role = message["role"].as_str().unwrap_or("");
@@ -662,7 +687,11 @@ fn response_turn(shape: ProxyShape, body: &[u8]) -> Option<Turn> {
             ProxyShape::AnthropicMessages => value["content"]
                 .is_array()
                 .then(|| anthropic_assistant(&value["content"])),
-            ProxyShape::OpenaiCompletions => None,
+            ProxyShape::OpenaiCompletions => value["choices"].is_array().then(|| Turn::Assistant {
+                text: first_choice_text(&value).unwrap_or_default().to_string(),
+                reasoning: None,
+                calls: Vec::new(),
+            }),
         };
     }
     let text = std::str::from_utf8(body).ok()?;
@@ -740,7 +769,11 @@ fn response_turn(shape: ProxyShape, body: &[u8]) -> Option<Turn> {
                 }
                 _ => {}
             },
-            ProxyShape::OpenaiCompletions => {}
+            ProxyShape::OpenaiCompletions => {
+                if let Some(text) = first_choice_text(event) {
+                    said.push_str(text);
+                }
+            }
         }
     }
     Some(Turn::Assistant {
@@ -804,6 +837,29 @@ fn export_proxied(
                 let Ok(parsed) = serde_json::from_slice::<Value>(bytes) else {
                     continue;
                 };
+                // A completion repeats nothing: its prompt is one step,
+                // however often the same prompt is sent.
+                if *shape == ProxyShape::OpenaiCompletions {
+                    let mut prompt = step(
+                        "user",
+                        row,
+                        &prompt_text(&parsed["prompt"]),
+                        format!("seq-{}-prompt", row.seq),
+                    );
+                    extra_mut(&mut prompt).insert(
+                        "wirken".into(),
+                        json!({
+                            "upstream": upstream,
+                            "provider": provider,
+                            "token_id": token_id,
+                            "shape": shape.as_str(),
+                        }),
+                    );
+                    steps.push(prompt);
+                    carried.clear();
+                    answered = false;
+                    continue;
+                }
                 let messages = request_messages(*shape, &parsed);
                 // A request repeats the conversation so far. What it
                 // adds starts after the messages the last request had
@@ -920,7 +976,10 @@ fn export_proxied(
                         cache_read: u64::from(cache_read_input_tokens.unwrap_or(0)),
                         cache_creation: u64::from(cache_creation_input_tokens.unwrap_or(0)),
                         cost_micros: *total_cost_usd_micros,
-                        input_includes_cache: shape == ProxyShape::OpenaiChat,
+                        input_includes_cache: matches!(
+                            shape,
+                            ProxyShape::OpenaiChat | ProxyShape::OpenaiCompletions
+                        ),
                     };
                     totals.add(&usage);
                     agent.insert("metrics".into(), usage.metrics());
@@ -939,6 +998,9 @@ fn export_proxied(
                         "complete": complete,
                     }),
                 );
+                if shape == ProxyShape::OpenaiCompletions {
+                    extra_mut(&mut agent)["wirken"]["shape"] = json!(shape.as_str());
+                }
                 steps.push(agent);
                 answered = matches!(response_body, Body::Plain(_));
             }
@@ -1640,6 +1702,63 @@ mod tests {
         list.iter()
             .map(|b| (sha(b), Body::Plain(b.to_vec())))
             .collect()
+    }
+
+    /// Proxied completions: each prompt is a user step and each answer
+    /// the agent step after it, read from a whole body and from a
+    /// stream, both marked as the completions shape. The same prompt
+    /// sent twice is two steps.
+    #[test]
+    fn proxied_completions_export_as_prompt_and_continuation() {
+        let first = br#"{"model":"prelude-base","prompt":"Hello","max_tokens":2}"#;
+        let first_answer = br#"{"object":"text_completion","choices":[{"index":0,"text":" there"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#;
+        let second = br#"{"model":"prelude-base","prompt":"Hello","stream":true}"#;
+        let second_answer = concat!(
+            "data: {\"choices\":[{\"index\":0,\"text\":\" wor\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"text\":\"ld\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n",
+        )
+        .as_bytes();
+        let session = rows(vec![
+            proxy_request("r1", "openai_completions", first, false),
+            proxy_response("r1", first_answer, Some(3), Some(2)),
+            proxy_request("r2", "openai_completions", second, true),
+            proxy_response("r2", second_answer, Some(3), Some(2)),
+        ]);
+        let doc = export(
+            "proxy-tok1-completions",
+            &session,
+            &bodies(&[first, first_answer, second, second_answer]),
+            &PRODUCER,
+        );
+        assert_eq!(validate(&doc), Vec::<String>::new());
+        let steps = doc["steps"].as_array().unwrap();
+        let said: Vec<(&str, &str)> = steps
+            .iter()
+            .map(|s| {
+                (
+                    s["source"].as_str().unwrap(),
+                    s["message"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("user", "Hello"),
+                ("agent", " there"),
+                ("user", "Hello"),
+                ("agent", " world"),
+            ]
+        );
+        for step in steps {
+            assert_eq!(step["extra"]["wirken"]["shape"], "openai_completions");
+        }
+        assert_eq!(steps[1]["metrics"]["prompt_tokens"], 3);
+        assert_eq!(doc["final_metrics"]["total_completion_tokens"], 4);
+        assert_eq!(prompt_text(&json!(["a", "b"])), "a\nb");
+        assert_eq!(prompt_text(&json!([1, 2, 3])), "[token ids]");
     }
 
     /// A proxied Anthropic conversation of two calls, the second

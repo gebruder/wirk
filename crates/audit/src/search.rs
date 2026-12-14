@@ -254,6 +254,17 @@ mod tests {
         assert_eq!(body_text(None, b"not json"), "not json");
     }
 
+    #[test]
+    fn a_streamed_completion_is_searched_as_the_text_it_adds_up_to() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"text\":\"The her\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"text\":\"on flew.\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let text = body_text(Some(ProxyShape::OpenaiCompletions), stream.as_bytes());
+        assert!(text.contains("The heron flew."), "{text}");
+    }
+
     /// Chain heads have no text, and neither has a row a redaction
     /// rewrote: its sequence number is in `rewritten`.
     #[test]

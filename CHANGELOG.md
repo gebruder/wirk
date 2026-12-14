@@ -52,6 +52,10 @@ tagged.
   A token's completions are one session, `proxy-<token id>-completions`,
   unless the client names one
   ([inference-proxy.md](docs/inference-proxy.md#sessions)).
+- `sessions export --format atif` writes a proxied completion as a `user`
+  step for its prompt and an `agent` step for its first choice, both marked
+  `openai_completions`; `sessions search` reads a streamed completion's text
+  ([proxy-archive.md](docs/proxy-archive.md)).
 
 ### Changed
 

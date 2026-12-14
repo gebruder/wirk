@@ -194,6 +194,13 @@ assistant turn the client sent back that this proxy did not see made is
 marked `is_copied_context`. Without an archive, or with `--skip-archive`,
 each call is one step with its metrics and hashes and an empty message.
 
+A completion has no conversation. Its prompt is a `user` step and the text of
+its first choice the `agent` step after it, read from a whole body or a
+stream, and both carry `extra.wirken.shape: openai_completions`. The same
+prompt sent twice is two steps. A prompt of token ids is shown as
+`[token ids]`. `sessions search` reads a completion's streamed answer as the
+text it adds up to, as for the other shapes.
+
 Tool calls made at the MCP endpoint are in the trajectory of the lane they
 are on. A call the model's answer carries, matched by the id of its tool use,
 gets the result the gateway recorded on the model's step, marked
