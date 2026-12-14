@@ -150,6 +150,8 @@ fn a_run_scoped_to_c_files_reviews_their_lifetime_sites() {
     let mut replies = vec![call("probe_ping", serde_json::json!({"marker": "ok"}))];
     replies.extend(turn());
     replies.extend(turn());
+    // The review's follow-up turn.
+    replies.extend(turn());
     let ran = run("lifetime", serde_json::json!(["src/ev.c"]), replies);
     let text = ran
         .staged_walk
@@ -185,6 +187,12 @@ fn a_run_scoped_to_c_files_reviews_their_lifetime_sites() {
     );
     let review = &ran.findings["lifetime_review"];
     assert_eq!(review["sites_found"], 1, "{review}");
+    // Line 7 had no verdict: sent again, once, and still unanswered.
+    assert_eq!(review["batches"]["follow_up_turns"], 1, "{review}");
+    assert_eq!(
+        review["states"]["unreviewed_by_reason"]["no_verdict"], 1,
+        "{review}"
+    );
     assert_eq!(review["sites_given"][0]["kind"], "held_across_call");
     assert_eq!(review["sites_given"][0]["line"], 7);
     // The finding went through the same gates: kept, its citation
@@ -256,11 +264,19 @@ fn a_site_whose_guard_is_not_placed_is_unreviewed_and_no_finding_is_staged() {
     let mut replies = vec![call("probe_ping", serde_json::json!({"marker": "ok"}))];
     replies.extend(turn());
     replies.extend(turn());
+    // The review's follow-up turn.
+    replies.extend(turn());
     let ran = run("guard", serde_json::json!(["src/ev.c"]), replies);
     let text = ran.staged_walk.unwrap();
     assert!(text.contains("## Verdicts"), "{text}");
     assert!(text.contains("`set`"), "{text}");
 
+    // The failed check was shown to the walk for a second answer, which
+    // repeated the verdict: it still does not check.
+    assert_eq!(
+        ran.findings["lifetime_review"]["batches"]["follow_up_turns"],
+        1
+    );
     let verdicts = &ran.findings["lifetime_review"]["verdicts"];
     assert_eq!(verdicts["verdicts"], 1, "{verdicts}");
     let g = &verdicts["checks"][0];
@@ -311,7 +327,9 @@ fn sites_past_one_batch_are_sent_in_a_later_turn_and_none_is_dropped() {
         ]
     };
     let mut replies = vec![call("probe_ping", serde_json::json!({"marker": "ok"}))];
-    for _ in 0..3 {
+    // Sink-walk's turn; the review's first, its second batch, and its
+    // 26 unanswered sites sent again in batches of 6 groups.
+    for _ in 0..8 {
         replies.extend(turn());
     }
     let ran = run_with("batches", &source, serde_json::json!(["src/ev.c"]), replies);
@@ -319,7 +337,7 @@ fn sites_past_one_batch_are_sent_in_a_later_turn_and_none_is_dropped() {
     assert_eq!(review["sites_found"], 26, "{review}");
     assert_eq!(
         review["batches"],
-        serde_json::json!({"groups_per_batch": 24, "total": 2, "sent": 2}),
+        serde_json::json!({"groups_per_batch": 24, "total": 2, "sent": 2, "follow_up_turns": 5}),
         "{review}"
     );
     assert_eq!(review["sites_given"].as_array().unwrap().len(), 26);

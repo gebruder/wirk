@@ -310,7 +310,17 @@ check settles it, with the reason: `no_verdict`, `not_sent` (its batch was never
 sent), `cannot_follow_call` (a cited chain goes through a macro or a call through
 a pointer, which the lexical call graph cannot follow), `too_many_reentry_paths`,
 `check_failed` (the clearance did not check) or `unreadable_verdict`. The runner
-stages no finding of its own. Unreviewed sites are listed in `findings.json`
+stages no finding of its own.
+
+Before a site is settled, the walk is asked again. After its batches, the runner
+checks every verdict and sends one more turn that shows each check that did not
+pass (a quote not on its line, evidence outside the site's function, a listed
+path no guard stops, an unreadable verdict) and each site found not to hold with
+no finding staged in its function. The walk's second answer decides between
+cleared and finding; one that still does not check leaves the site unreviewed. A
+check the harness cannot run is not asked again. Sites still without a verdict
+are then sent again, in batches of 6 groups. `batches.follow_up_turns` counts
+these turns. Unreviewed sites are listed in `findings.json`
 under `unreviewed_sites`, never among the findings, and the run's summary line
 counts them by reason.
 
@@ -1905,12 +1915,12 @@ change them:
   walk stopped at the tool round limit, and `stopped_at_cost_ceiling` with
   `ceiling_reached` for a walk stopped at any of the run's ceilings.
 - `lifetime_review`, a top-level object present when the run's scoped C files
-  have lifetime sites: `walk`, `sites_found`, `by_kind`, `batches`
-  (`groups_per_batch`, `total`, `sent`), `groups_given`,
+  have lifetime sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
   `sites_given` (`file`, `line`, `kind`, `callee`, `function`, and for a
   store `holder` and `sources`, for a container copy `shares`, and for a
   callback `reentry_paths`, the entry point of each listed path, and
-  `reentry_paths_unlisted`), `sites_not_given`, `states` (`cleared`,
+  `reentry_paths_unlisted`), `batches` (`groups_per_batch`, `total`, `sent`,
+  `follow_up_turns`), `sites_not_given`, `states` (`cleared`,
   `finding`, `unreviewed`, `unreviewed_by_reason`) and `verdicts`: `verdicts`,
   `sites_answered`, `verdicts_unreadable`, `verdicts_off_site`,
   `distinct_reasons`, `cleared`, `findings`, `unreviewed`,

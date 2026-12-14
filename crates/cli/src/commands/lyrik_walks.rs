@@ -522,10 +522,9 @@ pub struct TargetProfile {
     /// installed walk of that name. `None` when the run has no lifetime
     /// sites.
     pub lifetime_skill: Option<String>,
-    /// The prompts of the lifetime review's batches past the first
-    /// ([`super::lyrik_lifetime::batch_prompt`]), each sent in a later
-    /// turn of that walk.
-    pub lifetime_batches: Vec<String>,
+    /// The lifetime review's batches of sites: the first is in the
+    /// walk's text, each further one is sent in a later turn.
+    pub lifetime_batches: Vec<Vec<super::lyrik_lifetime::Group>>,
 }
 
 /// What the place `exec` runs was found to have, asked once before the

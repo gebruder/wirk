@@ -1939,9 +1939,7 @@ async fn dispatch_via_agent_runtime(
         super::lyrik_coverage::scoped_files(target, &scope_include(config));
     target_profile.lifetime_skill = (!lifetime_batches.is_empty())
         .then(|| super::lyrik_lifetime::skill_text(&lifetime_batches));
-    target_profile.lifetime_batches = (1..lifetime_batches.len())
-        .map(|k| super::lyrik_lifetime::batch_prompt(&lifetime_batches, k))
-        .collect();
+    target_profile.lifetime_batches = lifetime_batches.clone();
     // Ask the sandbox what it has before the walks are staged, so a
     // walk's text offers no interpreter the image lacks. Only where a
     // command can run at all: with the sandbox on and a terminal.
@@ -2367,8 +2365,8 @@ async fn dispatch_via_agent_runtime(
     // The lifetime walk's verdicts. A site it cleared by a guard the
     // runner cannot place on the path is left open, and a finding is
     // staged for it ahead of the ledger and the gates.
-    // The lifetime batches the walk was sent: the first, in its text,
-    // and each further one a turn carried.
+    // The lifetime batches the walk was sent, the first in its text and
+    // each further one in a turn, and past them its follow-up turns.
     let lifetime_sent = walk_outcomes
         .iter()
         .flatten()
@@ -4939,6 +4937,7 @@ fn lifetime_review_record(
             "groups_per_batch": super::lyrik_lifetime::MAX_GROUPS,
             "total": batches.len(),
             "sent": sent.min(batches.len()),
+            "follow_up_turns": sent.saturating_sub(batches.len()),
         },
         "groups_given": given_groups.len(),
         "sites_given": given,
@@ -5425,12 +5424,18 @@ async fn dispatch_walks_concurrent(
             profile.scoped_files.clone()
         };
         // The lifetime review's sites past its first batch, one turn each.
-        let mut batches_t: std::collections::VecDeque<String> =
-            if name == super::lyrik_lifetime::LIFETIME_WALK {
-                profile.lifetime_batches.iter().cloned().collect()
-            } else {
-                Default::default()
-            };
+        // The lifetime review's turns after its first: its further
+        // batches, second answers to checks that did not pass, and the
+        // sites it left unanswered.
+        let mut follow_ups_t = (name == super::lyrik_lifetime::LIFETIME_WALK).then(|| {
+            super::lyrik_lifetime::FollowUps::new(
+                &target,
+                &target
+                    .join(format!(".lyrik/state/runs/{run_id}/staging"))
+                    .join(super::lyrik_lifetime::LIFETIME_WALK),
+                profile.lifetime_batches.clone(),
+            )
+        });
 
         let h = tokio::spawn(async move {
             // Permit drops on task exit (success or panic) so a
@@ -5523,7 +5528,7 @@ async fn dispatch_walks_concurrent(
                     c.refresh();
                     c.coverage.gaps(&c.files)
                 },
-                move || batches_t.pop_front(),
+                move || follow_ups_t.as_mut().and_then(|f| f.next_turn()),
             )
             .await;
             let coverage = {

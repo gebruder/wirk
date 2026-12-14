@@ -1847,7 +1847,9 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
          own evidence. Each site ends in one of three states: cleared, when its evidence or \
          guard checks; a finding, when your verdict says it does not hold, which you stage as \
          step 4 says; or unreviewed, when it has no verdict or its check cannot be run or does \
-         not pass. The runner stages no finding of its own.\n\n\
+         not pass. The runner stages no finding of its own. After your batches it shows you, \
+         once, each check that did not pass, for a second answer, and sends again in smaller \
+         batches the sites you left without a verdict.\n\n\
          A site cleared by a guard (a flag, state, counter or lock that code tests to refuse the \
          operation that would break the expectation) has `guarantee` `guard` and a `guard` \
          object: `name`, the guard's variable or field (a field expression names the field it ends \
@@ -2974,6 +2976,172 @@ pub fn settle(target: &Path, staging: &Path, sites: &[Site], not_sent: &[Site]) 
     settled
 }
 
+/// The most groups in one batch of sites sent again because the walk
+/// left them unanswered.
+pub const RESEND_GROUPS: usize = 6;
+
+/// The turns the lifetime walk is sent after its first: the further
+/// batches; then, once, a turn showing each check that did not pass
+/// (and each site found not to hold with no finding staged), for the
+/// walk to answer again; then the sites still unanswered, in smaller
+/// batches. What the walk answers to these decides each site's state.
+pub struct FollowUps {
+    target: std::path::PathBuf,
+    staging: std::path::PathBuf,
+    batches: Vec<Vec<Group>>,
+    sent: usize,
+    checked: bool,
+    queue: std::collections::VecDeque<String>,
+}
+
+impl FollowUps {
+    pub fn new(target: &Path, staging: &Path, batches: Vec<Vec<Group>>) -> Self {
+        FollowUps {
+            target: target.to_path_buf(),
+            staging: staging.to_path_buf(),
+            sent: usize::from(!batches.is_empty()),
+            batches,
+            checked: false,
+            queue: Default::default(),
+        }
+    }
+
+    /// The next turn's prompt, if there is one.
+    pub fn next_turn(&mut self) -> Option<String> {
+        if self.sent < self.batches.len() {
+            let p = batch_prompt(&self.batches, self.sent);
+            self.sent += 1;
+            return Some(p);
+        }
+        if !self.checked {
+            self.checked = true;
+            self.plan();
+        }
+        self.queue.pop_front()
+    }
+
+    /// Read the verdicts so far and queue the second answers asked for
+    /// and the sites to send again.
+    fn plan(&mut self) {
+        let groups: Vec<&Group> = self.batches.iter().flatten().collect();
+        let sites: Vec<Site> = groups
+            .iter()
+            .flat_map(|g| g.sites.iter().cloned())
+            .collect();
+        let read = read_verdicts(&self.staging, &sites);
+        let evals = evaluate_all(&self.target, &sites, &read);
+        let staged = staged_locations(&self.staging);
+        let mut sources = Sources::new(&self.target);
+        let mut again = Vec::new();
+        let mut unanswered: HashSet<Line> = HashSet::new();
+        for (site, eval) in sites.iter().zip(&evals) {
+            match eval {
+                Eval::Failed(_, why) => again.push((site, why.clone())),
+                Eval::Unanswered => {
+                    unanswered.insert((site.file.clone(), site.line));
+                }
+                Eval::Finding => {
+                    let func = sources.function_of(&site_cite(site));
+                    let has = staged.iter().any(|(f, l)| {
+                        *f == site.file
+                            && (*l == site.line
+                                || func
+                                    .as_ref()
+                                    .is_some_and(|fu| fu.start <= *l && *l <= fu.end))
+                    });
+                    if !has {
+                        again.push((
+                            site,
+                            vec![
+                                "your verdict says it does not hold, but no finding is staged in \
+                                 its function: stage it, as step 4 says"
+                                    .to_string(),
+                            ],
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !again.is_empty() {
+            self.queue.push_back(recheck_prompt(&again));
+        }
+        let regrouped: Vec<Group> = groups
+            .iter()
+            .filter_map(|g| {
+                let mine: Vec<Site> = g
+                    .sites
+                    .iter()
+                    .filter(|s| unanswered.contains(&(s.file.clone(), s.line)))
+                    .cloned()
+                    .collect();
+                (!mine.is_empty()).then(|| Group {
+                    sites: mine,
+                    ..(*g).clone()
+                })
+            })
+            .collect();
+        let chunks: Vec<Vec<Group>> = regrouped
+            .chunks(RESEND_GROUPS)
+            .map(<[Group]>::to_vec)
+            .collect();
+        for (k, chunk) in chunks.iter().enumerate() {
+            self.queue.push_back(format!(
+                "Lifetime review, sites you have not answered, {} of {}: the sites below have no \
+                 verdict yet. Review them as the walk's instructions say: one verdict per site \
+                 under `sites/`, numbered on from the last verdict file you wrote, with evidence \
+                 that checks, and a finding for each site that does not hold. A site left without \
+                 a verdict is recorded as unreviewed.\n\n## Sites\n{}",
+                k + 1,
+                chunks.len(),
+                sites_section(chunk, 0)
+            ));
+        }
+    }
+}
+
+/// The locations of the findings staged in a walk's staging directory.
+fn staged_locations(staging: &Path) -> Vec<Line> {
+    std::fs::read_dir(staging.join("findings"))
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .filter_map(|v| {
+                    Some((
+                        v.pointer("/location/file")?.as_str()?.to_string(),
+                        usize::try_from(v.pointer("/location/line_start")?.as_u64()?).ok()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The turn that shows the walk each check that did not pass, for a
+/// second answer.
+fn recheck_prompt(again: &[(&Site, Vec<String>)]) -> String {
+    let mut out = String::from(
+        "Lifetime review, second answers. The runner checked your verdicts, and the checks \
+         below did not pass. For each site, write a new verdict file under `sites/`, numbered on \
+         from the last you wrote: either evidence (or a guard) that checks, citing each line \
+         with its quote, or a verdict that the site does not hold, with its finding staged. \
+         Your second answer decides the site: cleared if it checks, a finding if it does not \
+         hold. One that still does not check leaves the site unreviewed.\n\n",
+    );
+    for (site, why) in again {
+        out.push_str(&format!(
+            "- `{}:{}` ({}, `{}()`): {}\n",
+            site.file,
+            site.line,
+            site.kind.words(),
+            site.function.as_deref().unwrap_or("file scope"),
+            why.join("; ")
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4022,5 +4190,67 @@ static void keep(struct conn *l, struct req *r)
             (SiteState::Unreviewed, Some(unreviewed::CANNOT_FOLLOW)),
             "{c:?}"
         );
+    }
+
+    /// After the walk's batches, it is shown each check that did not
+    /// pass, once, then sent the sites it left unanswered; then nothing.
+    #[test]
+    fn follow_ups_ask_again_once_then_resend_unanswered_sites() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("h.c"), HELD).unwrap();
+        let (groups, _) = review(
+            tmp.path(),
+            &[ScopedFile {
+                path: "h.c".into(),
+                lines: HELD.lines().count(),
+            }],
+        );
+        let (batches, _) = batch(groups);
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        // Line 3 cleared with evidence from another function; line 4 not
+        // answered.
+        std::fs::write(
+            staging.join(VERDICTS_DIR).join("site-001.json"),
+            holds(3, "forget clears it", serde_json::json!([held_cite(12)])).to_string(),
+        )
+        .unwrap();
+        let mut f = FollowUps::new(tmp.path(), &staging, batches);
+        let again = f.next_turn().unwrap();
+        assert!(
+            again.starts_with("Lifetime review, second answers."),
+            "{again}"
+        );
+        assert!(again.contains("`h.c:3`"), "{again}");
+        assert!(again.contains("is not in the site's function"), "{again}");
+        assert!(!again.contains("`h.c:4`"), "{again}");
+        let resend = f.next_turn().unwrap();
+        assert!(
+            resend.starts_with("Lifetime review, sites you have not answered, 1 of 1"),
+            "{resend}"
+        );
+        assert!(resend.contains("- line 4:"), "{resend}");
+        assert!(!resend.contains("- line 3:"), "{resend}");
+        assert_eq!(f.next_turn(), None);
+
+        // A site found not to hold with no finding staged is asked for it.
+        std::fs::write(
+            staging.join(VERDICTS_DIR).join("site-002.json"),
+            serde_json::json!({"file": "h.c", "line": 4, "holds": false,
+                               "guarantee": "none", "why": "freed first"})
+            .to_string(),
+        )
+        .unwrap();
+        let (groups, _) = review(
+            tmp.path(),
+            &[ScopedFile {
+                path: "h.c".into(),
+                lines: HELD.lines().count(),
+            }],
+        );
+        let mut f = FollowUps::new(tmp.path(), &staging, batch(groups).0);
+        let again = f.next_turn().unwrap();
+        assert!(again.contains("`h.c:4`"), "{again}");
+        assert!(again.contains("no finding is staged"), "{again}");
     }
 }
