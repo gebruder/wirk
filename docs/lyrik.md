@@ -235,6 +235,36 @@ carries `scope_coverage` ([below](#carried-outside-the-schema)); each file's
 line is also printed and written to the per-run log as `lyrik.scope.coverage`
 (`crates/cli/src/commands/lyrik_coverage.rs`, `lyrik_scope_coverage.rs`).
 
+**Lifetime review.** In a per-walk run whose scoped files include C source
+(`.c`, `.h`), the runner finds, lexically and with no model involved, the sites
+where an object's lifetime is at stake. There are four kinds:
+
+- a call through a function pointer (a callback or hook), which can re-enter
+  the caller while it still holds pointers;
+- a free or release;
+- an insert into a cache, hash, table, list or other structure that outlives
+  the call;
+- an allocation from a pool or arena whose result is stored into a member, an
+  element or a dereferenced pointer.
+
+It groups the sites by enclosing function, at most 24 groups, callbacks first,
+then inserts, pool allocations and releases. The run gets one more walk,
+`lifetime-review`, whose text the runner writes, in place of an installed walk.
+For each group the text carries the function's code with line numbers, each site
+and its kind, and the documented expectation for that kind: the CWE entries
+(CWE-415, CWE-416, CWE-672, CWE-825), the CERT C rules (MEM30-C, MEM31-C,
+DCL30-C), and for pools the allocator's own rule, such as the Apache Portable
+Runtime's, that pool memory lives exactly as long as its pool.
+
+The walk is asked, site by site, whether the code shows the expectation holding
+and what guarantees it. It writes a step record per group, and stages a finding
+where nothing does and a path breaks it. The expectations are class knowledge;
+they name no project and no line. The walk runs like any other: the same
+wrapper, envelope, staging, citation gate, brocards and replay. It gets no
+coverage turns, since it is handed its code. `findings.json` carries
+`lifetime_review`, and the per-run log carries `lyrik.lifetime.sites`
+(`crates/cli/src/commands/lyrik_lifetime.rs`, `lyrik_lifetime_review.rs`).
+
 **`phases`**: provider and model pins keyed by phase name. The runner
 resolves the run pin from `phases.framing`, else `phases.score`, else
 `phases.recon`, and the preflight probe, the replay step and the fix step use
@@ -1795,7 +1825,7 @@ without a marker and exits zero.
 
 ### Carried outside the schema
 
-Fourteen additions sit outside the schema contract. The validator tolerates unknown
+Fifteen additions sit outside the schema contract. The validator tolerates unknown
 keys, so they do not change `schema_version`, and a later minor release may
 change them:
 
@@ -1805,6 +1835,11 @@ change them:
   `refused_at_aggregation`, `completed`, `incomplete_at_tool_rounds` for a
   walk stopped at the tool round limit, and `stopped_at_cost_ceiling` with
   `ceiling_reached` for a walk stopped at any of the run's ceilings.
+- `lifetime_review`, a top-level object present when the run's scoped C files
+  have lifetime sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
+  `sites_given` (`file`, `line`, `kind`, `callee`, `function`) and
+  `sites_not_given`. See lifetime review under
+  [the run config](#the-run-config-configjson).
 - `scope_coverage`, a top-level array present when the run is scoped to files,
   one entry per scoped file: `file`, `lines`, `lines_read_by_any_walk`,
   `unread_by_every_walk` (inclusive line ranges) and `walks`, each with `walk`,

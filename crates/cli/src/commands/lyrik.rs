@@ -448,7 +448,13 @@ pub async fn run(
         let walks_dir = resolve_walks_dir(&config, &super::config().data_dir)?;
         let walks = parse_walks_config(&config, &walks_dir)
             .context("parse walks config")?
-            .map(|c| c.walks);
+            .map(|c| c.walks)
+            .map(|mut walks| {
+                if !lifetime_review_of(target, &config).0.is_empty() {
+                    walks.push(super::lyrik_lifetime::LIFETIME_WALK.to_string());
+                }
+                walks
+            });
         let sandbox_for_summary = super::load_sandbox_config(&super::config().data_dir)?;
         let exec_refusal = super::lyrik_walks::exec_refusal(sandbox_for_summary.mode);
         let runtime = match exec_refusal {
@@ -1476,7 +1482,17 @@ async fn dispatch_via_agent_runtime(
     // one-call slice (no `walks` field in config) keeps the
     // existing single-prompt /lyrik dispatch path.
     let walks_source_dir = resolve_walks_dir(config, &super::config().data_dir)?;
-    let walks_cfg = parse_walks_config(config, &walks_source_dir).context("parse walks config")?;
+    let mut walks_cfg =
+        parse_walks_config(config, &walks_source_dir).context("parse walks config")?;
+    // The lifetime sites of the scoped C files, found by the runner. A
+    // per-walk run with any gets the walk the runner writes for them.
+    let (lifetime_groups, lifetime_sites) = lifetime_review_of(target, config);
+    if let Some(wc) = walks_cfg.as_mut()
+        && !lifetime_groups.is_empty()
+    {
+        wc.walks
+            .push(super::lyrik_lifetime::LIFETIME_WALK.to_string());
+    }
 
     let run_dir = target
         .join(".lyrik")
@@ -1918,6 +1934,8 @@ async fn dispatch_via_agent_runtime(
     // walk's coverage of them is tracked and its gaps sent back to it.
     target_profile.scoped_files =
         super::lyrik_coverage::scoped_files(target, &scope_include(config));
+    target_profile.lifetime_skill =
+        (!lifetime_groups.is_empty()).then(|| super::lyrik_lifetime::skill_text(&lifetime_groups));
     // Ask the sandbox what it has before the walks are staged, so a
     // walk's text offers no interpreter the image lacks. Only where a
     // command can run at all: with the sandbox on and a terminal.
@@ -2420,6 +2438,11 @@ async fn dispatch_via_agent_runtime(
         );
     }
     let mut extras = extras.clone();
+    if !lifetime_sites.is_empty() {
+        let record = lifetime_review_record(&lifetime_groups, &lifetime_sites);
+        audit.emit("lyrik.lifetime.sites", record.clone())?;
+        extras.insert("lifetime_review".into(), record);
+    }
     if !scope_coverage.is_empty() {
         extras.insert(
             "scope_coverage".into(),
@@ -4791,6 +4814,48 @@ fn envelope_line(runtime: Option<&str>) -> String {
     }
 }
 
+/// The lifetime review of the run's scoped C files: the groups the
+/// review walk is given and every site found.
+fn lifetime_review_of(
+    target: &Path,
+    config: &serde_json::Value,
+) -> (
+    Vec<super::lyrik_lifetime::Group>,
+    Vec<super::lyrik_lifetime::Site>,
+) {
+    let scoped = super::lyrik_coverage::scoped_files(target, &scope_include(config));
+    super::lyrik_lifetime::review(target, &scoped)
+}
+
+/// What `findings.json` records of the lifetime review: how many sites
+/// were found by kind, and each site the review walk was given.
+fn lifetime_review_record(
+    groups: &[super::lyrik_lifetime::Group],
+    sites: &[super::lyrik_lifetime::Site],
+) -> serde_json::Value {
+    let mut by_kind = std::collections::BTreeMap::new();
+    for s in sites {
+        *by_kind
+            .entry(
+                serde_json::to_value(s.kind)
+                    .unwrap_or_default()
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            )
+            .or_insert(0usize) += 1;
+    }
+    let given: Vec<&super::lyrik_lifetime::Site> = groups.iter().flat_map(|g| &g.sites).collect();
+    serde_json::json!({
+        "walk": super::lyrik_lifetime::LIFETIME_WALK,
+        "sites_found": sites.len(),
+        "by_kind": by_kind,
+        "groups_given": groups.len(),
+        "sites_given": given,
+        "sites_not_given": sites.len() - given.len(),
+    })
+}
+
 /// The entries of the run config's `scope.include`, as written.
 fn scope_include(config: &serde_json::Value) -> Vec<String> {
     config
@@ -5210,7 +5275,13 @@ async fn dispatch_walks_concurrent(
         let walk_seed_suffix_t = walk_seed_suffix.replace("<walk>", &walk_name);
         let ceiling_hit_t = ceiling_hit.clone();
         let code_revision_t = code_revision.clone();
-        let scoped_files_t = profile.scoped_files.clone();
+        // The lifetime review is handed its code; reading the whole of
+        // each scoped file is not its job, so it gets no coverage turns.
+        let scoped_files_t = if name == super::lyrik_lifetime::LIFETIME_WALK {
+            Vec::new()
+        } else {
+            profile.scoped_files.clone()
+        };
 
         let h = tokio::spawn(async move {
             // Permit drops on task exit (success or panic) so a

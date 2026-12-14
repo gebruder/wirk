@@ -357,9 +357,14 @@ pub fn stage_walk_skills_for(
     let staged = run_dir.join("walks-skills");
     std::fs::create_dir_all(&staged).with_context(|| format!("create {}", staged.display()))?;
     for name in walks {
-        let src = walks_source_dir.join(name).join("SKILL.md");
-        let body =
-            std::fs::read_to_string(&src).with_context(|| format!("read {}", src.display()))?;
+        // The lifetime review is written by the runner, not installed.
+        let body = match (&profile.lifetime_skill, name.as_str()) {
+            (Some(text), super::lyrik_lifetime::LIFETIME_WALK) => text.clone(),
+            _ => {
+                let src = walks_source_dir.join(name).join("SKILL.md");
+                std::fs::read_to_string(&src).with_context(|| format!("read {}", src.display()))?
+            }
+        };
         let dest_dir = staged.join(name);
         std::fs::create_dir_all(&dest_dir)
             .with_context(|| format!("create {}", dest_dir.display()))?;
@@ -512,6 +517,11 @@ pub struct TargetProfile {
     /// ([`super::lyrik_coverage::scoped_files`]). Empty when its
     /// `scope.include` names none.
     pub scoped_files: Vec<super::lyrik_coverage::ScopedFile>,
+    /// The text of the lifetime review walk the runner wrote for this
+    /// run ([`super::lyrik_lifetime::skill_text`]), staged in place of an
+    /// installed walk of that name. `None` when the run has no lifetime
+    /// sites.
+    pub lifetime_skill: Option<String>,
 }
 
 /// What the place `exec` runs was found to have, asked once before the
@@ -574,6 +584,7 @@ impl TargetProfile {
             walk_tool_rounds: None,
             exec_refusal: None,
             scoped_files: Vec::new(),
+            lifetime_skill: None,
         }
     }
 

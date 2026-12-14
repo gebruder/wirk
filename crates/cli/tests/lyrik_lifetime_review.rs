@@ -1,0 +1,211 @@
+//! A per-walk run scoped to C files gets a walk the runner writes: the
+//! sites where an object's lifetime is at stake, each with the code and
+//! the documented expectation for it. The walk runs like any other, and
+//! what it stages goes through the same gates.
+//!
+//! Driven through the binary with a scripted model.
+
+mod common;
+
+use common::{ScriptedModel, wirken};
+
+fn call(name: &str, args: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"function": {"name": name, "arguments": args}}],
+    })
+}
+
+fn done() -> serde_json::Value {
+    serde_json::json!({"role": "assistant", "content": "Done."})
+}
+
+const SOURCE: &str = "\
+#include <stdlib.h>
+struct entry { int fd; int announced; void *user; };
+struct ctx { int (*socket_cb)(struct ctx *, int, void *); };
+
+static void update(struct ctx *m, struct entry *e)
+{
+  m->socket_cb(m, e->fd, e->user);
+  e->announced = 1;
+}
+";
+
+struct Ran {
+    findings: serde_json::Value,
+    staged_walk: Option<String>,
+    report: String,
+}
+
+fn run(run: &str, include: serde_json::Value, replies: Vec<serde_json::Value>) -> Ran {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, data, target) = (
+        tmp.path().join("home"),
+        tmp.path().join("data"),
+        tmp.path().join("target"),
+    );
+    std::fs::create_dir_all(&home).unwrap();
+    let walk = data.join("lyrik/walks/sink-walk");
+    std::fs::create_dir_all(&walk).unwrap();
+    std::fs::write(
+        walk.join("SKILL.md"),
+        "---\nname: sink-walk\ndescription: test walk\n---\n\n# sink-walk\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(target.join("src")).unwrap();
+    std::fs::write(target.join("src/ev.c"), SOURCE).unwrap();
+    let model = ScriptedModel::start(replies);
+    let pin = serde_json::json!({
+        "provider": "ollama", "model": "scripted", "base_url": model.base_url,
+    });
+    std::fs::create_dir_all(target.join(".lyrik")).unwrap();
+    std::fs::write(
+        common::lyrik_config(&data, &target),
+        serde_json::json!({
+            "phases": {"framing": pin},
+            "walks": ["sink-walk"],
+            "max_concurrent_walks": 1,
+            "mode": "pentest",
+            "scope": {"include": include},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = wirken(&data)
+        .env("HOME", &home)
+        .args(["lyrik", "run", "--bench", "--target"])
+        .arg(&target)
+        .args(["--run", run])
+        .output()
+        .unwrap();
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{report}");
+    let dir = target.join(format!(".lyrik/state/runs/{run}"));
+    Ran {
+        findings: serde_json::from_str(
+            &std::fs::read_to_string(dir.join("findings.json")).unwrap(),
+        )
+        .unwrap(),
+        staged_walk: std::fs::read_to_string(dir.join("walks-skills/lifetime-review/SKILL.md"))
+            .ok(),
+        report,
+    }
+}
+
+fn finding(run: &str, walk: &str, line: usize, class: &str) -> serde_json::Value {
+    call(
+        "write_file",
+        serde_json::json!({
+            "path": format!(".lyrik/state/runs/{run}/staging/{walk}/findings/finding-001.json"),
+            "content": serde_json::json!({
+                "id": format!("{walk}-1"),
+                "stable_id": format!("{class}::src/ev.c:{line}"),
+                "framing": [class],
+                "location": {
+                    "file": "src/ev.c",
+                    "line_start": line,
+                    "quote": SOURCE.lines().nth(line - 1).unwrap(),
+                },
+                "title": format!("{walk} finding"),
+                "summary": "update() writes e->announced after socket_cb returns",
+                "tier": "MEDIUM",
+                "threat_model": {
+                    "attacker_capability": "controls when the callback runs",
+                    "harm_path": "callback frees e -> write to freed memory",
+                },
+            }).to_string(),
+        }),
+    )
+}
+
+#[test]
+fn a_run_scoped_to_c_files_reviews_their_lifetime_sites() {
+    // Which walk goes first is not fixed, so both get the same turn: read
+    // the file whole, write the review's finding and sink-walk's, end. A
+    // write outside a walk's own staging is refused and the turn goes on,
+    // so each walk stages its own.
+    let turn = || {
+        vec![
+            call("read_file", serde_json::json!({"path": "src/ev.c"})),
+            finding("lifetime", "lifetime-review", 8, "use_after_free"),
+            finding("lifetime", "sink-walk", 7, "injection"),
+            done(),
+        ]
+    };
+    let mut replies = vec![call("probe_ping", serde_json::json!({"marker": "ok"}))];
+    replies.extend(turn());
+    replies.extend(turn());
+    let ran = run("lifetime", serde_json::json!(["src/ev.c"]), replies);
+    let text = ran
+        .staged_walk
+        .unwrap_or_else(|| panic!("no staged lifetime walk\n{}", ran.report));
+    assert!(
+        text.contains("- line 7: call through a function pointer (`socket_cb`)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    7    m->socket_cb(m, e->fd, e->user);"),
+        "{text}"
+    );
+    assert!(
+        text.contains("CWE-416") && text.contains("MEM30-C"),
+        "{text}"
+    );
+    assert!(!text.contains("CVE"), "{text}");
+    // The runner's wrapper is on it as on any walk.
+    assert!(text.contains("## Under `wirken lyrik run`"), "{text}");
+    assert!(ran.report.contains("lifetime-review"), "{}", ran.report);
+
+    let walks: Vec<&str> = ran.findings["walk_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["walk"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        walks,
+        vec!["sink-walk", "lifetime-review"],
+        "{}",
+        ran.findings
+    );
+    let review = &ran.findings["lifetime_review"];
+    assert_eq!(review["sites_found"], 1, "{review}");
+    assert_eq!(review["sites_given"][0]["kind"], "held_across_call");
+    assert_eq!(review["sites_given"][0]["line"], 7);
+    // The finding went through the same gates: kept, its citation
+    // resolved, attributed to the walk.
+    let f = ran.findings["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["stable_id"] == "use_after_free::src/ev.c:8")
+        .unwrap_or_else(|| panic!("finding not kept: {}", ran.findings));
+    assert_eq!(f["dedup_sources"], serde_json::json!(["lifetime-review"]));
+    assert_eq!(f["citation_check"]["status"], "resolved", "{f}");
+}
+
+/// A run scoped only to non-C files, or by pattern, has no lifetime
+/// review.
+#[test]
+fn a_run_without_scoped_c_files_has_no_lifetime_review() {
+    let ran = run(
+        "no-lifetime",
+        serde_json::json!(["src/**"]),
+        vec![
+            call("probe_ping", serde_json::json!({"marker": "ok"})),
+            done(),
+        ],
+    );
+    assert!(ran.staged_walk.is_none());
+    assert!(
+        ran.findings.get("lifetime_review").is_none(),
+        "{}",
+        ran.findings
+    );
+}
