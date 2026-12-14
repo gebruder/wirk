@@ -635,6 +635,11 @@ fn text_reply(status: StatusCode, text: &'static str) -> Response<ReplyBody> {
 pub trait InjectSource: Send + Sync {
     /// Who the route is for, for log lines.
     fn label(&self) -> String;
+    /// A reason this route is refused whatever the request, asked before
+    /// the value is read. `None` lets the request on.
+    fn withheld(&self) -> Option<McpInjectRefusal> {
+        None
+    }
     /// The value to set now, and the audience it was exchanged for when
     /// it is a token exchanged for the caller of the call under way.
     fn secret(&self) -> Option<(VaultSecret, Option<String>)>;
@@ -847,6 +852,7 @@ impl Injector {
             McpInjectRefusal::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             McpInjectRefusal::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             McpInjectRefusal::UnknownRoute => StatusCode::NOT_FOUND,
+            McpInjectRefusal::ProviderCredential => StatusCode::FORBIDDEN,
             McpInjectRefusal::PathShape | McpInjectRefusal::Malformed => StatusCode::BAD_REQUEST,
             McpInjectRefusal::ResolutionFailed
             | McpInjectRefusal::CredentialUnavailable
@@ -864,6 +870,9 @@ impl Injector {
         };
         if malformed(&req) {
             return self.refuse(&seen, McpInjectRefusal::Malformed);
+        }
+        if let Some(reason) = self.source.withheld() {
+            return self.refuse(&seen, reason);
         }
         let mapped = match self.plan.map(req.method().as_str(), req.uri().path()) {
             Ok(mapped) => mapped,

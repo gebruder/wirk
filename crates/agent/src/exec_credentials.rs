@@ -60,6 +60,24 @@ impl ExecGrant {
     }
 }
 
+/// Why a credential bound to a model provider is not given to `exec`:
+/// a command holding a route to a model could run a loop of its own
+/// that the agent's gate never sees. `None` for no provider. Said the
+/// same way when a grant is refused and when a stored grant is used.
+pub fn provider_refusal(credential: &str, providers: &[String]) -> Option<String> {
+    (!providers.is_empty()).then(|| {
+        format!(
+            "credential '{credential}' is bound to provider {}; a provider credential is not \
+             granted to exec",
+            providers
+                .iter()
+                .map(|p| format!("'{p}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
 /// Grants as the agent config stores them: a JSON list.
 pub fn parse_grants(json: &str) -> Result<Vec<ExecGrant>, String> {
     serde_json::from_str(json).map_err(|e| format!("exec credentials: {e}"))
@@ -87,6 +105,19 @@ impl ExecSource {
 impl InjectSource for ExecSource {
     fn label(&self) -> String {
         format!("exec of agent {}", self.audit.agent_id)
+    }
+
+    fn withheld(&self) -> Option<McpInjectRefusal> {
+        let providers = match self.resolver.providers(&self.credential) {
+            Ok(providers) => providers,
+            Err(e) => {
+                tracing::warn!("exec credential {}: {e}", self.credential);
+                return Some(McpInjectRefusal::CredentialUnavailable);
+            }
+        };
+        let reason = provider_refusal(&self.credential, &providers)?;
+        tracing::warn!("exec credential refused: {reason}");
+        Some(McpInjectRefusal::ProviderCredential)
     }
 
     fn secret(&self) -> Option<(VaultSecret, Option<String>)> {
@@ -264,6 +295,91 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    /// A stored grant of a provider-bound credential is refused at the
+    /// relay before the value is read, and the refusal is on the lane.
+    #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
+    #[tokio::test]
+    async fn a_provider_credential_is_refused_at_the_relay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Provider(AtomicUsize);
+        impl crate::http_tool::CredentialResolver for Provider {
+            fn resolve(
+                &self,
+                _name: &str,
+                _host: &str,
+            ) -> Result<crate::http_tool::ResolvedSecret, crate::http_tool::CredentialError>
+            {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::http_tool::ResolvedSecret::new("sk-not-a-key".into()))
+            }
+            fn providers(
+                &self,
+                _name: &str,
+            ) -> Result<Vec<String>, crate::http_tool::CredentialError> {
+                Ok(vec!["anthropic".into()])
+            }
+        }
+        let resolver = Arc::new(Provider(AtomicUsize::new(0)));
+        let log: Arc<dyn wirken_audit::SessionLog> =
+            Arc::new(wirken_audit::SqliteSessionLog::open_in_memory().unwrap());
+        let handle = log.handle_for(wirken_audit::SessionId::new("a/web/1"));
+        let audit = crate::http_tool::HttpAuditCtx {
+            handle: handle.clone(),
+            log: log.clone(),
+            agent_id: "a".into(),
+        };
+        let mut granted = grant();
+        granted.credential = "anthropic-api-key".into();
+        granted.route.host = "model.invalid".into();
+        let built = routes(&[granted], Some(resolver.clone()), Some(audit))
+            .unwrap()
+            .unwrap();
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let route = built.route.clone();
+        let served = tokio::spawn(async move { route.serve(Box::new(server)).await });
+        client
+            .write_all(
+                b"GET /anthropic-api-key/v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.read_to_end(&mut answer),
+        )
+        .await;
+        let _ = served.await;
+        let answer = String::from_utf8_lossy(&answer);
+
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert_eq!(
+            resolver.0.load(Ordering::SeqCst),
+            0,
+            "the value is never read"
+        );
+        let reasons: Vec<McpInjectRefusal> = log
+            .get_since(&handle, 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r.event {
+                SessionEvent::ExecInjectRefused { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, [McpInjectRefusal::ProviderCredential]);
+        assert_eq!(
+            provider_refusal("anthropic-api-key", &["anthropic".into()]).unwrap(),
+            "credential 'anthropic-api-key' is bound to provider 'anthropic'; a provider \
+             credential is not granted to exec"
+        );
+        assert!(provider_refusal("github-token", &[]).is_none());
     }
 
     /// A grant is checked as an MCP inject block is, and an exec gets a

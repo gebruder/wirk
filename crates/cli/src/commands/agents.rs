@@ -1290,6 +1290,7 @@ pub fn grant_exec_credential(id: &str, credential: &str, route: &std::path::Path
         route: block,
     };
     let plan = grant.plan().map_err(|e| anyhow::anyhow!("--route: {e}"))?;
+    refuse_provider_credential(credential)?;
     let mut grants = exec_grants(&store, id)?;
     grants.retain(|g| g.credential != credential);
     if grants
@@ -1319,6 +1320,25 @@ pub fn grant_exec_credential(id: &str, credential: &str, route: &std::path::Path
         &format!("{credential} to {}", plan.host),
     );
     Ok(())
+}
+
+/// Refuse a credential the vault binds to a model provider. A vault
+/// that cannot be read refuses too: the binding is what is checked.
+fn refuse_provider_credential(credential: &str) -> Result<()> {
+    let cfg = config();
+    let pp = super::cached_vault_passphrase()?;
+    let keychain = wirken_vault::probe_keychain(&cfg.data_dir, move || pp);
+    let store = wirken_vault::CredentialStore::open(&cfg.vault_db_path(), keychain.as_ref())
+        .context("Failed to open the vault to check the credential's binding")?;
+    let providers = match store.peek(credential) {
+        Ok((_, meta)) => super::run::provider_names(&meta.binding),
+        Err(wirken_vault::VaultError::NotFound(_)) => Vec::new(),
+        Err(e) => return Err(anyhow::anyhow!("credential '{credential}': {e}")),
+    };
+    match wirken_agent::exec_credentials::provider_refusal(credential, &providers) {
+        Some(reason) => anyhow::bail!("{reason}"),
+        None => Ok(()),
+    }
 }
 
 /// `wirken agents revoke-exec-credential`.

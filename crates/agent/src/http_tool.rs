@@ -58,6 +58,12 @@ impl ResolvedSecret {
 /// widen where a secret may travel.
 pub trait CredentialResolver: Send + Sync {
     fn resolve(&self, name: &str, host: &str) -> Result<ResolvedSecret, CredentialError>;
+
+    /// The model providers the named credential is bound to, empty for
+    /// none or for a name the vault does not hold.
+    fn providers(&self, _name: &str) -> Result<Vec<String>, CredentialError> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Debug)]

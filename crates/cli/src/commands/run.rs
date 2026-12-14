@@ -104,6 +104,33 @@ impl wirken_agent::http_tool::CredentialResolver for VaultCredentialResolver {
             Err(e) => Err(CredentialError::Backend(e.to_string())),
         }
     }
+
+    fn providers(
+        &self,
+        name: &str,
+    ) -> Result<Vec<String>, wirken_agent::http_tool::CredentialError> {
+        use wirken_agent::http_tool::CredentialError;
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| CredentialError::Backend("vault mutex poisoned".into()))?;
+        match store.peek(name) {
+            Ok((_, meta)) => Ok(provider_names(&meta.binding)),
+            Err(wirken_vault::VaultError::NotFound(_)) => Ok(Vec::new()),
+            Err(e) => Err(CredentialError::Backend(e.to_string())),
+        }
+    }
+}
+
+/// The providers a vault binding names.
+pub(crate) fn provider_names(binding: &wirken_vault::Binding) -> Vec<String> {
+    let mut names: Vec<String> = binding
+        .providers
+        .iter()
+        .map(|p| p.provider.clone())
+        .collect();
+    names.dedup();
+    names
 }
 
 /// A model key read from the vault on every call, for the provider it

@@ -310,7 +310,13 @@ The route file is an MCP entry's `inject` block ([mcp.md](mcp.md#injecting-a-cre
 checked as that block is, the grant is an `operator_command` row, and it
 takes effect at the next start of `wirken run`. The vault entry must allow
 the host (`wirken credentials grant <credential> --host <host>`): the value is
-read through the same resolver as `http_request`'s, bound to that host.
+read through the same resolver as `http_request`'s, bound to that host. A
+credential the vault binds to a model provider is refused, naming the
+provider: a command that can reach a model runs a loop of its own that the
+agent's gate never sees. A grant stored before this refusal is refused at
+use, each request answered 403 as `provider_credential` before the value is
+read (`a_provider_credential_is_never_granted_to_exec`,
+`a_provider_credential_is_refused_at_the_relay`).
 
 An `exec` of an agent with grants runs under the loopback relay, the static
 `wirken` binary mounted read-only at `/wirken-relay`, whatever the channel's

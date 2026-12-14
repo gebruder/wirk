@@ -18,6 +18,11 @@ tagged.
   or fix arm runs; set `mode` in `sandbox.json` to `gvisor` or `kata` for a run
   that executes ([lyrik.md](docs/lyrik.md#the-exec-envelope),
   `walk_exec_is_refused_under_exec_only`).
+- `wirken agents grant-exec-credential` refuses a credential the vault binds to
+  a model provider, naming the slot and the provider. A grant of one already
+  stored is refused at use: each request on its route is answered 403 and
+  recorded as `exec_inject_refused` with reason `provider_credential`
+  ([egress.md](docs/egress.md#credentials-for-exec)).
 
 ### Added
 

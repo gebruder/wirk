@@ -3465,6 +3465,9 @@ pub enum McpInjectRefusal {
     /// An `exec` asked for the route of a credential not granted to
     /// it: no route has the name.
     UnknownRoute,
+    /// The credential is bound to a model provider, which an `exec`
+    /// route is never given.
+    ProviderCredential,
 }
 
 impl McpInjectRefusal {
@@ -3482,6 +3485,7 @@ impl McpInjectRefusal {
             Self::RateLimited => "rate_limited",
             Self::BodyTooLarge => "body_too_large",
             Self::UnknownRoute => "unknown_route",
+            Self::ProviderCredential => "provider_credential",
         }
     }
 }
