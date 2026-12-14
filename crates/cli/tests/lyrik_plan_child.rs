@@ -729,8 +729,13 @@ fn the_cost_ceiling_holds_a_plan_run_on_its_estimate() {
         serde_json::json!({"calls": [["list_files", {}]], "hang": 60}),
         serde_json::json!({"run_ceiling_usd": 0.0001}),
     );
+    // Both walks start at once; whether the second walk's call is
+    // counted before the first crosses the ceiling depends on timing.
+    let reached = "the run reached its cost ceiling of $0.00 ($0.00 estimated at API rates, \
+                   nothing billed, over ";
     assert!(
-        r.report.contains("the run reached its cost ceiling of $0.00 ($0.00 estimated at API rates, nothing billed, over 2 model calls)"),
+        r.report.contains(&format!("{reached}1 model call"))
+            || r.report.contains(&format!("{reached}2 model calls)")),
         "{}",
         r.report
     );
