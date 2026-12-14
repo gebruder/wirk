@@ -3499,6 +3499,9 @@ pub enum ProxyShape {
     OpenaiChat,
     /// `POST /v1/messages`.
     AnthropicMessages,
+    /// `POST /v1/completions`: a prompt and its continuation, with no
+    /// conversation.
+    OpenaiCompletions,
 }
 
 impl ProxyShape {
@@ -3506,6 +3509,7 @@ impl ProxyShape {
         match self {
             Self::OpenaiChat => "openai_chat",
             Self::AnthropicMessages => "anthropic_messages",
+            Self::OpenaiCompletions => "openai_completions",
         }
     }
 }

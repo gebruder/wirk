@@ -114,9 +114,12 @@ bind:
 | Client speaks | Base URL to set | Endpoint served |
 |---|---|---|
 | OpenAI chat completions | `http://127.0.0.1:18791/v1` | `POST /v1/chat/completions` |
+| OpenAI completions | `http://127.0.0.1:18791/v1` | `POST /v1/completions` |
 | Anthropic messages | `http://127.0.0.1:18791` | `POST /v1/messages` |
 
-Streaming works for both. `/mcp` is the [MCP endpoint](proxy-mcp.md), for a
+Streaming works for all three. Completions are the shape a base model with
+no chat template is served in, for example on vLLM or SGLang: a prompt and
+its continuation, with no messages. `/mcp` is the [MCP endpoint](proxy-mcp.md), for a
 token granted MCP servers. Any other path or method is answered 404.
 
 ## Sessions
@@ -154,6 +157,9 @@ tool calls.
   conversation idle for more than thirty days.
 - Two conversations that begin with the same messages are one session until
   they differ, and stay one after: both extend the same request.
+- A completion has no conversation. A token's completions are one session,
+  on the lane `proxy-<token id>-completions`, unless the client names one
+  with `X-Wirken-Session`.
 - Refusals belong to no conversation. They are on the token's own lane,
   `proxy-<token id>`, or on `gateway-proxy` when no known token came with the
   request.
@@ -172,18 +178,18 @@ provider publishes (`bash_*`, `text_editor_*`, `computer_*`, `memory_*`).
 Refused are a tool the provider runs itself (`web_search_*`, `web_fetch_*`,
 `code_execution_*`), any tool type not in that list, `mcp_servers` (the
 provider would call those servers), and `web_search_options` and `plugins`
-in the OpenAI shape. Each of them reaches the network from the provider,
+in the OpenAI shapes. Each of them reaches the network from the provider,
 where the proxy gates and records nothing. A tool a client wants run on its
 behalf is called at the MCP endpoint ([proxy-mcp.md](proxy-mcp.md)). A
 model whose name makes the provider search (an `:online` suffix, a search
 model) is held back by the token's `--model` list.
 
-| Provider | OpenAI chat completions | Anthropic messages |
-|---|---|---|
-| `openai`, `custom`, `hetzner`, `infomaniak`, `tinfoil` | yes | no |
-| `anthropic` | no | yes |
-| `ollama` | yes | yes |
-| `gemini`, `bedrock` | no | no |
+| Provider | OpenAI chat completions | OpenAI completions | Anthropic messages |
+|---|---|---|---|
+| `openai`, `custom`, `hetzner`, `infomaniak`, `tinfoil` | yes | yes | no |
+| `anthropic` | no | no | yes |
+| `ollama` | yes | yes | yes |
+| `gemini`, `bedrock` | no | no | no |
 
 A request in a shape none of the token's upstreams takes is refused, and the
 answer names the shape and the providers.

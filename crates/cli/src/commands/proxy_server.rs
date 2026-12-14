@@ -2,9 +2,10 @@
 //!
 //! A client Wirken does not run sets its model base URL to this
 //! listener and sends what it would send its provider: an OpenAI chat
-//! completion (`POST /v1/chat/completions`) or an Anthropic message
-//! (`POST /v1/messages`), streamed or not. It authenticates with a
-//! token issued by `wirken proxy token issue`.
+//! completion (`POST /v1/chat/completions`), an OpenAI completion
+//! (`POST /v1/completions`, a prompt for a base model) or an Anthropic
+//! message (`POST /v1/messages`), streamed or not. It authenticates
+//! with a token issued by `wirken proxy token issue`.
 //!
 //! A request that passes the token's checks is forwarded as it is, in
 //! its own shape, to one of the upstreams in `proxy.json`, through the
@@ -43,6 +44,10 @@ use wirken_gateway::proxy::{ProxyToken, ProxyTokenStore, TokenCheck, Upstream, i
 /// The header a client may send to name the session its calls belong
 /// to. Calls with the same token and label share a lane.
 pub const SESSION_HEADER: &str = "x-wirken-session";
+
+/// The lane a token's completions go on when the client names none: a
+/// completion has no conversation to tell one lane from another by.
+pub const COMPLETIONS_LANE: &str = "completions";
 
 /// The most of a non-streamed response kept to read its token counts.
 const USAGE_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -227,7 +232,9 @@ fn provider_acts(shape: ProxyShape, body: &serde_json::Value) -> Option<String> 
         // The MCP connector: the provider calls the servers named.
         ProxyShape::AnthropicMessages => &["mcp_servers"],
         // A search model's option, and a router's web plugin.
-        ProxyShape::OpenaiChat => &["web_search_options", "plugins"],
+        ProxyShape::OpenaiChat | ProxyShape::OpenaiCompletions => {
+            &["web_search_options", "plugins"]
+        }
     };
     if let Some(field) = fields.iter().find(|f| present(f)) {
         return Some(format!("`{field}`"));
@@ -239,7 +246,9 @@ fn provider_acts(shape: ProxyShape, body: &serde_json::Value) -> Option<String> 
                     .iter()
                     .any(|p| kind.starts_with(p))
         }
-        ProxyShape::OpenaiChat => matches!(kind, "function" | "custom"),
+        ProxyShape::OpenaiChat | ProxyShape::OpenaiCompletions => {
+            matches!(kind, "function" | "custom")
+        }
     };
     let tools = body["tools"].as_array()?;
     tools.iter().find_map(|tool| match &tool["type"] {
@@ -385,7 +394,7 @@ fn cost_micros(
     let output = counts.output.unwrap_or(0);
     let cache_read = counts.cache_read.unwrap_or(0);
     let input = match shape {
-        ProxyShape::OpenaiChat => input.saturating_sub(cache_read),
+        ProxyShape::OpenaiChat | ProxyShape::OpenaiCompletions => input.saturating_sub(cache_read),
         ProxyShape::AnthropicMessages => input,
     };
     let Some(price) = wirken_audit::pricing::price_call(
@@ -719,13 +728,15 @@ impl ProxyState {
         }
         let shape = match (req.method(), req.uri().path()) {
             (&Method::POST, "/v1/chat/completions") => ProxyShape::OpenaiChat,
+            (&Method::POST, "/v1/completions") => ProxyShape::OpenaiCompletions,
             (&Method::POST, "/v1/messages") => ProxyShape::AnthropicMessages,
             _ => {
                 return error_reply(
                     StatusCode::NOT_FOUND,
                     None,
                     "not_found",
-                    "this listener serves POST /v1/chat/completions and POST /v1/messages",
+                    "this listener serves POST /v1/chat/completions, POST /v1/completions and \
+                     POST /v1/messages",
                 );
             }
         };
@@ -925,9 +936,13 @@ impl ProxyState {
         // The conversation the call belongs to, which is the lane it is
         // recorded on. A label the client sent names it. Without one
         // it is the conversation this request continues, by its
-        // messages, or a new one.
+        // messages, or a new one; a completion, which has none, goes on
+        // the token's completions lane.
         let lane = match &label {
             Some(label) => proxy_session(&token.id, Some(label)),
+            None if shape == ProxyShape::OpenaiCompletions => {
+                proxy_session(&token.id, Some(COMPLETIONS_LANE))
+            }
             None => {
                 let chain = parsed
                     .as_ref()
@@ -1448,6 +1463,7 @@ mod tests {
 
     const CHAT: &str = "/v1/chat/completions";
     const MESSAGES: &str = "/v1/messages";
+    const COMPLETIONS: &str = "/v1/completions";
 
     impl Rig {
         /// Write a grant set over the upstream `local` and map the
@@ -1980,6 +1996,244 @@ mod tests {
             !rows.contains(PROVIDER_KEY) && !rows.contains(&value),
             "{rows}"
         );
+    }
+
+    /// A completion for a base model goes as it came to the provider's
+    /// completions endpoint with the vault's key, is answered byte for
+    /// byte, and is recorded on the token's completions lane, which a
+    /// second completion joins and which verifies. A label the client
+    /// sends names a lane of its own.
+    #[tokio::test]
+    async fn a_completion_is_forwarded_and_recorded_on_the_tokens_completions_lane() {
+        let answer = "{\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\" there\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}";
+        let (upstream, got) = provider(json_reply(answer)).await;
+        let rig = rig(vec![(
+            "local",
+            "custom",
+            upstream,
+            Some(Ok(PROVIDER_KEY.into())),
+        )])
+        .await;
+        let (token, value) = rig.issue("bench", &["local"]);
+
+        let body = "{\"model\": \"prelude-base\", \"prompt\": \"Hello\", \"max_tokens\": 2}";
+        for _ in 0..2 {
+            let response = rig.post(COMPLETIONS, &value, body).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.text().await.unwrap(), answer);
+        }
+        let got = got.lock().unwrap().clone();
+        assert_eq!(got.len(), 2);
+        let (head, sent) = got[0].split_once("\r\n\r\n").unwrap();
+        assert_eq!(sent, body);
+        assert!(head.starts_with("POST /v1/completions "), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {PROVIDER_KEY}")),
+            "{head}"
+        );
+        assert!(!got[0].contains(&value), "the client's token was forwarded");
+
+        let lane = proxy_session(&token.id, Some(COMPLETIONS_LANE));
+        assert_eq!(rig.lanes(&token), std::slice::from_ref(&lane));
+        let rows = rig.rows(&lane);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        let SessionEvent::ProxyRequest {
+            shape,
+            stream,
+            request_sha256,
+            ..
+        } = &rows[0]
+        else {
+            panic!("{rows:?}");
+        };
+        assert_eq!((*shape, *stream), (ProxyShape::OpenaiCompletions, false));
+        assert_eq!(request_sha256.0, sha256_hex(body.as_bytes()));
+        let SessionEvent::ProxyResponse {
+            status,
+            input_tokens,
+            output_tokens,
+            response_sha256,
+            complete,
+            ..
+        } = &rows[1]
+        else {
+            panic!("{rows:?}");
+        };
+        assert_eq!(
+            (*status, *input_tokens, *output_tokens),
+            (200, Some(3), Some(2))
+        );
+        assert_eq!(response_sha256.0, sha256_hex(answer.as_bytes()));
+        assert!(complete);
+        let handle = rig.log.handle_for(SessionId::new(lane.clone()));
+        assert!(
+            matches!(
+                rig.log.verify(&handle).unwrap(),
+                wirken_audit::SessionVerifyResult::Ok { rows_verified: 4 }
+            ),
+            "the completions lane verifies"
+        );
+
+        let labelled = reqwest::Client::new()
+            .post(format!("{}{COMPLETIONS}", rig.base))
+            .bearer_auth(&value)
+            .header(SESSION_HEADER, "eval-1")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(labelled.status(), 200);
+        labelled.text().await.unwrap();
+        assert_eq!(rig.rows(&proxy_session(&token.id, Some("eval-1"))).len(), 2);
+    }
+
+    /// A streamed completion reaches the client event for event, and
+    /// its counts are read from the usage event that ends it.
+    #[tokio::test]
+    async fn a_streamed_completion_is_passed_through_and_its_usage_read() {
+        let events = [
+            "data: {\"id\":\"cmpl-2\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"Hel\"}]}\n\n",
+            "data: {\"id\":\"cmpl-2\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"lo\"}]}\n\n",
+            "data: {\"id\":\"cmpl-2\",\"object\":\"text_completion\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let whole: String = events.concat();
+        let mut reply = vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        ];
+        let (first, second) = whole.split_at(whole.len() / 2 + 7);
+        reply.push(first.to_string());
+        reply.push(second.to_string());
+        let (upstream, got) = provider(reply).await;
+        let rig = rig(vec![(
+            "local",
+            "custom",
+            upstream,
+            Some(Ok(PROVIDER_KEY.into())),
+        )])
+        .await;
+        let (token, value) = rig.issue("bench", &["local"]);
+
+        let body = "{\"model\":\"prelude-base\",\"prompt\":\"Hel\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}";
+        let response = rig.post(COMPLETIONS, &value, body).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        assert_eq!(response.text().await.unwrap(), whole);
+        assert!(got.lock().unwrap()[0].starts_with("POST /v1/completions "));
+
+        let rows = rig.rows(&proxy_session(&token.id, Some(COMPLETIONS_LANE)));
+        let [
+            SessionEvent::ProxyRequest { stream, shape, .. },
+            SessionEvent::ProxyResponse {
+                input_tokens,
+                output_tokens,
+                response_sha256,
+                response_bytes,
+                complete,
+                ..
+            },
+        ] = rows.as_slice()
+        else {
+            panic!("{rows:?}");
+        };
+        assert_eq!((*shape, *stream), (ProxyShape::OpenaiCompletions, true));
+        assert_eq!((*input_tokens, *output_tokens), (Some(5), Some(4)));
+        assert_eq!(response_sha256.0, sha256_hex(whole.as_bytes()));
+        assert_eq!(*response_bytes, whole.len() as u64);
+        assert!(complete);
+    }
+
+    /// What a completion costs is read from the usage it answers with
+    /// and charged to the token, and the spend ceiling that charge
+    /// reaches refuses the next completion before it is sent.
+    #[tokio::test]
+    async fn a_completions_usage_is_charged_and_its_ceiling_holds() {
+        let model = "gpt-4o-mini";
+        let (input, output) = (1_000_000u32, 1_000u32);
+        let cost = wirken_audit::pricing::price_call("openai", model, input, output, 0, 0)
+            .and_then(|p| p.usd)
+            .map(|(_, _, total)| total)
+            .expect("a priced model");
+        let answer = format!(
+            "{{\"choices\":[{{\"index\":0,\"text\":\"x\"}}],\"usage\":{{\"prompt_tokens\":{input},\"completion_tokens\":{output}}}}}"
+        );
+        let (upstream, got) = provider(json_reply(&answer)).await;
+        let rig = rig(vec![(
+            "vendor",
+            "openai",
+            upstream,
+            Some(Ok(PROVIDER_KEY.into())),
+        )])
+        .await;
+        let (token, value) = rig.issue_with(TokenGrant {
+            name: "metered".into(),
+            upstreams: vec!["vendor".into()],
+            ceiling_usd_micros: Some(cost),
+            ..Default::default()
+        });
+        let body = format!("{{\"model\":\"{model}\",\"prompt\":\"count\"}}");
+
+        let first = rig.post(COMPLETIONS, &value, &body).await;
+        assert_eq!(first.status(), 200);
+        first.text().await.unwrap();
+        let window = token.window.window_start(now_unix_secs());
+        let spent = rig
+            .state
+            .budget
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .window_spend(&token.budget_key(), window)
+            .unwrap();
+        assert_eq!(spent, cost);
+
+        let refused = rig.post(COMPLETIONS, &value, &body).await;
+        assert_eq!(refused.status(), 429);
+        assert_eq!(
+            rig.refusals(&proxy_session(&token.id, None)),
+            [ProxyRefusal::BudgetExceeded]
+        );
+        assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    /// A completion for a model the token does not list is refused
+    /// before it is sent, with a row naming the shape and the model.
+    #[tokio::test]
+    async fn a_completion_for_a_model_off_the_tokens_list_is_refused_with_a_row() {
+        let (upstream, got) = provider(json_reply("{}")).await;
+        let rig = rig(vec![("local", "custom", upstream, None)]).await;
+        let (token, value) = rig.issue_with(TokenGrant {
+            name: "listed".into(),
+            upstreams: vec!["local".into()],
+            models: vec!["prelude-base".into()],
+            ..Default::default()
+        });
+        let refused = rig
+            .post(
+                COMPLETIONS,
+                &value,
+                "{\"model\":\"other\",\"prompt\":\"x\"}",
+            )
+            .await;
+        assert_eq!(refused.status(), 403);
+        let rows = rig.rows(&proxy_session(&token.id, None));
+        assert!(
+            matches!(
+                rows.as_slice(),
+                [SessionEvent::ProxyRefused {
+                    reason: ProxyRefusal::ModelNotAllowed,
+                    shape: Some(ProxyShape::OpenaiCompletions),
+                    model: Some(model),
+                    ..
+                }] if model == "other"
+            ),
+            "{rows:?}"
+        );
+        assert!(got.lock().unwrap().is_empty());
+        assert!(rig.lanes(&token).is_empty());
     }
 
     /// An Anthropic-shaped stream reaches the client event for event,
@@ -2987,6 +3241,7 @@ mod tests {
         .await;
         for request in [
             reqwest::Client::new().get(format!("{}{CHAT}", rig.base)),
+            reqwest::Client::new().get(format!("{}{COMPLETIONS}", rig.base)),
             reqwest::Client::new().post(format!("{}/v1/embeddings", rig.base)),
             reqwest::Client::new().get(format!("{}/", rig.base)),
         ] {

@@ -662,6 +662,7 @@ fn response_turn(shape: ProxyShape, body: &[u8]) -> Option<Turn> {
             ProxyShape::AnthropicMessages => value["content"]
                 .is_array()
                 .then(|| anthropic_assistant(&value["content"])),
+            ProxyShape::OpenaiCompletions => None,
         };
     }
     let text = std::str::from_utf8(body).ok()?;
@@ -739,6 +740,7 @@ fn response_turn(shape: ProxyShape, body: &[u8]) -> Option<Turn> {
                 }
                 _ => {}
             },
+            ProxyShape::OpenaiCompletions => {}
         }
     }
     Some(Turn::Assistant {

@@ -13,7 +13,7 @@ where it starts.
 
 | Through | The client does | Wirken does | Page |
 |---|---|---|---|
-| `POST /v1/chat/completions`, `POST /v1/messages` | Calls a model, in the OpenAI chat or Anthropic messages shape, streamed or not | Forwards the call as it arrived, with the provider key from the vault | [inference-proxy.md](inference-proxy.md) |
+| `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/messages` | Calls a model, in the OpenAI chat, OpenAI completions or Anthropic messages shape, streamed or not | Forwards the call as it arrived, with the provider key from the vault | [inference-proxy.md](inference-proxy.md) |
 | `POST /mcp` | Lists and calls MCP tools | Runs each call as one of its own agents, in that agent's MCP servers | [proxy-mcp.md](proxy-mcp.md) |
 
 Nothing else is served. The client's own built-in tools, its shell and its
@@ -82,7 +82,8 @@ like any session.
 | A tool call | `assistant_tool_calls`, `permission_approved` or `permission_denied`, `tool_result`, `proxy_tool_call` | The tool, its arguments and its output, the operator's decision, and the hashes of the request and answer. |
 | A tool request refused before the gate | `proxy_tool_refused` | The tool and the reason. |
 
-One conversation is one lane. A client that sends the same
+One conversation is one lane, and a token's completions, which have no
+conversation, share one. A client that sends the same
 `X-Wirken-Session` label on its model calls and its MCP requests has both on
 one lane, in order ([inference-proxy.md](inference-proxy.md#sessions),
 [proxy-mcp.md](proxy-mcp.md#sessions)). `wirken proxy sessions` lists the

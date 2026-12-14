@@ -1012,6 +1012,7 @@ impl LlmClient {
         let path = match shape {
             ProxyShape::OpenaiChat => "chat/completions",
             ProxyShape::AnthropicMessages => "messages",
+            ProxyShape::OpenaiCompletions => "completions",
         };
         let (http, url) = if provider == "tinfoil" {
             let client = self.tinfoil_client().await?;
@@ -1665,9 +1666,9 @@ pub fn provider_speaks(provider: &str, shape: wirken_audit::ProxyShape) -> bool 
         // Anthropic's own API, and Ollama's compatible endpoint.
         ("anthropic" | "ollama", ProxyShape::AnthropicMessages) => true,
         (_, ProxyShape::AnthropicMessages) => false,
-        ("anthropic", ProxyShape::OpenaiChat) => false,
+        ("anthropic", ProxyShape::OpenaiChat | ProxyShape::OpenaiCompletions) => false,
         // OpenAI and every OpenAI-compatible provider, Ollama included.
-        (_, ProxyShape::OpenaiChat) => true,
+        (_, ProxyShape::OpenaiChat | ProxyShape::OpenaiCompletions) => true,
     }
 }
 
@@ -2855,7 +2856,7 @@ mod forward_tests {
 
     #[test]
     fn each_provider_takes_its_own_shape_and_no_other() {
-        use ProxyShape::{AnthropicMessages, OpenaiChat};
+        use ProxyShape::{AnthropicMessages, OpenaiChat, OpenaiCompletions};
         for provider in [
             "openai",
             "custom",
@@ -2865,6 +2866,7 @@ mod forward_tests {
             "ollama",
         ] {
             assert!(provider_speaks(provider, OpenaiChat), "{provider}");
+            assert!(provider_speaks(provider, OpenaiCompletions), "{provider}");
         }
         for provider in ["anthropic", "ollama"] {
             assert!(provider_speaks(provider, AnthropicMessages), "{provider}");
@@ -2873,8 +2875,10 @@ mod forward_tests {
             assert!(!provider_speaks(provider, AnthropicMessages), "{provider}");
         }
         assert!(!provider_speaks("anthropic", OpenaiChat));
+        assert!(!provider_speaks("anthropic", OpenaiCompletions));
         for provider in ["gemini", "bedrock"] {
             assert!(!provider_speaks(provider, OpenaiChat), "{provider}");
+            assert!(!provider_speaks(provider, OpenaiCompletions), "{provider}");
             assert!(!provider_speaks(provider, AnthropicMessages), "{provider}");
         }
     }
@@ -2899,6 +2903,12 @@ mod forward_tests {
                 "custom",
                 ProxyShape::OpenaiChat,
                 "/v1/chat/completions",
+                "authorization: Bearer sk-provider-key",
+            ),
+            (
+                "custom",
+                ProxyShape::OpenaiCompletions,
+                "/v1/completions",
                 "authorization: Bearer sk-provider-key",
             ),
         ] {

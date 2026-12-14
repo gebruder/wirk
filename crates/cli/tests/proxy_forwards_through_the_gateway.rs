@@ -1,7 +1,8 @@
 //! `wirken run` serves the inference proxy from `proxy.json`: a client
 //! with an issued token is forwarded to the upstream with the key the
 //! vault holds for it, a key bound to another origin is not sent, and
-//! the lane the calls are recorded on verifies and exports.
+//! the lane the calls are recorded on verifies and exports, for chat
+//! and for completions.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -20,10 +21,17 @@ const PASSPHRASE_ENV: &str = "WIRKEN_VAULT_PASSPHRASE";
 const PASSPHRASE: &str = "proxy-gateway-test-passphrase";
 const PROVIDER_KEY: &str = "sk-upstream-key-0123456789abcdef";
 const ANSWER: &str = r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"pong"}}],"usage":{"prompt_tokens":9,"completion_tokens":2}}"#;
+const COMPLETION: &str = r#"{"id":"cmpl-1","object":"text_completion","choices":[{"index":0,"text":" there"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#;
 
 /// A provider on a loopback port: keeps each request and answers with
 /// [`ANSWER`].
 fn provider() -> (String, Arc<Mutex<Vec<String>>>) {
+    provider_answering(ANSWER)
+}
+
+/// A provider on a loopback port that keeps each request and answers
+/// with `answer`.
+fn provider_answering(answer: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let got = Arc::new(Mutex::new(Vec::new()));
@@ -60,8 +68,8 @@ fn provider() -> (String, Arc<Mutex<Vec<String>>>) {
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n{ANSWER}",
-                    ANSWER.len()
+                     Connection: close\r\n\r\n{answer}",
+                    answer.len()
                 );
             });
         }
@@ -408,6 +416,125 @@ async fn a_token_holder_is_forwarded_with_the_vaults_key_and_the_lane_verifies_a
         .output()
         .unwrap();
     assert_eq!(none.status.code(), Some(4));
+}
+
+/// A completion, the shape a base model is served in, goes through the
+/// gateway with the vault's key and is recorded on the token's
+/// completions lane, which verifies and exports.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_is_forwarded_and_its_lane_verifies_and_exports() {
+    let (upstream, got) = provider_answering(COMPLETION);
+    let data = tempfile::tempdir().unwrap();
+    let data = data.path();
+    let proxy_port = free_port();
+    std::fs::write(
+        data.join("provider.json"),
+        r#"{"provider": "ollama", "model": "m", "base_url": "http://127.0.0.1:9"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("proxy.json"),
+        serde_json::json!({
+            "bind": format!("127.0.0.1:{proxy_port}"),
+            "upstreams": {
+                "base": {"provider": "custom", "base_url": upstream, "credential": "custom-api-key"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut add = wirken(data)
+        .args([
+            "credentials",
+            "add",
+            "custom-api-key",
+            "--stdin",
+            "--provider",
+            "custom",
+            "--base-url",
+            &upstream,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    add.stdin
+        .take()
+        .unwrap()
+        .write_all(PROVIDER_KEY.as_bytes())
+        .unwrap();
+    assert!(add.wait().unwrap().success());
+    let (token, value) = ProxyTokenStore::open(&data.join(PROXY_TOKENS_FILE))
+        .unwrap()
+        .issue(&TokenGrant {
+            name: "bench".into(),
+            upstreams: vec!["base".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let (gateway, _) = start_gateway(data);
+    let body = r#"{"model":"prelude-base","prompt":"Hello","max_tokens":2}"#;
+    let answered = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{proxy_port}/v1/completions"))
+        .bearer_auth(&value)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = answered.status();
+    let text = answered.text().await.unwrap();
+    stop(gateway);
+
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(text, COMPLETION);
+    let got = got.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert!(got[0].starts_with("POST /v1/completions "), "{}", got[0]);
+    assert!(
+        got[0]
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {PROVIDER_KEY}")),
+        "{}",
+        got[0]
+    );
+    assert!(got[0].ends_with(body));
+
+    let lane = format!("proxy-{}-completions", token.id);
+    assert_eq!(
+        conversation_lanes(data, &token.id),
+        std::slice::from_ref(&lane)
+    );
+    let verify = wirken(data)
+        .args(["sessions", "verify", &lane])
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&verify.stdout);
+    assert_eq!(verify.status.code(), Some(0), "{report}");
+    assert!(
+        report.contains("calls: 1 forwarded, 1 answered, 0 refused"),
+        "{report}"
+    );
+    assert!(report.contains("chain: OK"), "{report}");
+
+    let export = wirken(data)
+        .args(["sessions", "export", &lane, "--format", "atif"])
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&export.stdout).unwrap();
+    assert_eq!(
+        wirken_audit::atif::validate(&document),
+        Vec::<String>::new()
+    );
+    let steps = document["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{document}");
+    assert_eq!(steps[0]["metrics"]["prompt_tokens"], 3);
 }
 
 /// Where the test below finds an S3-compatible server with Object

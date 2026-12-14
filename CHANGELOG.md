@@ -46,6 +46,12 @@ tagged.
   scoped lines unread is sent them and reads on within `walk_tool_rounds`;
   `findings.json` carries `scope_coverage` per file
   ([lyrik.md](docs/lyrik.md#the-run-config-configjson), `lyrik_scope_coverage.rs`).
+- The proxy listener serves `POST /v1/completions`, the OpenAI completions
+  shape a base model with no chat template is served in, streamed or not,
+  with the same token checks, ceilings, vault key, rows and archive as chat.
+  A token's completions are one session, `proxy-<token id>-completions`,
+  unless the client names one
+  ([inference-proxy.md](docs/inference-proxy.md#sessions)).
 
 ### Changed
 
