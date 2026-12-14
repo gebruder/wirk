@@ -285,13 +285,15 @@ fn parse_semgrep_json(stdout: &[u8], target: &Path) -> Result<Vec<Seed>> {
         .canonicalize()
         .unwrap_or_else(|_| target.to_path_buf());
 
-    let mut seeds = Vec::with_capacity(results.len());
-    for (i, r) in results.iter().enumerate() {
-        let rule_id = r
-            .get("check_id")
-            .and_then(|x| x.as_str())
-            .unwrap_or("unknown")
-            .to_string();
+    let known = bundled_rule_ids();
+    let mut seeds: Vec<Seed> = Vec::with_capacity(results.len());
+    for r in results {
+        let rule_id = bare_rule_id(
+            r.get("check_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown"),
+            &known,
+        );
         let path = r
             .get("path")
             .and_then(|x| x.as_str())
@@ -315,15 +317,49 @@ fn parse_semgrep_json(stdout: &[u8], target: &Path) -> Result<Vec<Seed>> {
             .map(|p| p.to_path_buf())
             .unwrap_or(path_buf);
 
+        let file = rel.to_string_lossy().into_owned();
+        // A regex rule reports every match on a line; one seed per rule
+        // and line is what a walk rules on.
+        if seeds
+            .iter()
+            .any(|s| s.rule_id == rule_id && s.file == file && s.line == line)
+        {
+            continue;
+        }
         seeds.push(Seed {
-            seed_id: format!("S{:03}", i + 1),
+            seed_id: format!("S{:03}", seeds.len() + 1),
             rule_id,
-            file: rel.to_string_lossy().into_owned(),
+            file,
             line,
             message,
         });
     }
     Ok(seeds)
+}
+
+/// The rule ids the bundled rulesets declare.
+fn bundled_rule_ids() -> Vec<String> {
+    let mut ids = Vec::new();
+    for bytes in [RULESET_BYTES] {
+        for line in String::from_utf8_lossy(bytes).lines() {
+            if let Some(id) = line.trim_start().strip_prefix("- id: ") {
+                ids.push(id.trim().to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// A rule id as its ruleset declares it. Semgrep prefixes the id of a
+/// rule read from a local file with that file's directory, dotted, so
+/// the id it reports carries the host path of the run directory. The
+/// prefix is dropped; an id no bundled rule declares is kept as given.
+fn bare_rule_id(check_id: &str, known: &[String]) -> String {
+    known
+        .iter()
+        .find(|id| check_id == id.as_str() || check_id.ends_with(&format!(".{id}")))
+        .cloned()
+        .unwrap_or_else(|| check_id.to_string())
 }
 
 #[cfg(test)]
@@ -483,6 +519,42 @@ mod tests {
         assert_eq!(seeds[0].file, "src/a.rs");
         assert_eq!(seeds[0].line, 42);
         assert_eq!(seeds[0].rule_id, "lyrik.rust.command-injection-taint");
+    }
+
+    #[test]
+    fn parse_semgrep_json_drops_the_ruleset_directory_and_repeated_matches() {
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().to_path_buf();
+        let result = |check_id: &str, line: u64| {
+            serde_json::json!({
+                "check_id": check_id,
+                "path": target.join("src/a.rs").to_string_lossy(),
+                "start": { "line": line },
+                "extra": { "message": "m" }
+            })
+        };
+        let prefixed = "home.someone.t..lyrik.state.runs.r1.lyrik.rust.command-injection-taint";
+        let stdout = serde_json::json!({
+            "results": [
+                result(prefixed, 3),
+                result(prefixed, 3),
+                result("lyrik.rust.format-sql-taint", 3),
+                result("someone.elses.rule", 4),
+            ]
+        });
+        let seeds = parse_semgrep_json(&serde_json::to_vec(&stdout).unwrap(), &target).unwrap();
+        let got: Vec<(&str, &str, u64)> = seeds
+            .iter()
+            .map(|s| (s.seed_id.as_str(), s.rule_id.as_str(), s.line))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("S001", "lyrik.rust.command-injection-taint", 3),
+                ("S002", "lyrik.rust.format-sql-taint", 3),
+                ("S003", "someone.elses.rule", 4),
+            ]
+        );
     }
 
     #[test]
