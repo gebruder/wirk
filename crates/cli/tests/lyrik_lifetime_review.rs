@@ -263,10 +263,11 @@ fn a_site_cleared_by_a_guard_not_placed_on_the_path_is_left_open() {
 
     let verdicts = &ran.findings["lifetime_review"]["verdicts"];
     assert_eq!(verdicts["verdicts"], 1, "{verdicts}");
-    let g = &verdicts["guards"][0];
-    assert_eq!(g["placed"], false, "{g}");
+    let g = &verdicts["checks"][0];
+    assert_eq!(g["cleared"], false, "{g}");
+    assert_eq!(g["basis"], "guard", "{g}");
     assert!(
-        g["unplaced"].as_array().unwrap().iter().any(|w| w
+        g["open_because"].as_array().unwrap().iter().any(|w| w
             .as_str()
             .unwrap()
             .contains("does not assign `in_callback`")),
@@ -281,8 +282,9 @@ fn a_site_cleared_by_a_guard_not_placed_on_the_path_is_left_open() {
     assert_eq!(f["dedup_sources"], serde_json::json!(["lifetime-review"]));
     assert_eq!(f["citation_check"]["status"], "resolved", "{f}");
     assert!(
-        ran.report
-            .contains("1 of them left open (1 findings staged)"),
+        ran.report.contains(
+            "0 sites cleared by a checked guard or evidence, 1 left open (1 findings staged)"
+        ),
         "{}",
         ran.report
     );

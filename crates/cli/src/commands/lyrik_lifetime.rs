@@ -1837,6 +1837,15 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
          storage lives as long as the holder; where the container itself is allocated does not \
          answer it. A citation is \
          `{{\"file\", \"line\", \"quote\"}}`, the quote copied from that line.\n\n\
+         Every verdict that a site holds is checked. One cleared by anything but a guard has \
+         `evidence`: a chain of citations, or a list of chains, each starting at a line of the \
+         site's function and going on, through the functions it calls, to the code that makes \
+         the site hold: the matching release, the transfer of ownership, the reference-count \
+         step, or the allocation whose lifetime covers the holder. At least one cited line names \
+         something the site's own line names. The runner checks each quote against its line and \
+         each chain against the code. A site with no verdict, one that does not hold, or a \
+         clearance whose evidence does not check is left open, and the runner stages a finding \
+         for it. Two sites may give the same reason only if each cites its own evidence.\n\n\
          A site cleared by a guard (a flag, state, counter or lock that code tests to refuse the \
          operation that would break the expectation) has `guarantee` `guard` and a `guard` \
          object: `name`, the guard's variable or field (a field expression names the field it ends \
@@ -2023,6 +2032,10 @@ pub struct Verdict {
     pub why: String,
     #[serde(default)]
     pub guard: Option<Guard>,
+    /// What makes the site hold: chains of citations, each from a line
+    /// of the site's function to the line that does it.
+    #[serde(default, deserialize_with = "chains")]
+    pub evidence: Vec<Vec<Cite>>,
 }
 
 /// One C file of the target, read for checking citations.
@@ -2405,6 +2418,89 @@ fn guard_field(name: &str) -> Option<String> {
     path_of(&flat).map(|p| p.leaf)
 }
 
+/// Words in C that name nothing a site and its evidence can share.
+const NOT_NAMES: &[&str] = &[
+    "if", "else", "for", "while", "do", "return", "sizeof", "struct", "union", "enum", "const",
+    "static", "int", "char", "void", "unsigned", "signed", "long", "short", "double", "float",
+    "bool", "size_t", "goto", "break", "continue", "switch", "case", "default",
+];
+
+/// The names a masked line uses: identifiers that are not keywords or
+/// constants.
+fn names_in(line: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut cur = String::new();
+    for c in line.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            let w = std::mem::take(&mut cur);
+            if !w.starts_with(|c: char| c.is_ascii_digit())
+                && !NOT_NAMES.contains(&w.as_str())
+                && !is_constant(&w)
+            {
+                out.insert(w);
+            }
+        }
+    }
+    out
+}
+
+/// Why `evidence` does not show `site` holding, if it does not. Every
+/// citation must resolve; each chain must start in the site's function
+/// and go on only to a line later in the same function or in a function
+/// the line before calls; and some cited line must name something the
+/// site's line names.
+fn evidence_unplaced(sources: &mut Sources, site: &Site, evidence: &[Vec<Cite>]) -> Vec<String> {
+    let mut why = Vec::new();
+    if evidence.is_empty() {
+        why.push("the clearance cites no evidence".to_string());
+        return why;
+    }
+    for c in evidence.iter().flatten() {
+        if let Some(r) = sources.unresolved(c) {
+            why.push(format!("`evidence` {r}"));
+        }
+    }
+    if !why.is_empty() {
+        return why;
+    }
+    let site_fn = sources.function_of(&site_cite(site));
+    let many = evidence.len() > 1;
+    for (k, chain) in evidence.iter().enumerate() {
+        let first = &chain[0];
+        let starts =
+            first.file == site.file && site_fn.is_some() && sources.function_of(first) == site_fn;
+        let label = |w: String| {
+            if many {
+                format!("evidence {}: {w}", k + 1)
+            } else {
+                w
+            }
+        };
+        if !starts {
+            why.push(label(format!(
+                "{}:{} is not in the site's function",
+                first.file, first.line
+            )));
+        }
+        why.extend(
+            broken_links(sources, "evidence", chain, 0)
+                .into_iter()
+                .map(label),
+        );
+    }
+    let site_names = names_in(&sources.masked_line(&site_cite(site)));
+    let shared = evidence
+        .iter()
+        .flatten()
+        .any(|c| !names_in(&sources.masked_line(c)).is_disjoint(&site_names));
+    if !shared {
+        why.push("no cited line names anything the site's line names".to_string());
+    }
+    why
+}
+
 /// Why `guard` does not clear `site`, if it does not. Every citation
 /// must resolve. One `set` chain must show the guard assigned before
 /// the site. Every `path` chain must be a path from the site to a
@@ -2492,15 +2588,23 @@ fn guard_unplaced(sources: &mut Sources, site: &Site, guard: &Guard) -> Vec<Stri
     why
 }
 
-/// What the runner made of one guard a verdict cleared a site by.
+/// A line of the target: its file and number.
+type Line = (String, usize);
+
+/// What the runner made of one site the walk was given: what its
+/// verdict cleared it by, and whether that was checked.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct GuardCheck {
+pub struct SiteCheck {
     pub file: String,
     pub line: usize,
+    /// `guard`, `evidence`, `no_verdict`, `not_holding` or `unreadable`.
+    pub basis: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub guard: String,
-    pub placed: bool,
+    pub cleared: bool,
+    /// Why the site is open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub unplaced: Vec<String>,
+    pub open_because: Vec<String>,
     /// For a callback site: the re-entry paths the runner listed, and
     /// those no guard was shown to stop.
     #[serde(skip_serializing_if = "is_zero")]
@@ -2520,14 +2624,20 @@ pub struct Settled {
     pub sites_answered: usize,
     pub verdicts_unreadable: usize,
     pub verdicts_off_site: usize,
-    pub guards: Vec<GuardCheck>,
+    /// Distinct `why` texts among the verdicts read.
+    pub distinct_reasons: usize,
+    /// Sites whose clearance the runner checked and accepted.
+    pub cleared: usize,
+    /// Sites left open, and the findings the runner staged for them.
+    pub open: usize,
+    pub findings_staged: usize,
+    pub checks: Vec<SiteCheck>,
 }
 
-/// One verdict, and why its guard could not be read, when it could
-/// not. A verdict that does not parse as a whole but names its site and
-/// clears it by a guard is kept with that reason, so the site is left
-/// open rather than dropped. `None` for anything else that does not
-/// parse.
+/// One verdict, and why it could not be read, when it could not. A
+/// verdict that does not parse as a whole but names its site is kept
+/// with that reason, so the site is left open rather than dropped.
+/// `None` for anything else that does not parse.
 fn read_verdict(v: serde_json::Value) -> Option<(Verdict, Option<String>)> {
     match serde_json::from_value::<Verdict>(v.clone()) {
         Ok(verdict) => Some((verdict, None)),
@@ -2540,8 +2650,7 @@ fn read_verdict(v: serde_json::Value) -> Option<(Verdict, Option<String>)> {
                 .and_then(|g| g.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let claims_guard = v.get("guard").is_some_and(|g| !g.is_null()) || guarantee == "guard";
-            (holds && claims_guard).then(|| {
+            Some({
                 let why = v
                     .get("why")
                     .and_then(|w| w.as_str())
@@ -2563,6 +2672,7 @@ fn read_verdict(v: serde_json::Value) -> Option<(Verdict, Option<String>)> {
                             name,
                             ..Guard::default()
                         }),
+                        evidence: Vec::new(),
                     },
                     Some(e.to_string()),
                 )
@@ -2575,7 +2685,7 @@ fn read_verdict(v: serde_json::Value) -> Option<(Verdict, Option<String>)> {
 fn open_finding(
     sources: &mut Sources,
     site: &Site,
-    check: &GuardCheck,
+    check: &SiteCheck,
     why: &str,
     id: &str,
 ) -> serde_json::Value {
@@ -2585,10 +2695,12 @@ fn open_finding(
         .unwrap_or_default();
     let class = open_class(site.kind);
     let func = site.function.as_deref().unwrap_or("(file scope)");
-    let guard = if check.guard.trim().is_empty() {
-        "no guard".to_string()
-    } else {
-        format!("the guard `{}`", check.guard.trim())
+    let basis = match check.basis {
+        "guard" if check.guard.trim().is_empty() => "no guard".to_string(),
+        "guard" => format!("the guard `{}`", check.guard.trim()),
+        "evidence" => "the evidence the review cited".to_string(),
+        "not_holding" => "anything: the review found it does not hold".to_string(),
+        _ => "anything: no checkable verdict".to_string(),
     };
     let paths = if check.paths_uncleared.is_empty() {
         String::new()
@@ -2612,19 +2724,23 @@ fn open_finding(
             "line_start": site.line,
             "quote": quote,
         },
-        "title": if check.guard.trim().is_empty() {
-            format!("{} in {func}() left open: no guard shown on the path", site.kind.words())
-        } else {
-            format!("{} in {func}() left open: {guard} not shown on the path", site.kind.words())
+        "title": match check.basis {
+            "guard" if check.guard.trim().is_empty() => {
+                format!("{} in {func}() left open: no guard shown on the path", site.kind.words())
+            }
+            "guard" => format!("{} in {func}() left open: {basis} not shown on the path", site.kind.words()),
+            "evidence" => format!("{} in {func}() left open: its clearance does not check", site.kind.words()),
+            "not_holding" => format!("{} in {func}() does not hold", site.kind.words()),
+            _ => format!("{} in {func}() left open: no checkable verdict", site.kind.words()),
         },
         "summary": format!(
-            "In {func}() at {}:{} ({}, `{}`), nothing the review cited shows the expectation \
-             holding against {guard}: {}.{paths}{reason}",
+            "In {func}() at {}:{} ({}, `{}`), the expectation is not shown holding by {basis}: \
+             {}.{paths}{reason}",
             site.file,
             site.line,
             site.kind.words(),
             site.callee,
-            check.unplaced.join("; "),
+            check.open_because.join("; "),
         ),
         "tier": "MEDIUM",
         "threat_model": {
@@ -2664,9 +2780,11 @@ fn open_harm(kind: SiteKind) -> &'static str {
 }
 
 /// Read the lifetime walk's verdicts in `staging` (its staging
-/// directory), check every guard one clears a site by, and stage a
-/// finding for each site a guard cannot be placed for, unless the walk
-/// staged one at that site.
+/// directory) and check the clearance of every site in `sites`: a guard
+/// on every listed path at a callback site, a guard or cited evidence
+/// elsewhere. A site with no verdict, one that does not hold, or a
+/// clearance that does not check is left open, and a finding is staged
+/// for it unless the walk staged one at that site.
 pub fn settle(target: &Path, staging: &Path, sites: &[Site]) -> Settled {
     let mut settled = Settled::default();
     let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(staging.join(VERDICTS_DIR))
@@ -2732,43 +2850,85 @@ pub fn settle(target: &Path, staging: &Path, sites: &[Site]) -> Settled {
         }
     }
     settled.sites_answered = verdicts.len();
+    settled.distinct_reasons = verdicts
+        .values()
+        .map(|(v, _)| v.why.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<HashSet<_>>()
+        .len();
+    // A reason two clearances share, and the evidence each cited.
+    let mut shared: HashMap<(String, Vec<Line>), Line> = HashMap::new();
     for site in sites {
         let listed = !site.paths.is_empty() || site.reentry_paths_unlisted > 0;
         let verdict = verdicts.get(&(site.file.clone(), site.line));
         let claims_guard = verdict.is_some_and(|(v, unread)| {
-            v.holds && (v.guard.is_some() || v.guarantee.trim() == "guard" || unread.is_some())
+            v.holds && unread.is_none() && (v.guard.is_some() || v.guarantee.trim() == "guard")
         });
-        // A site outside a callback's listed paths is checked only when
-        // its verdict clears it by a guard.
-        if !listed && !claims_guard {
-            continue;
-        }
         let none = Guard::default();
         let guard = verdict.and_then(|(v, _)| v.guard.as_ref()).unwrap_or(&none);
         let n = site.paths.len() + site.reentry_paths_unlisted;
-        let unplaced = match verdict {
-            _ if site.reentry_paths_unlisted > 0 => vec![format!(
-                "{} of its {n} re-entry paths are past the {MAX_PATHS} listed",
-                site.reentry_paths_unlisted
-            )],
-            None => vec![format!("no verdict clears its {n} listed re-entry paths")],
-            Some((v, _)) if !v.holds => {
-                vec!["the verdict says the expectation does not hold".to_string()]
-            }
-            Some((_, Some(e))) => vec![format!("the verdict's guard does not parse: {e}")],
-            Some((v, None)) if !claims_guard => vec![format!(
-                "cleared by `{}`, not by a guard set and tested on each of its {n} listed \
-                 re-entry paths",
-                v.guarantee.trim()
-            )],
-            Some(_) => guard_unplaced(&mut sources, site, guard),
+        let (basis, mut open_because): (&'static str, Vec<String>) = match verdict {
+            _ if site.reentry_paths_unlisted > 0 => (
+                "guard",
+                vec![format!(
+                    "{} of its {n} re-entry paths are past the {MAX_PATHS} listed",
+                    site.reentry_paths_unlisted
+                )],
+            ),
+            None if listed => (
+                "guard",
+                vec![format!("no verdict clears its {n} listed re-entry paths")],
+            ),
+            None => ("no_verdict", vec!["no verdict for the site".to_string()]),
+            Some((_, Some(e))) => (
+                "unreadable",
+                vec![format!("the verdict does not parse: {e}")],
+            ),
+            Some((v, None)) if !v.holds => (
+                "not_holding",
+                vec!["the verdict says the expectation does not hold".to_string()],
+            ),
+            Some((v, None)) if listed && !claims_guard => (
+                "guard",
+                vec![format!(
+                    "cleared by `{}`, not by a guard set and tested on each of its {n} listed \
+                     re-entry paths",
+                    v.guarantee.trim()
+                )],
+            ),
+            Some(_) if claims_guard => ("guard", guard_unplaced(&mut sources, site, guard)),
+            Some((v, None)) => (
+                "evidence",
+                evidence_unplaced(&mut sources, site, &v.evidence),
+            ),
         };
+        // Two sites share a reason only by each citing its own evidence.
+        if basis == "evidence"
+            && open_because.is_empty()
+            && let Some((v, _)) = verdict
+        {
+            let mut cited: Vec<Line> = v
+                .evidence
+                .iter()
+                .flatten()
+                .map(|c| (c.file.clone(), c.line))
+                .collect();
+            cited.sort();
+            cited.dedup();
+            let reason = v.why.split_whitespace().collect::<Vec<_>>().join(" ");
+            match shared.get(&(reason.clone(), cited.clone())) {
+                Some((f, l)) => open_because.push(format!(
+                    "it gives the reason and cites the evidence the clearance of {f}:{l} does"
+                )),
+                None => {
+                    shared.insert((reason, cited), (site.file.clone(), site.line));
+                }
+            }
+        }
         // The listed paths no guard was shown to stop: each one, unless
         // the verdict's guard was read and tested on it.
         let mut paths_uncleared = Vec::new();
-        if !unplaced.is_empty() {
-            let tested = guard_field(&guard.name)
-                .filter(|_| claims_guard && verdict.is_some_and(|(_, u)| u.is_none()));
+        if !open_because.is_empty() {
+            let tested = guard_field(&guard.name).filter(|_| claims_guard);
             for p in &site.paths {
                 let cleared = tested.as_ref().is_some_and(|n| {
                     guard
@@ -2781,17 +2941,27 @@ pub fn settle(target: &Path, staging: &Path, sites: &[Site]) -> Settled {
                 }
             }
         }
-        let mut check = GuardCheck {
+        let mut check = SiteCheck {
             file: site.file.clone(),
             line: site.line,
-            guard: guard.name.clone(),
-            placed: unplaced.is_empty(),
-            unplaced,
+            basis,
+            guard: if matches!(basis, "guard" | "unreadable") {
+                guard.name.clone()
+            } else {
+                String::new()
+            },
+            cleared: open_because.is_empty(),
+            open_because,
             paths_listed: site.paths.len(),
             paths_uncleared,
             finding_staged: None,
         };
-        if !check.placed && !staged_at.contains(&(site.file.clone(), site.line)) {
+        if check.cleared {
+            settled.cleared += 1;
+        } else {
+            settled.open += 1;
+        }
+        if !check.cleared && !staged_at.contains(&(site.file.clone(), site.line)) {
             let why = verdict.map(|(v, _)| v.why.trim()).unwrap_or_default();
             let id = format!("{LIFETIME_WALK}-open-{next:03}");
             let finding = open_finding(&mut sources, site, &check, why, &id);
@@ -2804,10 +2974,11 @@ pub fn settle(target: &Path, staging: &Path, sites: &[Site]) -> Settled {
             if written {
                 check.finding_staged = Some(id);
                 staged_at.insert((site.file.clone(), site.line));
+                settled.findings_staged += 1;
                 next += 1;
             }
         }
-        settled.guards.push(check);
+        settled.checks.push(check);
     }
     settled
 }
@@ -3233,14 +3404,14 @@ static void update(struct mod *m, struct entry *e)
         write("site-001.json", &verdict(Some(&guard_via("api_remove"))));
         let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
         assert_eq!((s.verdicts, s.sites_answered), (1, 1));
-        assert!(s.guards[0].placed, "{s:?}");
+        assert!(s.checks[0].cleared, "{s:?}");
         assert!(!staging.join("findings").exists());
 
         write("site-001.json", &verdict(Some(&guard_via("api_pause"))));
         let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
-        assert!(!s.guards[0].placed);
+        assert!(!s.checks[0].cleared);
         assert_eq!(
-            s.guards[0].finding_staged.as_deref(),
+            s.checks[0].finding_staged.as_deref(),
             Some("lifetime-review-open-001")
         );
         let f: serde_json::Value = serde_json::from_str(
@@ -3261,15 +3432,15 @@ static void update(struct mod *m, struct entry *e)
         // The walk's own finding at the site, or the one just staged:
         // nothing more is staged.
         let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
-        assert_eq!(s.guards[0].finding_staged, None);
+        assert_eq!(s.checks[0].finding_staged, None);
         assert!(!staging.join("findings/finding-002.json").exists());
 
         // A guard named with nothing cited is not placed either.
         std::fs::remove_dir_all(staging.join("findings")).unwrap();
         write("site-001.json", &verdict(None));
         let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
-        assert!(!s.guards[0].placed);
-        assert!(s.guards[0].finding_staged.is_some());
+        assert!(!s.checks[0].cleared);
+        assert!(s.checks[0].finding_staged.is_some());
 
         // A verdict for no site given, and one that does not parse.
         write(
@@ -3336,10 +3507,10 @@ static void update(struct mod *m, struct entry *e)
         .unwrap();
         let s = settle(tmp.path(), &staging, std::slice::from_ref(&site));
         assert_eq!((s.verdicts, s.verdicts_unreadable), (1, 0));
-        let g = &s.guards[0];
-        assert!(!g.placed);
+        let g = &s.checks[0];
+        assert!(!g.cleared);
         assert_eq!(g.guard, "busy");
-        assert!(g.unplaced[0].contains("does not parse"), "{g:?}");
+        assert!(g.open_because[0].contains("does not parse"), "{g:?}");
         assert!(g.finding_staged.is_some());
     }
 
@@ -3481,7 +3652,7 @@ static void update(struct mod *m, struct entry *e)
         );
     }
 
-    fn settle_one(tmp: &tempfile::TempDir, site: &Site, verdict: serde_json::Value) -> GuardCheck {
+    fn settle_one(tmp: &tempfile::TempDir, site: &Site, verdict: serde_json::Value) -> SiteCheck {
         let staging = tmp.path().join("staging");
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
@@ -3491,7 +3662,7 @@ static void update(struct mod *m, struct entry *e)
         )
         .unwrap();
         let s = settle(tmp.path(), &staging, std::slice::from_ref(site));
-        s.guards.into_iter().next().unwrap()
+        s.checks.into_iter().next().unwrap()
     }
 
     /// A guard that stops the path the walk chose but not another listed
@@ -3523,16 +3694,22 @@ static void update(struct mod *m, struct entry *e)
         // resolve.
         v["guard"]["path"] = serde_json::json!([{"file": "m.c", "line": 1, "quote": "nothing"}]);
         let g = settle_one(&tmp, &site, v);
-        assert!(!g.placed, "{g:?}");
+        assert!(!g.cleared, "{g:?}");
         assert_eq!(g.paths_listed, 2);
         assert_eq!(g.paths_uncleared, vec!["P1 api_pause"]);
-        assert_eq!(g.unplaced.len(), 1, "{g:?}");
-        assert!(g.unplaced[0].starts_with("P1 from `api_pause`"), "{g:?}");
+        assert_eq!(g.open_because.len(), 1, "{g:?}");
+        assert!(
+            g.open_because[0].starts_with("P1 from `api_pause`"),
+            "{g:?}"
+        );
         assert!(g.finding_staged.is_some());
 
         // No verdict, or one that clears it some other way, leaves it open.
         let g = settle_one(&tmp, &site, serde_json::json!([]));
-        assert!(!g.placed && g.unplaced[0].contains("no verdict"), "{g:?}");
+        assert!(
+            !g.cleared && g.open_because[0].contains("no verdict"),
+            "{g:?}"
+        );
         let f: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(tmp.path().join("staging/findings/finding-001.json")).unwrap(),
         )
@@ -3551,7 +3728,7 @@ static void update(struct mod *m, struct entry *e)
                                "guarantee": "reference", "why": "a reference is held"}),
         );
         assert!(
-            !g.placed && g.unplaced[0].contains("cleared by `reference`"),
+            !g.cleared && g.open_because[0].contains("cleared by `reference`"),
             "{g:?}"
         );
         assert_eq!(g.paths_uncleared.len(), 2);
@@ -3560,7 +3737,7 @@ static void update(struct mod *m, struct entry *e)
         let (tmp, site) = api_target("    return -1;");
         let pause = guard_via("api_pause").checked[0].clone();
         let g = settle_one(&tmp, &site, verdict(vec![remove, pause]));
-        assert!(g.placed, "{g:?}");
+        assert!(g.cleared, "{g:?}");
         assert!(g.finding_staged.is_none());
     }
 
@@ -3680,6 +3857,147 @@ static void later(struct child *child, struct parent *parent)
                 MAX_GROUPS + 1
             )),
             "{next}"
+        );
+    }
+
+    const HELD: &str = "\
+static void keep(struct conn *l, struct req *r)
+{
+  l->r = r;
+  l->q = r;
+  use(l);
+  l->r = NULL;
+  l->q = NULL;
+}
+
+static void forget(struct conn *l)
+{
+  l->r = NULL;
+}
+";
+
+    fn held_cite(line: usize) -> serde_json::Value {
+        serde_json::json!({
+            "file": "h.c", "line": line,
+            "quote": HELD.lines().nth(line - 1).unwrap().trim(),
+        })
+    }
+
+    /// Settle verdicts for `HELD`'s two stores, keyed by site line.
+    fn settle_held(verdicts: Vec<serde_json::Value>) -> (Settled, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("h.c"), HELD).unwrap();
+        let sites: Vec<Site> = sites_in("h.c", HELD)
+            .into_iter()
+            .filter(|s| s.line == 3 || s.line == 4)
+            .collect();
+        assert_eq!(sites.len(), 2, "{sites:#?}");
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        for (k, v) in verdicts.iter().enumerate() {
+            std::fs::write(
+                staging
+                    .join(VERDICTS_DIR)
+                    .join(format!("site-{:03}.json", k + 1)),
+                v.to_string(),
+            )
+            .unwrap();
+        }
+        (settle(tmp.path(), &staging, &sites), tmp)
+    }
+
+    fn holds(line: usize, why: &str, evidence: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "file": "h.c", "line": line, "holds": true, "guarantee": "ownership",
+            "why": why, "evidence": evidence,
+        })
+    }
+
+    fn check_at(s: &Settled, line: usize) -> &SiteCheck {
+        s.checks.iter().find(|c| c.line == line).unwrap()
+    }
+
+    /// A clearance that quotes, in the site's function, the line that
+    /// makes it hold is accepted; one citing another function, citing
+    /// nothing or misquoting leaves the site open with a finding staged.
+    #[test]
+    fn a_clearance_holds_only_with_evidence_the_runner_can_check() {
+        let (s, _t) = settle_held(vec![
+            holds(
+                3,
+                "cleared before the request ends",
+                serde_json::json!([held_cite(6)]),
+            ),
+            holds(
+                4,
+                "cleared before the request ends",
+                serde_json::json!([held_cite(7)]),
+            ),
+        ]);
+        assert_eq!((s.cleared, s.open, s.findings_staged), (2, 0, 0), "{s:#?}");
+        assert_eq!(check_at(&s, 3).basis, "evidence");
+
+        let (s, _t) = settle_held(vec![
+            holds(3, "forget clears it", serde_json::json!([held_cite(12)])),
+            holds(4, "it is fine", serde_json::json!([])),
+        ]);
+        assert_eq!((s.cleared, s.open, s.findings_staged), (0, 2, 2), "{s:#?}");
+        assert!(check_at(&s, 3).open_because[0].contains("not in the site's function"));
+        assert_eq!(
+            check_at(&s, 4).open_because,
+            vec!["the clearance cites no evidence"]
+        );
+
+        let mut wrong = held_cite(6);
+        wrong["quote"] = "l->r = r;".into();
+        let (s, _t) = settle_held(vec![holds(3, "cleared", serde_json::json!([wrong]))]);
+        assert!(check_at(&s, 3).open_because[0].contains("quote is not on that line"));
+        // No verdict at all for line 4: open too.
+        assert_eq!(check_at(&s, 4).basis, "no_verdict");
+        assert!(!check_at(&s, 4).cleared);
+    }
+
+    /// Two sites may give one reason only if each cites its own
+    /// evidence; the same reason over the same evidence opens the second.
+    #[test]
+    fn two_sites_share_a_reason_only_with_their_own_evidence() {
+        let (s, _t) = settle_held(vec![
+            holds(
+                3,
+                "cleared before the request ends",
+                serde_json::json!([held_cite(6)]),
+            ),
+            holds(
+                4,
+                "cleared before the request ends",
+                serde_json::json!([held_cite(6)]),
+            ),
+        ]);
+        assert_eq!((s.cleared, s.open, s.distinct_reasons), (1, 1, 1), "{s:#?}");
+        let second = check_at(&s, 4);
+        assert!(
+            second.open_because[0].contains("the clearance of h.c:3 does"),
+            "{second:?}"
+        );
+    }
+
+    /// A verdict that the site does not hold leaves it open, and the
+    /// runner stages the finding when the walk did not.
+    #[test]
+    fn a_site_that_does_not_hold_is_open() {
+        let (s, t) = settle_held(vec![serde_json::json!({
+            "file": "h.c", "line": 3, "holds": false, "guarantee": "none",
+            "why": "the request is freed first",
+        })]);
+        let c = check_at(&s, 3);
+        assert_eq!((c.basis, c.cleared), ("not_holding", false));
+        let f: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(t.path().join("staging/findings/finding-001.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            f["title"].as_str().unwrap().ends_with("does not hold"),
+            "{f}"
         );
     }
 }

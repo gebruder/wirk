@@ -4969,22 +4969,13 @@ fn lifetime_batches_line(record: &serde_json::Value) -> String {
     line
 }
 
-/// The line a run prints of the lifetime walk's verdicts and guards.
+/// The line a run prints of the lifetime walk's verdicts and what the
+/// runner made of them.
 fn lifetime_guards_line(s: &super::lyrik_lifetime::Settled) -> String {
-    let unplaced = s.guards.iter().filter(|g| !g.placed).count();
-    let staged = s
-        .guards
-        .iter()
-        .filter(|g| g.finding_staged.is_some())
-        .count();
     format!(
-        "lifetime review: {} verdicts for {} sites; {} sites checked for a guard (cleared by \
-         one, or a callback with listed re-entry paths), {} of them left open ({} findings staged)",
-        s.verdicts,
-        s.sites_answered,
-        s.guards.len(),
-        unplaced,
-        staged
+        "lifetime review: {} verdicts for {} sites, {} distinct reasons; {} sites cleared by a \
+         checked guard or evidence, {} left open ({} findings staged)",
+        s.verdicts, s.sites_answered, s.distinct_reasons, s.cleared, s.open, s.findings_staged
     )
 }
 

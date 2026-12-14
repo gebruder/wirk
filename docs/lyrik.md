@@ -297,6 +297,17 @@ open: the runner stages a finding for it in the walk's staging, unless the walk
 staged one there, and the finding goes through the gates like any other. So does
 a verdict that clears its site by a guard and does not parse.
 
+Every other clearance is checked as well. A verdict that a site holds, by
+anything but a guard, carries `evidence`: chains of citations, each starting at
+a line of the site's function and going on, through the functions it calls, to
+the code that makes the site hold (the matching release, the transfer of
+ownership, the reference-count step, the allocation whose lifetime covers the
+holder). The runner checks each quote against its line and each chain against
+the code, and at least one cited line must name something the site's own line
+names. Two sites may give the same reason only if each cites its own evidence. A
+site with no verdict, one that does not hold, or a clearance that does not check
+is left open, and a finding is staged for it as for an unplaced guard.
+
 At a call through a function pointer the runner lists the paths itself. It reads
 every C file of the target into a call graph: each function and the calls its
 lines make by name (not through a function pointer or a macro), a callee
@@ -1896,9 +1907,11 @@ change them:
   `reentry_paths_unlisted`), `sites_not_given`, `sites_unreviewed` (`file`,
   `line`, `kind`, `function` of each site found and not given) and `verdicts`:
   `verdicts`,
-  `sites_answered`, `verdicts_unreadable`, `verdicts_off_site` and `guards`,
-  each with `file`, `line`, `guard`, `placed`, `unplaced` (why not),
-  `paths_listed`, `paths_uncleared` and `finding_staged`. See lifetime review under
+  `sites_answered`, `verdicts_unreadable`, `verdicts_off_site`,
+  `distinct_reasons`, `cleared`, `open`, `findings_staged` and `checks`, one per
+  site given, each with `file`, `line`, `basis` (`guard`, `evidence`,
+  `no_verdict`, `not_holding`, `unreadable`), `guard`, `cleared`,
+  `open_because`, `paths_listed`, `paths_uncleared` and `finding_staged`. See lifetime review under
   [the run config](#the-run-config-configjson).
 - `scope_coverage`, a top-level array present when the run is scoped to files,
   one entry per scoped file: `file`, `lines`, `lines_read_by_any_walk`,

@@ -38,7 +38,9 @@ tagged.
   that stops it; otherwise the runner stages a finding for the site. At a
   callback the paths come from the runner, from a call graph of the target's C
   files: one from each entry point to each release of what the site still
-  holds, every one of which the guard must stop. Its
+  holds, every one of which the guard must stop. Every other clearance cites
+  evidence from the site's function that the runner checks; a site with no
+  verdict, or a clearance that does not check, is left open. Its
   findings go through the same gates; `findings.json` carries `lifetime_review`
   ([lyrik.md](docs/lyrik.md#the-run-config-configjson), `lyrik_lifetime_review.rs`).
 - A Lyrik run scoped to files (`scope.include` entries that name files) tracks
