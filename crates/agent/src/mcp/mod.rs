@@ -13,4 +13,4 @@
 
 mod proxy_client;
 
-pub use proxy_client::McpProxyClient;
+pub use proxy_client::{McpCall, McpProxyClient};

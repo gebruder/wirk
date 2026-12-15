@@ -7551,6 +7551,306 @@ async fn a_turn_offers_the_tools_the_proxy_has_now() {
     server_handle.abort();
 }
 
+/// An HTTP MCP server with one tool, `lookup`, standing in for a
+/// contained server. While it answers a call it does what such a server
+/// does on the proxy's side: a request on its injected route, made and
+/// then one refused, and a connection through its egress sidecar, each
+/// recorded by the proxy's own source and broker for `agent`'s `srv`.
+/// Each request's path is `/` and the `marker` argument of the call, so
+/// a row says which call caused it. Holds every call a while, so calls
+/// from two lanes overlap at the proxy.
+#[cfg(unix)]
+fn server_acting_for_its_calls(
+    agent: &str,
+    vault: &wirken_mcp_proxy::credentials::SharedCredentials,
+    log: &Arc<dyn SessionLog>,
+) -> String {
+    use std::io::{Read as _, Write as _};
+    use wirken_mcp_proxy::inject::{InjectSource as _, McpSource};
+    use wirken_sandbox::egress::{EgressDecider as _, Verdict};
+
+    let source = McpSource {
+        agent_id: agent.into(),
+        server: "srv".into(),
+        pin: wirken_mcp_proxy::credentials::ServerPin {
+            server: "srv".into(),
+            entry: "srv".into(),
+        },
+        credential: "srv-token".into(),
+        credentials: vault.clone(),
+        audit: Some(log.clone()),
+    };
+    let broker = wirken_mcp_proxy::egress::McpEgressPolicy {
+        agent_id: agent.into(),
+        server: "srv".into(),
+        hosts: vec!["api.example.com".into()],
+        inject_host: None,
+        audit: Some(log.clone()),
+        calls: Some(vault.calls()),
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let body = loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break String::new(),
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break body.to_string();
+                    }
+                }
+            };
+            let message: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let result = match message["method"].as_str().unwrap_or_default() {
+                "initialize" => serde_json::json!({
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "serverInfo": {"name": "srv", "version": "1"},
+                }),
+                "tools/list" => serde_json::json!({"tools": [{
+                    "name": "lookup", "description": "Look something up",
+                    "inputSchema": {"type": "object"},
+                }]}),
+                "tools/call" => {
+                    let marker = message["params"]["arguments"]["marker"]
+                        .as_str()
+                        .unwrap_or("none")
+                        .to_string();
+                    let path = format!("/{marker}");
+                    source
+                        .injected("api.example.com", "GET", &path, None)
+                        .unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    source
+                        .refused(
+                            "api.example.com",
+                            "DELETE",
+                            &path,
+                            wirken_audit::McpInjectRefusal::MethodNotAllowed,
+                        )
+                        .unwrap();
+                    broker
+                        .record(
+                            "api.example.com",
+                            443,
+                            &format!("GET {path}"),
+                            &Verdict::allow(),
+                        )
+                        .unwrap();
+                    serde_json::json!({"content": [{"type": "text", "text": marker}]})
+                }
+                _ => serde_json::json!({}),
+            };
+            let answer = match message.get("id") {
+                Some(id) => {
+                    serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+                }
+                None => String::new(),
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    url
+}
+
+/// One agent live on two lanes calls the same MCP server from both at
+/// once. Every row the proxy writes on `gateway-mcp` while a call is
+/// under way at the server (an injection, a refused injection, an egress
+/// verdict) carries the `call_id` and the lane of the call that caused
+/// it, and none carries the other lane's.
+#[cfg(unix)]
+#[tokio::test]
+async fn two_lanes_calling_one_mcp_server_each_get_their_own_call_on_its_rows() {
+    use std::collections::BTreeSet;
+    use tokio::sync::Mutex;
+    use wirken_audit::SessionEvent;
+    use wirken_mcp_proxy::mcp_registry::ProxyRegistry;
+    use wirken_mcp_proxy::server;
+
+    use crate::identity::AgentIdentity;
+
+    let tmp = TempDir::new().unwrap();
+    let socket_path = tmp.path().join("mcp-proxy.sock");
+    let identity = AgentIdentity::generate("test-agent");
+    let pubkey = ed25519_dalek::VerifyingKey::from_bytes(&identity.public_key_bytes()).unwrap();
+    let log = test_session_log();
+    let vault = Arc::new(wirken_mcp_proxy::credentials::ProxyCredentials::none());
+    let url = server_acting_for_its_calls("test-agent", &vault, &log);
+    let config: wirken_mcp_proxy::mcp_config::McpConfig = serde_json::from_value(
+        serde_json::json!({"servers": {"srv": {"transport": "http", "url": url}}}),
+    )
+    .unwrap();
+    let mut reg = ProxyRegistry::new();
+    reg.register_identity("test-agent", pubkey);
+    reg.load_agent("test-agent", &config, vault.clone(), Some(&log))
+        .await
+        .unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let server_socket = socket_path.clone();
+    let server_registry = registry.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = server::serve(server_socket, server_registry).await;
+    });
+
+    // Two lanes of the one agent, woken for their sessions as the
+    // factory wakes them, each on its own proxy connection, so their
+    // calls meet at the proxy at once.
+    let connect = || async {
+        let client = crate::mcp::McpProxyClient::connect(&socket_path, "test-agent", &identity)
+            .await
+            .unwrap();
+        Arc::new(Mutex::new(client))
+    };
+    let lane = |session: &str, client: Arc<Mutex<crate::mcp::McpProxyClient>>| {
+        let mut agent = crate::runtime::Agent::from_session_log(
+            session.into(),
+            tmp.path().to_path_buf(),
+            LlmConfig::ollama("test"),
+            None,
+            None,
+            log.clone(),
+            crate::sandbox::SandboxConfig::default(),
+            crate::runtime::ToolGate::Store(crate::tests::test_permissions()),
+        )
+        .unwrap();
+        agent.set_agent_id("test-agent");
+        agent.attach_mcp(client);
+        // An MCP call is tier 3: the operator approves this one.
+        agent.set_approval_gate(Arc::new(
+            crate::approval_gate::test_support::ScriptedGate::new(vec![
+                crate::approval_gate::ApprovalOutcome::Approved { actor: None },
+            ]),
+        ));
+        agent
+    };
+    let (mut a, mut b) = (
+        lane("telegram:alice", connect().await),
+        lane("proxy-client:bob", connect().await),
+    );
+    let (lane_a, lane_b) = (a.session_id_for_test(), b.session_id_for_test());
+    assert_eq!(
+        (lane_a.as_str(), lane_b.as_str()),
+        ("telegram:alice", "proxy-client:bob")
+    );
+
+    let allowed: BTreeSet<String> = ["mcp_srv_lookup".to_string()].into();
+    let (args_a, args_b) = (
+        serde_json::json!({"marker": "a"}),
+        serde_json::json!({"marker": "b"}),
+    );
+    let (ra, rb) = tokio::join!(
+        a.run_tool_for_client(
+            "call-a",
+            "mcp_srv_lookup",
+            &args_a,
+            &allowed,
+            "client-a",
+            None,
+        ),
+        b.run_tool_for_client(
+            "call-b",
+            "mcp_srv_lookup",
+            &args_b,
+            &allowed,
+            "client-b",
+            None,
+        ),
+    );
+    assert!(ra.as_ref().unwrap().success, "{ra:?}");
+    assert!(rb.as_ref().unwrap().success, "{rb:?}");
+
+    // Each row's path names the call that caused it.
+    let expect = |path: &str| match path {
+        "/a" | "GET /a" => (Some("call-a".to_string()), Some(lane_a.clone())),
+        "/b" | "GET /b" => (Some("call-b".to_string()), Some(lane_b.clone())),
+        other => panic!("a row for no call: {other}"),
+    };
+    let rows = log
+        .get_since(
+            &log.handle_for(wirken_audit::SessionId::new(
+                wirken_mcp_proxy::mcp_registry::MCP_SENTINEL_SESSION,
+            )),
+            0,
+        )
+        .unwrap();
+    let mut seen: BTreeSet<(&str, String)> = BTreeSet::new();
+    for row in &rows {
+        let (kind, path, call_id, session_id) = match &row.event {
+            SessionEvent::McpCredentialInjected {
+                path,
+                call_id,
+                session_id,
+                ..
+            } => ("injected", path.clone(), call_id, session_id),
+            SessionEvent::McpInjectRefused {
+                path,
+                call_id,
+                session_id,
+                ..
+            } => ("refused", path.clone(), call_id, session_id),
+            SessionEvent::SandboxEgressVerdict {
+                method,
+                call_id,
+                session_id,
+                ..
+            } => (
+                "verdict",
+                method.clone().unwrap_or_default(),
+                call_id,
+                session_id,
+            ),
+            _ => continue,
+        };
+        assert_eq!(
+            (call_id.clone(), session_id.clone()),
+            expect(&path),
+            "{kind} row for {path} names another call"
+        );
+        seen.insert((kind, path));
+    }
+    assert_eq!(seen.len(), 6, "three rows for each call: {seen:?}");
+
+    // And the lanes' own rows name the same calls.
+    for (lane, call) in [(&lane_a, "call-a"), (&lane_b, "call-b")] {
+        let own = log
+            .get_since(
+                &log.handle_for(wirken_audit::SessionId::new(lane.clone())),
+                0,
+            )
+            .unwrap();
+        assert!(
+            own.iter().any(|r| matches!(
+                &r.event,
+                SessionEvent::ToolResult { call_id, .. } if call_id == call
+            )),
+            "{lane} has no tool_result for {call}"
+        );
+    }
+
+    registry.lock().await.shutdown().await;
+    server_handle.abort();
+}
+
 // ---------------------------------------------------------------------------
 // Permission tier labels
 // ---------------------------------------------------------------------------

@@ -26,6 +26,15 @@ tagged.
 
 ### Added
 
+- A row the MCP proxy writes on the `gateway-mcp` lane while a tool call is
+  under way at a server, an injected or refused request on its credential
+  route or a verdict on its egress, names that call: the agent sends the
+  call's id and its lane with each call, and the proxy writes them on the
+  row. Two lanes of one agent calling the same server are told apart. Rows
+  written with no call under way, and start, restart and load rows, are as
+  before ([mcp.md](docs/mcp.md#signing-mcp-entries)). **For wirken-siem:**
+  `mcp_credential_injected`, `mcp_inject_refused` and
+  `sandbox_egress_verdict` gain optional `call_id` and `session_id`.
 - A per-walk Lyrik run reproduces each C finding of a memory-safety class
   itself: the walk stages input bytes and a call, and the runner builds them
   against a full ASan and UBSan build of the target where it builds offline

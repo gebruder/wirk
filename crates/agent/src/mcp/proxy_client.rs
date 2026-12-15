@@ -40,6 +40,14 @@ const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximum time to wait for one RPC reply.
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Which of the agent's tool calls a proxy request is made for: the
+/// call's id and the session it came from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpCall {
+    pub call_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
 /// Connection to the out-of-process MCP proxy, scoped to one agent.
 pub struct McpProxyClient {
     agent_id: String,
@@ -200,16 +208,20 @@ impl McpProxyClient {
 
     /// Execute a tool by its prefixed name (`mcp_{server}_{tool}`).
     pub async fn execute(&mut self, name: &str, arguments: &str) -> Result<ToolResult, AgentError> {
-        self.execute_as(name, arguments, None).await
+        self.execute_as(name, arguments, None, &McpCall::default())
+            .await
     }
 
     /// [`Self::execute`] with a token exchanged for the person behind a
-    /// proxy client's call, sent on this one request.
+    /// proxy client's call, sent on this one request, and the call's
+    /// id and session, which the proxy writes on the rows it records
+    /// for the call.
     pub async fn execute_as(
         &mut self,
         name: &str,
         arguments: &str,
         exchanged: Option<&wirken_mcp_proxy::wire::ExchangedToken>,
+        call: &McpCall,
     ) -> Result<ToolResult, AgentError> {
         let id = self.next_request_id();
         let req = Request::CallTool {
@@ -217,8 +229,8 @@ impl McpProxyClient {
             name: name.to_string(),
             arguments: arguments.to_string(),
             exchanged: exchanged.cloned(),
-            call_id: None,
-            session_id: None,
+            call_id: call.call_id.clone(),
+            session_id: call.session_id.clone(),
         };
         let resp = self.rpc(req).await?;
         match resp {

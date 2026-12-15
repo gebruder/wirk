@@ -479,6 +479,9 @@ pub struct Agent {
     /// way in [`Self::run_tool_for_client`], sent on that call's MCP
     /// request and on no other. `None` between such calls.
     client_exchanged: Option<wirken_mcp_proxy::wire::ExchangedToken>,
+    /// The id of the tool call being run, while it runs: an MCP call
+    /// hands it to the proxy with the session's id.
+    tool_call_in_flight: Option<String>,
     /// Effective per-skill permissions for this agent, computed at
     /// `attach_skills` time as the union of every loaded skill's
     /// declared `permissions:` block. `EffectiveProfile::Legacy` when
@@ -929,6 +932,7 @@ impl Agent {
             budget_uncounted_alerted: Default::default(),
             restrict_tools: None,
             client_exchanged: None,
+            tool_call_in_flight: None,
             effective_permissions: crate::skill_perms::PhasedEffective::default(),
             interceptors: vec![Arc::new(crate::slash::SlashInterceptor)],
             tool_validation_failures: HashMap::new(),
@@ -1054,6 +1058,7 @@ impl Agent {
             budget_uncounted_alerted: Default::default(),
             restrict_tools: None,
             client_exchanged: None,
+            tool_call_in_flight: None,
             effective_permissions: crate::skill_perms::PhasedEffective::default(),
             interceptors: vec![Arc::new(crate::slash::SlashInterceptor)],
             tool_validation_failures: HashMap::new(),
@@ -3532,6 +3537,12 @@ impl Agent {
         &self.session_log
     }
 
+    /// This agent's session id: the lane its rows are written on.
+    #[cfg(all(test, unix))]
+    pub(crate) fn session_id_for_test(&self) -> String {
+        self.session_handle.id().to_string()
+    }
+
     /// The conversation, to put content in it past every check.
     #[cfg(test)]
     pub(crate) fn conversation_mut_for_test(&mut self) -> &mut Conversation {
@@ -5222,10 +5233,16 @@ impl Agent {
             }
 
             let exchanged = self.client_exchanged.take();
+            // The call's id and this lane, for the rows the proxy writes
+            // while the call is under way at the server.
+            let call = crate::mcp::McpCall {
+                call_id: self.tool_call_in_flight.clone(),
+                session_id: Some(self.session_handle.id().to_string()),
+            };
             let mut result = mcp
                 .lock()
                 .await
-                .execute_as(name, arguments, exchanged.as_ref())
+                .execute_as(name, arguments, exchanged.as_ref(), &call)
                 .await;
             if let (Some(token), Ok(r)) = (&exchanged, &mut result) {
                 withhold_exchanged_token(name, token, r);
@@ -5359,7 +5376,9 @@ impl Agent {
     ) -> Result<crate::tool::ToolResult, AgentError> {
         let denied_before = denials.len();
         let _running = crate::activity::tool(self.agent_id.as_deref(), &call.name, &call.arguments);
+        let outer = self.tool_call_in_flight.replace(call.id.clone());
         let result = self.execute_and_record_tool_inner(call, denials).await;
+        self.tool_call_in_flight = outer;
         self.last_turn_denials
             .extend(denials[denied_before..].iter().cloned());
         result
