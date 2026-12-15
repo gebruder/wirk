@@ -1871,6 +1871,9 @@ fn read_drivers(walk_dir: &Path) -> HashMap<String, Result<Driver, String>> {
     drivers
 }
 
+/// Why a finding or site that has no driver is not reproduced.
+pub const NO_DRIVER: &str = "the walk staged no driver for it";
+
 /// What a lifetime site's driver names it by: `site::<file>:<line>`.
 pub fn site_id(file: &str, line: usize) -> String {
     format!("{SITE_PREFIX}{file}:{line}")
@@ -2573,7 +2576,7 @@ pub async fn run(
                 let why = case
                     .driver_error
                     .clone()
-                    .unwrap_or_else(|| "the walk staged no driver for it".into());
+                    .unwrap_or_else(|| NO_DRIVER.into());
                 out.push(ex.not_reproduced(why));
                 continue;
             }

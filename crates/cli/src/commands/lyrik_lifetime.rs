@@ -3093,6 +3093,9 @@ pub mod unreviewed {
     pub const CHECK_FAILED: &str = "check_failed";
     /// The verdict did not parse.
     pub const UNREADABLE: &str = "unreadable_verdict";
+    /// The clearance did not check, and the review staged no driver to
+    /// run for it after it was asked twice.
+    pub const NO_DRIVER: &str = "no_driver";
 }
 
 /// What the runner made of one site the walk was given.
@@ -3672,13 +3675,28 @@ pub fn check_failed_sites(settled: &Settled) -> Vec<(String, usize)> {
 }
 
 /// What the executed reproduction showed of a site whose clearance did
-/// not check: a report of a kind that fits makes it a finding; anything
-/// else leaves it unreviewed. Either way its detail says what ran.
+/// not check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Execution {
+    /// A report of a kind that fits landed on the site's path.
+    Reproduced,
+    /// The review's driver ran, or could not be built or run, with no
+    /// report that counts.
+    NotReproduced,
+    /// The review staged no driver for it, after the second ask.
+    NoDriver,
+}
+
+/// Apply what the executed reproduction showed of a site whose
+/// clearance did not check: a report that fits makes it a finding; no
+/// driver leaves it unreviewed with reason `no_driver`; anything else
+/// leaves it unreviewed as `check_failed`. Either way its detail says
+/// what ran.
 pub fn apply_execution(
     settled: &mut Settled,
     file: &str,
     line: usize,
-    reproduced: bool,
+    outcome: Execution,
     detail: String,
 ) {
     let Some(c) = settled
@@ -3689,13 +3707,20 @@ pub fn apply_execution(
         return;
     };
     c.detail.push(detail);
-    if !reproduced {
-        return;
-    }
-    c.state = SiteState::Finding;
-    c.reason = None;
-    settled.findings += 1;
-    settled.unreviewed = settled.unreviewed.saturating_sub(1);
+    let to = match outcome {
+        Execution::NotReproduced => return,
+        Execution::NoDriver => {
+            c.reason = Some(unreviewed::NO_DRIVER);
+            Some(unreviewed::NO_DRIVER)
+        }
+        Execution::Reproduced => {
+            c.state = SiteState::Finding;
+            c.reason = None;
+            settled.findings += 1;
+            settled.unreviewed = settled.unreviewed.saturating_sub(1);
+            None
+        }
+    };
     if let Some(n) = settled
         .unreviewed_by_reason
         .get_mut(unreviewed::CHECK_FAILED)
@@ -3706,6 +3731,9 @@ pub fn apply_execution(
                 .unreviewed_by_reason
                 .remove(unreviewed::CHECK_FAILED);
         }
+    }
+    if let Some(reason) = to {
+        *settled.unreviewed_by_reason.entry(reason).or_default() += 1;
     }
 }
 
@@ -5032,17 +5060,23 @@ static void req_free(struct req *x) { release(x); }
             &mut settled,
             "lib/multi_ev.c",
             285,
-            true,
+            Execution::Reproduced,
             "reproduced".into(),
         );
         apply_execution(
             &mut settled,
             "lib/multi_ev.c",
             214,
-            false,
+            Execution::NotReproduced,
             "not reproduced: why".into(),
         );
-        apply_execution(&mut settled, "lib/multi_ev.c", 300, true, "never".into());
+        apply_execution(
+            &mut settled,
+            "lib/multi_ev.c",
+            300,
+            Execution::Reproduced,
+            "never".into(),
+        );
         assert_eq!(settled.checks[1].state, SiteState::Finding);
         assert_eq!(settled.checks[1].reason, None);
         assert_eq!(settled.checks[0].state, SiteState::Unreviewed);
@@ -5065,5 +5099,45 @@ static void req_free(struct req *x) { release(x); }
             &[],
         );
         assert!(p.contains("driver `site::lib/multi_ev.c:285`"), "{p}");
+    }
+
+    /// A site whose clearance did not check and that still has no driver
+    /// after the second ask is unreviewed as `no_driver`, not asked again.
+    #[test]
+    fn a_failed_site_with_no_driver_is_unreviewed_as_no_driver() {
+        let mut settled = Settled {
+            unreviewed: 1,
+            unreviewed_by_reason: [(unreviewed::CHECK_FAILED, 1)].into_iter().collect(),
+            checks: vec![SiteCheck {
+                file: "lib/buffers.c".into(),
+                line: 182,
+                kind: SiteKind::HeldAcrossCall,
+                function: Some("f".into()),
+                state: SiteState::Unreviewed,
+                reason: Some(unreviewed::CHECK_FAILED),
+                basis: Some("guard"),
+                detail: Vec::new(),
+            }],
+            ..Settled::default()
+        };
+        apply_execution(
+            &mut settled,
+            "lib/buffers.c",
+            182,
+            Execution::NoDriver,
+            "no driver".into(),
+        );
+        let c = &settled.checks[0];
+        assert_eq!(
+            (c.state, c.reason),
+            (SiteState::Unreviewed, Some(unreviewed::NO_DRIVER))
+        );
+        assert_eq!(settled.unreviewed, 1);
+        assert_eq!(
+            settled.unreviewed_by_reason,
+            [(unreviewed::NO_DRIVER, 1)].into_iter().collect()
+        );
+        // It is no longer a failed check, so it is not sent again.
+        assert!(check_failed_sites(&settled).is_empty());
     }
 }

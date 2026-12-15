@@ -2576,6 +2576,15 @@ async fn dispatch_via_agent_runtime(
             .filter(|e| e.stable_id.starts_with(super::lyrik_cexec::SITE_PREFIX))
         {
             let (file, line, reproduced) = (e.file.clone(), e.line, e.reproduced());
+            // A site still without a driver after the second ask is not
+            // asked a third time.
+            let outcome = if reproduced {
+                super::lyrik_lifetime::Execution::Reproduced
+            } else if e.reason.as_deref() == Some(super::lyrik_cexec::NO_DRIVER) {
+                super::lyrik_lifetime::Execution::NoDriver
+            } else {
+                super::lyrik_lifetime::Execution::NotReproduced
+            };
             let detail = super::lyrik_cexec::summary_line(e);
             if reproduced {
                 super::lyrik_cexec::stage_site_finding(target, &run_dir, e)
@@ -2583,7 +2592,7 @@ async fn dispatch_via_agent_runtime(
                 staged_from_sites = true;
             }
             if let Some(settled) = lifetime_settled.as_mut() {
-                super::lyrik_lifetime::apply_execution(settled, &file, line, reproduced, detail);
+                super::lyrik_lifetime::apply_execution(settled, &file, line, outcome, detail);
             }
         }
         if staged_from_sites {

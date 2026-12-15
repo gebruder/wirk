@@ -39,7 +39,8 @@ tagged.
   ([lyrik.md](docs/lyrik.md#executed-reproductions-for-c-memory-safety-findings)).
 - A Lyrik lifetime site whose clearance the runner's check disproved is run
   with the review's driver for it: a fitting sanitizer report on its path makes
-  it a finding with executed evidence; without one it stays unreviewed
+  it a finding with executed evidence; without one it stays unreviewed, as
+  `no_driver` where the review gave no driver after a second ask
   ([lyrik.md](docs/lyrik.md#the-run-config-configjson)).
 - A per-walk Lyrik run whose scoped files include C source gets a
   `lifetime-review` walk the runner writes: each callback, release,

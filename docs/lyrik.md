@@ -330,7 +330,8 @@ check settles it, with the reason: `no_verdict`, `not_sent` (its batch was never
 sent), `cannot_follow_call` (a cited link that does not hold goes through a call
 through a pointer, or through a name one of the target's macros builds by token
 pasting that the preprocessor did not resolve), `too_many_reentry_paths`,
-`check_failed` (the clearance did not check) or `unreadable_verdict`. The runner
+`check_failed` (the clearance did not check), `no_driver` (it did not, and
+the review gave no driver to run for it) or `unreadable_verdict`. The runner
 stages no finding of its own.
 
 Before a site is settled, the walk is asked again. After its batches, the runner
@@ -352,7 +353,9 @@ settled goes, with that driver, to the
 held to a use after free or a double free. A report that lands on the site's
 path makes it a finding of the review, staged by the runner with the executed
 evidence (`observed`); anything else leaves it unreviewed, its `detail`
-recording what ran. A site unreviewed for any other reason is not sent. Unreviewed sites are listed in `findings.json`
+recording what ran. A site the review still gave no driver after the second
+ask is unreviewed with reason `no_driver`, and is not asked again. A site
+unreviewed for any other reason is not sent. Unreviewed sites are listed in `findings.json`
 under `unreviewed_sites`, never among the findings, and the run's summary line
 counts them by reason.
 
