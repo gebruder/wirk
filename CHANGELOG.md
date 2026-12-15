@@ -10,6 +10,14 @@ tagged.
 
 ## [Unreleased]
 
+### Fixed
+
+- A Lyrik reproduction whose command sets `LYRIK_REACHED` itself, or whose
+  harness prints the variable's name, is recorded under that reason, not as a
+  harness that never reached its assertion. `exec` refuses a command that sets
+  the variable, and says why, so the walk can run it again
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
+
 ## [3.6.8] - 2026-12-15
 
 ### Operator notes

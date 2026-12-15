@@ -17374,6 +17374,66 @@ async fn an_exec_row_records_whether_the_command_printed_its_reach_value() {
     assert_eq!(first.trim().len(), 33, "{first}");
 }
 
+/// A command that sets `LYRIK_REACHED` itself would print a value of its
+/// own, never the runner's: such a command is told so and not run.
+/// Reading the variable, in any spelling, is not setting it.
+#[tokio::test]
+async fn a_command_that_sets_its_own_reach_value_is_refused() {
+    use crate::sandbox::{SandboxConfig, SandboxMode, sets_reach};
+    use crate::tool::{ToolConfig, ToolRegistry};
+
+    for setting in [
+        "LYRIK_REACHED=reached python3 h.py",
+        "cd /w && LYRIK_REACHED=x sh h.sh",
+        "export LYRIK_REACHED=1; sh h.sh",
+        "env LYRIK_REACHED=x ./h",
+        "unset LYRIK_REACHED; sh h.sh",
+        r#"python3 -c 'import os; os.environ["LYRIK_REACHED"] = "x"'"#,
+        r#"python3 -c "import os; os.environ['LYRIK_REACHED']='x'""#,
+        r#"perl -e 'setenv("LYRIK_REACHED", "x")'"#,
+        r#"perl -e 'putenv("LYRIK_REACHED=x")'"#,
+    ] {
+        assert!(sets_reach(setting), "{setting}");
+    }
+    for reading in [
+        r#"echo "$LYRIK_REACHED"; exit 1"#,
+        r#"echo "${LYRIK_REACHED}""#,
+        r#"echo "${LYRIK_REACHED:=x}""#,
+        r#"python3 -c 'import os; print(os.environ["LYRIK_REACHED"], flush=True)'"#,
+        r#"test "$LYRIK_REACHED" == x"#,
+        "MY_LYRIK_REACHED=1 sh h.sh",
+        "LYRIK_REACHED_AT=1 sh h.sh",
+        "echo LYRIK_REACHED",
+    ] {
+        assert!(!sets_reach(reading), "{reading}");
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tools = ToolRegistry::new(
+        tmp.path().to_path_buf(),
+        ToolConfig {
+            sandbox: SandboxConfig {
+                mode: SandboxMode::Off,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("registry");
+    let marker = tmp.path().join("ran");
+    let args = serde_json::json!({
+        "command": format!("LYRIK_REACHED=x touch {}", marker.display())
+    })
+    .to_string();
+    let err = tools.execute("exec", &args).await.expect_err("refused");
+    let text = err.to_string();
+    assert!(
+        text.contains("sets LYRIK_REACHED itself") && text.contains("echo \"$LYRIK_REACHED\""),
+        "{text}"
+    );
+    assert!(!marker.exists(), "a refused command does not run");
+}
+
 // --- Text arriving beside tool calls, one fixture per parse site ---
 //
 // Providers put the model's own sentence in the same message as its

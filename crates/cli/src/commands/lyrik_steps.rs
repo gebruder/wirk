@@ -309,6 +309,11 @@ impl ExecutedCommands {
             return Shown::NotRun {
                 why: if made.is_empty() {
                     "no `exec` call of the command is on the chain for this step".to_string()
+                } else if wirken_agent::sandbox::sets_reach(command) {
+                    format!(
+                        "every `exec` call of the command was refused: it sets {} itself",
+                        super::lyrik_fix_arms::REACHED
+                    )
                 } else {
                     "every `exec` call of the command was refused".to_string()
                 },
@@ -326,7 +331,7 @@ impl ExecutedCommands {
                 Shown::Reached { output }
             } else {
                 Shown::Inconclusive {
-                    why: no_marker(),
+                    why: no_marker(command, &output),
                     output,
                 }
             };
@@ -340,7 +345,7 @@ impl ExecutedCommands {
         }
         if !first.reached {
             return Shown::Inconclusive {
-                why: no_marker(),
+                why: no_marker(command, &output),
                 output,
             };
         }
@@ -352,8 +357,12 @@ impl ExecutedCommands {
     }
 }
 
-fn no_marker() -> String {
-    super::lyrik_fix_arms::no_reach_line()
+/// Why a run of `command` that printed no reach value says nothing:
+/// the command's own words and output tell a command that set the
+/// variable, or a harness that printed its name, from one that never
+/// reached its assertion.
+fn no_marker(command: &str, output: &str) -> String {
+    super::lyrik_fix_arms::no_reach_why(Some(command), output)
 }
 
 /// The simple commands of a shell line, in order: the line split on
@@ -709,6 +718,58 @@ mod tests {
         ] {
             assert_eq!(shown(vec![crashed(), kept, reached()]), "inconclusive");
         }
+    }
+
+    /// A run that printed no reach value says why in its own terms: a
+    /// command that set the variable itself printed a value of its own,
+    /// a harness that printed the variable's name printed no value, and
+    /// only the rest never reached the line. A command that sets it is
+    /// refused at `exec`, and that is the reason it did not run.
+    #[test]
+    fn a_missing_reach_value_is_recorded_under_its_own_reason() {
+        let row = |v: serde_json::Value| -> wirken_audit::SessionEvent {
+            serde_json::from_value(v).unwrap()
+        };
+        let call = |command: &str, output: &str, ran: bool| {
+            let mut result = serde_json::json!({
+                "kind": "tool_result", "call_id": "c1", "tool_name": "exec",
+                "output": output, "success": false,
+            });
+            if ran {
+                result["sandbox"] = serde_json::json!({"mode": "gvisor", "runtime": "gvisor",
+                    "container_id": "c0", "reached": false});
+            }
+            ExecutedCommands::from_rows(vec![
+                row(serde_json::json!({
+                    "kind": "assistant_tool_calls", "step": "fuzz-walk",
+                    "calls": [{"id": "c1", "name": "exec", "arguments":
+                        serde_json::json!({"command": command}).to_string()}],
+                })),
+                row(result),
+            ])
+            .shown(command, By::Walk(Some("fuzz-walk")))
+        };
+        let why = |s: Shown| match s {
+            Shown::Inconclusive { why, .. } | Shown::NotRun { why } => why,
+            other => panic!("{other:?}"),
+        };
+
+        let set = "LYRIK_REACHED=reached python3 h.py";
+        let w = why(call(set, "reached\nboom\n", true));
+        assert!(w.contains("sets LYRIK_REACHED itself"), "{w}");
+        assert!(!w.contains("did not reach"), "{w}");
+
+        let w = why(call("python3 h.py", "LYRIK_REACHED\nboom\n", true));
+        assert!(w.contains("printed the name LYRIK_REACHED"), "{w}");
+
+        let w = why(call("python3 h.py", "Traceback\n", true));
+        assert!(w.contains("did not reach its assertion"), "{w}");
+
+        let w = why(call(set, "exec refused", false));
+        assert!(
+            w.contains("refused") && w.contains("sets LYRIK_REACHED itself"),
+            "{w}"
+        );
     }
 
     /// A command is the same command however its words were quoted,

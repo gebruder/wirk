@@ -211,10 +211,13 @@ pub fn poc(run: &Run) -> Poc {
         Run::TimedOut => Poc::Inconclusive("timed out".into()),
         Run::Disagree => Poc::Inconclusive("its runs disagree".into()),
         Run::Done {
-            success, reached, ..
+            success,
+            reached,
+            output,
+            ..
         } => {
             if !reached {
-                Poc::Inconclusive(no_reach_line())
+                Poc::Inconclusive(no_reach_why(None, output))
             } else if *success {
                 Poc::NotShown
             } else {
@@ -225,11 +228,36 @@ pub fn poc(run: &Run) -> Poc {
 }
 
 /// Why a run that did not print its reach value is inconclusive.
-pub(super) fn no_reach_line() -> String {
+fn no_reach_line() -> String {
     format!(
         "it did not print its {REACHED} value on a line of its own: the harness did not \
          reach its assertion"
     )
+}
+
+/// Whether `output` has the variable's name on a line of its own, where
+/// a harness that follows the contract prints its value.
+pub(super) fn prints_reach_name(output: &str) -> bool {
+    output.lines().any(|l| {
+        let l = l.trim();
+        l == REACHED || l.strip_prefix('$') == Some(REACHED) || l == format!("${{{REACHED}}}")
+    })
+}
+
+/// Why a run of `command` that printed no reach value is inconclusive:
+/// the command set the variable itself, or the harness printed its name
+/// and not its value, or the harness did not reach its assertion.
+pub(super) fn no_reach_why(command: Option<&str>, output: &str) -> String {
+    if command.is_some_and(wirken_agent::sandbox::sets_reach) {
+        format!(
+            "the command sets {REACHED} itself, so what its harness printed is the command's \
+             own value and not the runner's"
+        )
+    } else if prints_reach_name(output) {
+        format!("it printed the name {REACHED} on a line of its own, not the runner's value in it")
+    } else {
+        no_reach_line()
+    }
 }
 
 fn seq_of(run: &Run) -> Option<usize> {

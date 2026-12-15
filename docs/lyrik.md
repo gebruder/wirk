@@ -1247,10 +1247,16 @@ fresh value, and its result row records `reached` when stdout carried it on a
 line of its own; the line is taken out of the recorded output. The code under
 test cannot print a value it was never shown, and no file in the tree can hold
 one, so the row, not the output, says the harness reached its assertion. A run
-that did not print it never reached its assertion (a failed build, a missing
-dependency) and is `inconclusive`, whatever it exited with. Code under test
-that reads its own process environment can still see the value. The staged walk
-wrapper tells every walk to write reproductions this way.
+that did not print it is `inconclusive`, whatever it exited with, under the
+reason that holds: the command set `LYRIK_REACHED` itself, so what it printed
+was its own value; or the harness printed the variable's name and not its
+value; or it never reached its assertion (a failed build, a missing
+dependency). A command that sets the variable, by a shell assignment,
+`export`, `env`, `unset`, or `os.environ`, `setenv` or `putenv` in inline
+code, is refused at `exec` with that reason before it runs, so the walk can run
+it again as the contract asks. Code under test that reads its own process
+environment can still see the value. The staged walk wrapper tells every walk
+to write reproductions this way.
 
 **Copies and build reuse.** A fix is checked in two copies of the scanned
 revision, not three. The `baseline` copy is made once per run, under

@@ -1163,7 +1163,8 @@ fn reproduction_section(walk_name: &str) -> String {
          the `{reached}` environment variable (`echo \"${reached}\"`, \
          `print(os.environ[\"{reached}\"], flush=True)`) on a line of its own on stdout, \
          flushed, immediately before its assertion, never the variable's name or a value \
-         copied from an earlier run, and that \
+         copied from an earlier run. It never sets `{reached}`: the runner gives every \
+         `exec` a fresh value in it and refuses a command that sets it. The printed \
          line reaches the command's output (a test runner that hides a passing test's output \
          needs its flag to show it). It exits non-zero when the finding holds and zero when it does \
          not. It runs from the project root and keeps every file of its own (inputs, \

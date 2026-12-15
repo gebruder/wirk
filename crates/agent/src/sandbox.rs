@@ -1900,6 +1900,47 @@ pub fn reach_value() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+/// Whether `command` sets [`REACH_ENV`] itself, so that what its harness
+/// prints is a value of the command's own and not the runner's: a shell
+/// assignment (`LYRIK_REACHED=x cmd`, `export LYRIK_REACHED=x`,
+/// `env LYRIK_REACHED=x cmd`), `unset LYRIK_REACHED`, or in inline code
+/// `os.environ["LYRIK_REACHED"] = x`, `setenv("LYRIK_REACHED", ...)` and
+/// `putenv("LYRIK_REACHED=...")`. Reading it is not setting it:
+/// `$LYRIK_REACHED`, `${LYRIK_REACHED}`, `os.environ["LYRIK_REACHED"]`.
+pub fn sets_reach(command: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(i) = command.get(from..).and_then(|s| s.find(REACH_ENV)) {
+        let at = from + i;
+        let end = at + REACH_ENV.len();
+        from = end;
+        let before = command.get(..at).unwrap_or_default();
+        let after = command.get(end..).unwrap_or_default();
+        if before.chars().next_back().is_some_and(word) || after.chars().next().is_some_and(word) {
+            continue;
+        }
+        if matches!(before.chars().next_back(), Some('$' | '{')) {
+            continue;
+        }
+        let quoted = before.trim_end_matches(['"', '\'']);
+        if quoted.ends_with("setenv(") || quoted.ends_with("putenv(") {
+            return true;
+        }
+        let head = before.trim_end();
+        if head
+            .strip_suffix("unset")
+            .is_some_and(|rest| !rest.chars().next_back().is_some_and(word))
+        {
+            return true;
+        }
+        let rest = after.trim_start_matches(['"', '\'', ']']).trim_start();
+        if rest.starts_with('=') && !rest.starts_with("==") {
+            return true;
+        }
+    }
+    false
+}
+
 /// `stdout` without the lines that are `value`, and whether there was
 /// one. The row keeps the fact and not the value, so two runs of one
 /// harness record the same output, and no reader learns a value to

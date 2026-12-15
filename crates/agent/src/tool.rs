@@ -1095,6 +1095,17 @@ impl ToolRegistry {
 
     async fn exec_command(&self, args: &serde_json::Value) -> Result<ToolResult, AgentError> {
         let command = extract_exec_command(args)?;
+        // The reach value is the runner's: a command that sets it would
+        // print a value of its own, which is never read as reached.
+        if crate::sandbox::sets_reach(&command) {
+            return Err(AgentError::Tool(format!(
+                "exec refused: the command sets {reach} itself. Every exec is given a fresh \
+                 value in {reach}, and a harness shows it reached its assertion by printing \
+                 that value (`echo \"${reach}\"`); a value the command sets is not the \
+                 runner's and is never read as reached. Run it without setting {reach}.",
+                reach = crate::sandbox::REACH_ENV
+            )));
+        }
 
         // Decided on the first call: a container under the runtime the
         // mode names, a refusal when that runtime cannot run one, or
