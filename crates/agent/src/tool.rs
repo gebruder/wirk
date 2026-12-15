@@ -1102,7 +1102,7 @@ impl ToolRegistry {
         let chosen = self.sandbox().await;
         // Files are masked by the container's mounts, which only a
         // container has.
-        if !self.sandbox_config.masked_file_names.is_empty()
+        if (!self.sandbox_config.masked_file_names.is_empty() || self.sandbox_config.hide_git)
             && !matches!(chosen, ExecSandbox::Container(_))
         {
             return Err(AgentError::Sandbox(format!(

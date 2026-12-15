@@ -334,6 +334,12 @@ pub struct SandboxConfig {
     /// nothing. Set, only a container can run the command; the host and
     /// `landlock` modes refuse it.
     pub masked_file_names: Vec<String>,
+    /// Hide every `.git` in the workspace from an `exec`: a directory
+    /// behind an empty read-only tmpfs, a `.git` file (a submodule's or
+    /// a worktree's link) behind an empty read-only file. A command then
+    /// reads nothing of the repository's objects or history. Set, only a
+    /// container can run the command.
+    pub hide_git: bool,
 }
 
 /// Default wall-clock limit on one command.
@@ -370,6 +376,7 @@ impl Default for SandboxConfig {
             instance: String::new(),
             workspace_scope: None,
             masked_file_names: Vec::new(),
+            hide_git: false,
         }
     }
 }
@@ -959,15 +966,16 @@ impl DockerSandbox {
         }
         // Found at each command, so a file made by an earlier one is
         // covered too. A mask that cannot be made refuses the command.
-        let masks = if self.config.masked_file_names.is_empty() {
+        let masks = if self.config.masked_file_names.is_empty() && !self.config.hide_git {
             Vec::new()
         } else {
-            masked_files(
+            masks_for(
                 Path::new(&workspace_str),
                 &self.config.masked_file_names,
+                self.config.hide_git,
                 self.config.workspace_scope.as_ref(),
             )
-            .and_then(|files| mask_mounts(&files))
+            .and_then(|masks| mask_mounts(&masks))
             .map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?
         };
 
@@ -1645,20 +1653,40 @@ pub fn name_matches_glob(name: &str, glob: &str) -> bool {
 /// refuses the command rather than run it with some unmasked.
 pub const MAX_MASKED_FILES: usize = 4096;
 
+/// What one command does not see of the workspace, relative to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Masks {
+    /// Covered by an empty read-only file.
+    pub files: Vec<PathBuf>,
+    /// Covered by an empty read-only tmpfs.
+    pub dirs: Vec<PathBuf>,
+}
+
 /// The files of `workspace` an exec under `globs` must not see, relative
-/// to it: every regular file whose name matches, and the file inside the
-/// workspace a symlink whose name matches resolves to. A symlink with
-/// another name that leads to a matching file reaches the mask on that
-/// file. `.git` is not walked, nor a directory `scope` masks, nor a
-/// symlinked directory.
+/// to it. See [`masks_for`].
 pub fn masked_files(
     workspace: &Path,
     globs: &[String],
     scope: Option<&WorkspaceScope>,
 ) -> Result<Vec<PathBuf>, String> {
+    masks_for(workspace, globs, false, scope).map(|m| m.files)
+}
+
+/// What an exec under `globs` and `hide_git` must not see: every regular
+/// file whose name matches, and the file inside the workspace a symlink
+/// whose name matches resolves to (a symlink with another name that
+/// leads to a matching file reaches the mask on that file); with
+/// `hide_git`, every `.git` directory and `.git` file. `.git` is not
+/// walked, nor a directory `scope` masks, nor a symlinked directory.
+pub fn masks_for(
+    workspace: &Path,
+    globs: &[String],
+    hide_git: bool,
+    scope: Option<&WorkspaceScope>,
+) -> Result<Masks, String> {
     let matches = |name: &str| globs.iter().any(|g| name_matches_glob(name, g));
     let masked_dirs: Vec<&PathBuf> = scope.map(|s| s.masked.iter().collect()).unwrap_or_default();
-    let mut out: Vec<PathBuf> = Vec::new();
+    let mut out = Masks::default();
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         let dir = workspace.join(&rel);
@@ -1676,8 +1704,14 @@ pub fn masked_files(
             let child = rel.join(name);
             let meta = std::fs::symlink_metadata(entry.path())
                 .map_err(|e| format!("{} cannot be read: {e}", entry.path().display()))?;
-            if meta.is_dir() {
-                if name != ".git" && !masked_dirs.iter().any(|m| child.starts_with(m)) {
+            if name == ".git" {
+                if hide_git && meta.is_dir() {
+                    out.dirs.push(child);
+                } else if hide_git {
+                    out.files.push(child);
+                }
+            } else if meta.is_dir() {
+                if !masked_dirs.iter().any(|m| child.starts_with(m)) {
                     stack.push(child);
                 }
             } else if matches(name) {
@@ -1688,20 +1722,21 @@ pub fn masked_files(
                         && real.is_file()
                         && let Ok(inside) = real.strip_prefix(workspace)
                     {
-                        out.push(inside.to_path_buf());
+                        out.files.push(inside.to_path_buf());
                     }
                 } else {
-                    out.push(child);
+                    out.files.push(child);
                 }
             }
         }
     }
-    out.sort();
-    out.dedup();
-    if out.len() > MAX_MASKED_FILES {
+    out.files.sort();
+    out.files.dedup();
+    out.dirs.sort();
+    let count = out.files.len() + out.dirs.len();
+    if count > MAX_MASKED_FILES {
         return Err(format!(
-            "{} files are to be masked, more than {MAX_MASKED_FILES}",
-            out.len()
+            "{count} files are to be masked, more than {MAX_MASKED_FILES}"
         ));
     }
     Ok(out)
@@ -1734,23 +1769,32 @@ fn empty_file() -> Result<PathBuf, String> {
     Ok(dir.path().join("empty"))
 }
 
-/// One read-only bind of the empty file over each masked file.
-pub fn mask_mounts(files: &[PathBuf]) -> Result<Vec<bollard::models::Mount>, String> {
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
-    let empty = empty_file()?;
-    let source = empty.to_string_lossy().to_string();
-    Ok(files
-        .iter()
-        .map(|rel| bollard::models::Mount {
+/// One read-only bind of the empty file over each masked file, and an
+/// empty read-only tmpfs over each masked directory.
+pub fn mask_mounts(masks: &Masks) -> Result<Vec<bollard::models::Mount>, String> {
+    let mut out = Vec::new();
+    if !masks.files.is_empty() {
+        let source = empty_file()?.to_string_lossy().to_string();
+        out.extend(masks.files.iter().map(|rel| bollard::models::Mount {
             target: Some(format!("/workspace/{}", rel.to_string_lossy())),
             source: Some(source.clone()),
             typ: Some(bollard::models::MountType::BIND),
             read_only: Some(true),
             ..Default::default()
-        })
-        .collect())
+        }));
+    }
+    out.extend(masks.dirs.iter().map(|rel| bollard::models::Mount {
+        target: Some(format!("/workspace/{}", rel.to_string_lossy())),
+        typ: Some(bollard::models::MountType::TMPFS),
+        read_only: Some(true),
+        tmpfs_options: Some(bollard::models::MountTmpfsOptions {
+            size_bytes: Some(4096),
+            mode: Some(0o555),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    Ok(out)
 }
 
 /// The sidecar for one exec. It runs as the operator, so the broker's

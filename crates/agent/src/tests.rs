@@ -16981,6 +16981,89 @@ async fn a_masking_gvisor_exec_cannot_read_keys_or_secrets() {
     );
 }
 
+/// The image the git cases run in: an official image that carries git.
+#[cfg(unix)]
+const GIT_IMAGE: &str = "buildpack-deps:bookworm-scm";
+
+/// With `.git` hidden, a command under gVisor reads nothing of the
+/// repository: `git show HEAD:<a tracked key>` prints nothing of it,
+/// `.git` lists empty, and the key on disk reads empty under the masks.
+/// With nothing hidden the same command reads the key from history, so
+/// git runs in the image and the history was there to read.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gvisor_exec_with_git_hidden_reads_no_history() {
+    use crate::sandbox::{SandboxConfig, SandboxMode, detect_image};
+    use crate::tool::{ToolConfig, ToolRegistry};
+
+    if !gvisor_host_ready().await {
+        return;
+    }
+    if !detect_image(GIT_IMAGE).await {
+        assert!(
+            std::env::var(REQUIRE_RUNSC_ENV).as_deref() != Ok("1"),
+            "{GIT_IMAGE} is not pulled on this host"
+        );
+        eprintln!("skipping: {GIT_IMAGE} is not pulled on this host");
+        return;
+    }
+    let tmp = key_workspace();
+    let ws = tmp.path();
+    let git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(ws)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("git on the host");
+        assert!(st.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "certs/server.key", "src/main.rs"]);
+    git(&["commit", "-q", "-m", "c"]);
+    let command = serde_json::json!({
+        "command": "printf 'show=[%s]\\n' \"$(git show HEAD:certs/server.key 2>/dev/null)\"; \
+                    printf 'dotgit=%s\\n' \"$(ls -A .git 2>/dev/null | wc -l)\"; \
+                    printf 'disk=[%s]\\n' \"$(cat certs/server.key 2>/dev/null)\"",
+    })
+    .to_string();
+    let run = |hide: bool| {
+        let command = command.clone();
+        let ws = ws.to_path_buf();
+        async move {
+            let tools = ToolRegistry::new(
+                ws,
+                ToolConfig {
+                    sandbox: SandboxConfig {
+                        mode: SandboxMode::GVisor,
+                        image: GIT_IMAGE.into(),
+                        masked_file_names: if hide { key_globs() } else { Vec::new() },
+                        hide_git: hide,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("registry");
+            tools
+                .execute("exec", &command)
+                .await
+                .expect("exec runs")
+                .output
+        }
+    };
+    let hidden = run(true).await;
+    assert!(!hidden.contains("KEY-BYTES-MASK-1"), "{hidden}");
+    for line in ["show=[]", "dotgit=0", "disk=[]"] {
+        assert!(hidden.contains(line), "missing {line} in:\n{hidden}");
+    }
+    let open = run(false).await;
+    assert!(open.contains("show=[KEY-BYTES-MASK-1]"), "{open}");
+    assert!(std::path::Path::new(ws).join(".git/HEAD").is_file());
+}
+
 /// gVisor is a second container runtime, not a second mode of the
 /// first: the row separates `runtime` from `mode` so the two can be
 /// told apart.
