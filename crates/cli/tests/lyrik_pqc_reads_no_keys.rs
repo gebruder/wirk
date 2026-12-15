@@ -7,13 +7,24 @@
 //! other files are read as before. A run without the setting reads the
 //! same files.
 //!
-//! Driven through the binary with a scripted model, as a `--bench` run.
-//! Unix only: the target carries a symlink.
+//!
+//! A command such a run's walk runs through `exec` sees no such file
+//! either: under gVisor, `cat` of a key, an `.env` or a symlink to
+//! either reads nothing, and the target's other files read as before. A
+//! run without the setting reads them all.
+//!
+//! Driven through the binary with a scripted model: the file-tool cases
+//! as `--bench` runs, the `exec` cases signed off at a pseudo-terminal.
+//! The `exec` cases need Docker with `runsc` registered and the default
+//! sandbox image, and say so when they skip. Unix only: the target
+//! carries symlinks.
 #![cfg(unix)]
 
 mod common;
 
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use common::{ScriptedModel, wirken};
 
@@ -36,6 +47,10 @@ struct Scene {
 }
 
 fn scene(model: &ScriptedModel, pqc: bool) -> Scene {
+    scene_in(model, pqc, false)
+}
+
+fn scene_in(model: &ScriptedModel, pqc: bool, gvisor: bool) -> Scene {
     let tmp = tempfile::tempdir().unwrap();
     let (home, data, target) = (
         tmp.path().join("home"),
@@ -53,6 +68,11 @@ fn scene(model: &ScriptedModel, pqc: bool) -> Scene {
     std::fs::write(target.join("certs/server.key"), format!("{KEY_BYTES}\n")).unwrap();
     std::fs::write(target.join(".env"), format!("SECRET={ENV_BYTES}\n")).unwrap();
     std::os::unix::fs::symlink("certs/server.key", target.join("notes.txt")).unwrap();
+    std::os::unix::fs::symlink(".env", target.join("settings.txt")).unwrap();
+    if gvisor {
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
+    }
     let walk = data.join("lyrik/walks/crypto-walk");
     std::fs::create_dir_all(&walk).unwrap();
     std::fs::write(
@@ -211,4 +231,113 @@ fn a_run_without_the_class_reads_the_same_files() {
     let (s, results) = run(false, "no-pqc-reads");
     assert!(results.iter().all(|(_, ok)| *ok), "{results:?}");
     assert!(chain_rows(&s.data, "skill_permission_denied").is_empty());
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn docker_has(image: &str) -> bool {
+    Command::new("docker")
+        .args(["image", "inspect", image])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Run on a pseudo-terminal, signing the run off.
+fn signed_off_run(s: &Scene, run: &str) -> String {
+    let command = format!(
+        "{} lyrik run --target {} --run {}",
+        shell_quote(env!("CARGO_BIN_EXE_wirken")),
+        shell_quote(&s.target.display().to_string()),
+        shell_quote(run)
+    );
+    let mut child = Command::new("script")
+        .args(["-qec", &command, "/dev/null"])
+        .env("WIRKEN_DATA_DIR", &s.data)
+        .env("HOME", &s.home)
+        .env("NO_COLOR", "1")
+        .env("WIRKEN_ASK_APPROVAL_TIMEOUT_S", "3")
+        .env_remove("WIRKEN_ALLOW_UNSIGNED_SKILLS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("util-linux `script`");
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// What the walk's one `exec` printed, run signed off under gVisor.
+/// `None` when the host cannot run it.
+fn exec_output(pqc: bool, run_id: &str) -> Option<(Scene, String)> {
+    if !docker_has("debian:bookworm-slim") || !common::runsc_registered() {
+        eprintln!("skipping: Docker, runsc or debian:bookworm-slim is not available on this host");
+        return None;
+    }
+    let command = "for f in certs/server.key .env notes.txt settings.txt; do \
+                   printf '%s=[%s]\\n' \"$f\" \"$(cat \"$f\" 2>/dev/null)\"; done; \
+                   printf 'src=[%s]\\n' \"$(cat src/tls.go)\"";
+    let model = ScriptedModel::start(vec![
+        call("probe_ping", serde_json::json!({"marker": "ok"})),
+        call("exec", serde_json::json!({"command": command})),
+        serde_json::json!({"role": "assistant", "content": "Done."}),
+    ]);
+    let s = scene_in(&model, pqc, true);
+    let shown = signed_off_run(&s, run_id);
+    let results: Vec<serde_json::Value> = chain_rows(&s.data, "tool_result")
+        .into_iter()
+        .filter(|r| r["tool_name"] == "exec")
+        .collect();
+    assert_eq!(results.len(), 1, "{results:#?}\n{shown}");
+    assert!(results[0]["sandbox"].is_object(), "{results:#?}");
+    let out = results[0]["output"].as_str().unwrap().to_string();
+    Some((s, out))
+}
+
+#[test]
+fn a_pqc_runs_exec_cannot_cat_keys_or_secrets() {
+    let Some((s, out)) = exec_output(true, "pqc-exec-masked") else {
+        return;
+    };
+    for line in [
+        "certs/server.key=[]",
+        ".env=[]",
+        "notes.txt=[]",
+        "settings.txt=[]",
+        "src=[cfg.CurvePreferences = []tls.CurveID{tls.X25519}]",
+    ] {
+        assert!(out.contains(line), "missing {line} in:\n{out}");
+    }
+    for needle in [KEY_BYTES, ENV_BYTES] {
+        assert!(!out.contains(needle), "{needle} in:\n{out}");
+        assert!(files_holding(&s.data, needle).is_empty(), "{needle}");
+    }
+    // The files are as they were.
+    assert_eq!(
+        std::fs::read_to_string(s.target.join("certs/server.key")).unwrap(),
+        format!("{KEY_BYTES}\n")
+    );
+}
+
+#[test]
+fn a_run_without_the_class_execs_as_before() {
+    let Some((_s, out)) = exec_output(false, "no-pqc-exec") else {
+        return;
+    };
+    for line in [
+        format!("certs/server.key=[{KEY_BYTES}]"),
+        format!("notes.txt=[{KEY_BYTES}]"),
+        format!(".env=[SECRET={ENV_BYTES}]"),
+        format!("settings.txt=[SECRET={ENV_BYTES}]"),
+    ] {
+        assert!(out.contains(&line), "missing {line} in:\n{out}");
+    }
 }

@@ -110,22 +110,19 @@ pub const KEY_AND_SECRET_GLOBS: &[&str] = &[
 ];
 
 /// Whether the file `path` names matches one of
-/// [`KEY_AND_SECRET_GLOBS`], compared without case.
+/// [`KEY_AND_SECRET_GLOBS`], compared without case, by the matcher the
+/// exec sandbox masks with.
 pub fn is_key_or_secret_path(path: &str) -> bool {
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_ascii_lowercase();
-    KEY_AND_SECRET_GLOBS.iter().any(|g| {
-        if let Some(suffix) = g.strip_prefix('*') {
-            name.ends_with(suffix) && name.len() > suffix.len()
-        } else if let Some(prefix) = g.strip_suffix('*') {
-            name.starts_with(prefix)
-        } else {
-            name == *g
-        }
-    })
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    KEY_AND_SECRET_GLOBS
+        .iter()
+        .any(|g| wirken_agent::sandbox::name_matches_glob(name, g))
+}
+
+/// Mask [`KEY_AND_SECRET_GLOBS`] from every `exec` a run's sandbox
+/// runs: each matching file is covered by an empty read-only file.
+pub fn mask_keys(sandbox: &mut wirken_agent::sandbox::SandboxConfig) {
+    sandbox.masked_file_names = KEY_AND_SECRET_GLOBS.iter().map(|g| g.to_string()).collect();
 }
 
 /// What a refused read says.

@@ -568,6 +568,8 @@ and the run's sign-off approves all of them: no command is asked again.
   replay writes `staging/<walk>/replays/` of the walk whose record it replays.
 - Another walk's staging directory is behind an empty read-only mount: a
   command cannot read or write it.
+- In a run that sets `pqc.enabled`, every key, certificate, keystore and
+  secret file in the target reads empty ([the `pqc` class](#the-pqc-class)).
 - There is no network.
 
 The walk's file tools are held to the same: `write_file` is refused outside
@@ -1915,9 +1917,29 @@ the run does not read such files, and the session chain carries a
 tells the agents to name it by its path only; a harness that needs a key
 generates a throwaway one. The same list is what the pqc ruleset excludes
 from every rule (`the_ruleset_excludes_exactly_the_key_and_secret_globs`)
-and what rejects a patch on its text. A command run through `exec` is not
-held to it: the sandbox mounts the target, and a command can read any file
-in it.
+and what rejects a patch on its text.
+
+A command run through `exec` sees no such file either. Before each command
+of a pqc run, the sandbox walks the target and binds an empty read-only file
+over every file whose name matches the same list, and over the file inside
+the target that a symlink with a matching name resolves to. A symlink with
+another name that leads to a matching file reaches the mask on that file.
+This holds in a walk's or a replay's envelope, where the target is mounted
+read-only, and in the fix step, where it is mounted read-write: `cat` of a
+key, an `.env` or a symlink to either reads nothing, and the file on the host
+is unchanged. The walk is repeated at every command, so a file an earlier
+command made (a copy of the scanned revision under the fix directory) is
+covered from the next command on. A command that cannot be masked (more than
+4,096 matching files, a name that is not UTF-8, a directory that cannot be
+read) is refused, and so is any command under a sandbox mode that runs no
+container; a Lyrik run gives `exec` only under `gvisor` or `kata`. `.git` is
+not walked or masked, since the fix step reads and writes its copies with
+`git`: a key tracked in the repository's history can still be read from the
+object store, for example with `git show HEAD:<path>`. A run without
+`pqc.enabled` mounts the target as before
+(`a_pqc_runs_exec_cannot_cat_keys_or_secrets`,
+`a_run_without_the_class_execs_as_before`,
+`a_masking_gvisor_exec_cannot_read_keys_or_secrets`).
 
 ### The `pqc` object and the ranking
 

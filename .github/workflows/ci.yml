@@ -181,6 +181,7 @@ jobs:
           grep -q 'the_host_holds_no_address_on_the_sandbox_network \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'an_internal_network_with_a_host_address_fails_the_check \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'teardown_leaves_no_orphans \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
+          grep -q 'a_masking_gvisor_exec_cannot_read_keys_or_secrets \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/gvisor.log"
       # The whole suite, so each live test runs here with the image, the
       # runtime and the sidecar binary present, or fails the job with
@@ -203,7 +204,7 @@ jobs:
           cargo test -p wirken-cli --bin wirken the_default_sandbox_image_is_reported_without_git_or_cargo \
             -- --nocapture 2>&1 | tee "$RUNNER_TEMP/cli-live.log"
           cargo test -p wirken-cli --test lyrik_cited_commands --test lyrik_exec_envelope \
-            --test lyrik_evidence_states --test run_stops_on_a_signal \
+            --test lyrik_evidence_states --test lyrik_pqc_reads_no_keys --test run_stops_on_a_signal \
             -- --nocapture 2>&1 | tee -a "$RUNNER_TEMP/cli-live.log"
           grep -q 'the_default_sandbox_image_is_reported_without_git_or_cargo \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           grep -q 'a_cited_command_with_no_exec_row_is_marked_not_executed \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
@@ -211,6 +212,8 @@ jobs:
           grep -q 'a_harness_that_runs_the_cited_function_is_observed \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           grep -q 'a_harness_that_only_parses_the_source_is_static_confirmed \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           grep -q 'sigkill_of_the_gateway_stops_the_proxy_and_removes_its_containers \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
+          grep -q 'a_pqc_runs_exec_cannot_cat_keys_or_secrets \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
+          grep -q 'a_run_without_the_class_execs_as_before \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/cli-live.log"
 
   archive:

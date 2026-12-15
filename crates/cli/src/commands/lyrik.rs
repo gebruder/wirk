@@ -1586,6 +1586,16 @@ async fn dispatch_via_agent_runtime(
     fix_inputs: &lyrik_fix::FixInputs,
     chain: Option<RunChain>,
 ) -> Result<Option<Funnel>> {
+    // A run of the pqc class: its agents read no key or secret file, and
+    // every command it runs sees none.
+    let pqc_run = scoring.pqc;
+    let sandbox_config = |data_dir: &Path| -> Result<wirken_agent::sandbox::SandboxConfig> {
+        let mut sandbox = super::load_sandbox_config(data_dir)?;
+        if pqc_run {
+            super::lyrik_pqc::mask_keys(&mut sandbox);
+        }
+        Ok(sandbox)
+    };
     // Per-walk parallelism opt-in. Parsed and validated here so a
     // misconfigured walks list fails before any LLM call. The
     // one-call slice (no `walks` field in config) keeps the
@@ -1983,7 +1993,7 @@ async fn dispatch_via_agent_runtime(
         api_key.clone(),
         api_key_credential.clone(),
         session_log.clone(),
-        super::load_sandbox_config(&cfg.data_dir)?,
+        sandbox_config(&cfg.data_dir)?,
         perms_arc.clone(),
     )?;
     attach_plan(&mut agent, &plan_source);
@@ -2018,8 +2028,7 @@ async fn dispatch_via_agent_runtime(
     // command, built from the target, would run on the host's kernel or
     // on the host, so the run's skills do not grant it and a call to it
     // is refused.
-    let exec_refusal =
-        super::lyrik_walks::exec_refusal(super::load_sandbox_config(&cfg.data_dir)?.mode);
+    let exec_refusal = super::lyrik_walks::exec_refusal(sandbox_config(&cfg.data_dir)?.mode);
     let exec_available = exec_refusal.is_none();
     let lyrik_staged_dir = stage_lyrik_skill(&run_dir, run_id, scoring, exec_available)
         .context("stage Lyrik skill")?;
@@ -2078,7 +2087,7 @@ async fn dispatch_via_agent_runtime(
             .iter()
             .filter_map(|w| std::fs::read_to_string(walks_source_dir.join(w).join("SKILL.md")).ok())
             .collect();
-        let sandbox = super::load_sandbox_config(&cfg.data_dir)?;
+        let sandbox = sandbox_config(&cfg.data_dir)?;
         target_profile.sandbox = probe_exec_sandbox(
             &sandbox,
             target,
@@ -2326,7 +2335,7 @@ async fn dispatch_via_agent_runtime(
                 api_key_credential.clone(),
                 plan_source.clone(),
                 session_log.clone(),
-                super::load_sandbox_config(&cfg.data_dir)?,
+                sandbox_config(&cfg.data_dir)?,
                 perms_arc.clone(),
                 leak_matcher.clone(),
                 read_refusal.clone(),
@@ -2384,7 +2393,7 @@ async fn dispatch_via_agent_runtime(
                     api_key_credential.clone(),
                     plan_source.clone(),
                     session_log.clone(),
-                    super::load_sandbox_config(&cfg.data_dir)?,
+                    sandbox_config(&cfg.data_dir)?,
                     perms_arc.clone(),
                     leak_matcher.clone(),
                     read_refusal.clone(),
@@ -2912,7 +2921,7 @@ async fn dispatch_via_agent_runtime(
             api_key_credential.clone(),
             plan_source.clone(),
             session_log.clone(),
-            super::load_sandbox_config(&cfg.data_dir)?,
+            sandbox_config(&cfg.data_dir)?,
             perms_arc.clone(),
             leak_matcher.clone(),
             read_refusal.clone(),

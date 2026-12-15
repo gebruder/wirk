@@ -76,7 +76,9 @@ tagged.
   the patch still decrypts or verifies after it, and is rejected when the
   patched reader accepts an unknown algorithm identifier. Every agent of such
   a run refuses `read_file` of key, certificate, keystore and secret files,
-  recorded as `skill_permission_denied` on `filesystem.read`. Rules, migration
+  recorded as `skill_permission_denied` on `filesystem.read`, and every
+  command it runs through `exec` sees each such file as an empty read-only
+  file; history in `.git` is not masked. Rules, migration
   guidance and scanner patterns adapted from the MIT-licensed quantum-safe
   skill (Copyright (c) 2026 dr_cintas)
   ([lyrik.md](docs/lyrik.md#the-pqc-class), `lyrik_pqc_semgrep_rules.rs`).
