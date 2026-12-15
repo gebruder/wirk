@@ -150,7 +150,9 @@ fn a_run_scoped_to_c_files_reviews_their_lifetime_sites() {
     let mut replies = vec![call("probe_ping", serde_json::json!({"marker": "ok"}))];
     replies.extend(turn());
     replies.extend(turn());
-    // The review's follow-up turn.
+    // The review's follow-up turns: the second answers, which ask for
+    // the finding's driver, and the site sent again.
+    replies.extend(turn());
     replies.extend(turn());
     let ran = run("lifetime", serde_json::json!(["src/ev.c"]), replies);
     let text = ran
@@ -169,6 +171,8 @@ fn a_run_scoped_to_c_files_reviews_their_lifetime_sites() {
         "{text}"
     );
     assert!(!text.contains("CVE"), "{text}");
+    // Each finding gets its driver, as every walk's does.
+    assert!(text.contains("`drivers/driver-NNN.json`"), "{text}");
     // The runner's wrapper is on it as on any walk.
     assert!(text.contains("## Under `wirken lyrik run`"), "{text}");
     assert!(ran.report.contains("lifetime-review"), "{}", ran.report);
@@ -187,8 +191,9 @@ fn a_run_scoped_to_c_files_reviews_their_lifetime_sites() {
     );
     let review = &ran.findings["lifetime_review"];
     assert_eq!(review["sites_found"], 1, "{review}");
-    // Line 7 had no verdict: sent again, once, and still unanswered.
-    assert_eq!(review["batches"]["follow_up_turns"], 1, "{review}");
+    // The finding had no driver: asked for one, once. Line 7 had no
+    // verdict: sent again, once, and still unanswered.
+    assert_eq!(review["batches"]["follow_up_turns"], 2, "{review}");
     assert_eq!(
         review["states"]["unreviewed_by_reason"]["no_verdict"], 1,
         "{review}"

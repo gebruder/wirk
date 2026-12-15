@@ -336,8 +336,10 @@ stages no finding of its own.
 Before a site is settled, the walk is asked again. After its batches, the runner
 checks every verdict and sends one more turn that shows each check that did not
 pass (a quote not on its line, evidence outside the site's function, a listed
-path no guard stops, an unreadable verdict) and each site found not to hold with
-no finding staged in its function. The walk's second answer decides between
+path no guard stops, an unreadable verdict), each site found not to hold with
+no finding staged in its function, and each memory-safety finding it staged
+with no driver. Like every walk's, each finding of the review has a driver for
+the [executed reproduction](#executed-reproductions-for-c-memory-safety-findings). The walk's second answer decides between
 cleared and finding; one that still does not check leaves the site unreviewed. A
 check the harness cannot run is not asked again. Sites still without a verdict
 are then sent again, in batches of 6 groups. `batches.follow_up_turns` counts

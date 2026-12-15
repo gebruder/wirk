@@ -1888,9 +1888,13 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
          4. A site where nothing in the code guarantees the expectation, and a path exists that \
          breaks it, is a finding. Stage it with the class that fits (`use_after_free`, \
          `double_free`, `dangling_reference`, `memory_safety`), the site's file and line, and a \
-         threat model whose harm path follows that path. Where a harness can show it, write one \
-         as the reproduction contract says. A site whose guarantee the code shows is not a \
-         finding: the step record says what guarantees it.\n\n\
+         threat model whose harm path follows that path. For each finding, also write its \
+         driver, as the staging section says: `drivers/driver-NNN.json` under this walk's \
+         staging directory, its `finding` the finding's `stable_id`, with the input bytes and \
+         the call that drives the path to the release or the use. The runner builds and runs \
+         it; only a sanitizer report from it makes the finding observed. A site whose \
+         guarantee the code shows is not a finding: the step record says what guarantees \
+         it.\n\n\
          Apply what is known about each class of defect site by site; do not stop at the first \
          group.{more}\n\n## Verdicts\n\n\
          A verdict is a JSON object: `file` and `line` (the site's), `holds` (`true` when the code \
@@ -3564,7 +3568,7 @@ impl FollowUps {
                             site,
                             vec![
                                 "your verdict says it does not hold, but no finding is staged in \
-                                 its function: stage it, as step 4 says"
+                                 its function: stage it with its driver, as step 4 says"
                                     .to_string(),
                             ],
                         ));
@@ -3573,8 +3577,9 @@ impl FollowUps {
                 _ => {}
             }
         }
-        if !again.is_empty() {
-            self.queue.push_back(recheck_prompt(&again));
+        let undriven = undriven_findings(&self.staging);
+        if !again.is_empty() || !undriven.is_empty() {
+            self.queue.push_back(recheck_prompt(&again, &undriven));
         }
         let regrouped: Vec<Group> = groups
             .iter()
@@ -3610,6 +3615,33 @@ impl FollowUps {
     }
 }
 
+/// The `stable_id` of each memory-safety finding staged in a walk's
+/// staging directory that no driver names.
+fn undriven_findings(staging: &Path) -> Vec<String> {
+    let read = |dir: &str| -> Vec<serde_json::Value> {
+        std::fs::read_dir(staging.join(dir))
+            .map(|d| {
+                d.flatten()
+                    .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                    .filter_map(|t| serde_json::from_str(&t).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let driven: HashSet<String> = read(super::lyrik_cexec::DRIVERS_DIR)
+        .iter()
+        .filter_map(|d| d.get("finding")?.as_str().map(str::to_string))
+        .collect();
+    let mut out: Vec<String> = read("findings")
+        .into_iter()
+        .filter(super::lyrik_cexec::is_c_memory_safety)
+        .filter_map(|f| f.get("stable_id")?.as_str().map(str::to_string))
+        .filter(|id| !driven.contains(id))
+        .collect();
+    out.sort();
+    out
+}
+
 /// The locations of the findings staged in a walk's staging directory.
 fn staged_locations(staging: &Path) -> Vec<Line> {
     std::fs::read_dir(staging.join("findings"))
@@ -3630,24 +3662,37 @@ fn staged_locations(staging: &Path) -> Vec<Line> {
 
 /// The turn that shows the walk each check that did not pass, for a
 /// second answer.
-fn recheck_prompt(again: &[(&Site, Vec<String>)]) -> String {
-    let mut out = String::from(
-        "Lifetime review, second answers. The runner checked your verdicts, and the checks \
-         below did not pass. For each site, write a new verdict file under `sites/`, numbered on \
-         from the last you wrote: either evidence (or a guard) that checks, citing each line \
-         with its quote, or a verdict that the site does not hold, with its finding staged. \
-         Your second answer decides the site: cleared if it checks, a finding if it does not \
-         hold. One that still does not check leaves the site unreviewed.\n\n",
-    );
-    for (site, why) in again {
-        out.push_str(&format!(
-            "- `{}:{}` ({}, `{}()`): {}\n",
-            site.file,
-            site.line,
-            site.kind.words(),
-            site.function.as_deref().unwrap_or("file scope"),
-            why.join("; ")
-        ));
+fn recheck_prompt(again: &[(&Site, Vec<String>)], undriven: &[String]) -> String {
+    let mut out = String::from("Lifetime review, second answers.");
+    if !again.is_empty() {
+        out.push_str(
+            " The runner checked your verdicts, and the checks below did not pass. For each \
+             site, write a new verdict file under `sites/`, numbered on from the last you \
+             wrote: either evidence (or a guard) that checks, citing each line with its quote, \
+             or a verdict that the site does not hold, with its finding and its driver staged. \
+             Your second answer decides the site: cleared if it checks, a finding if it does \
+             not hold. One that still does not check leaves the site unreviewed.\n\n",
+        );
+        for (site, why) in again {
+            out.push_str(&format!(
+                "- `{}:{}` ({}, `{}()`): {}\n",
+                site.file,
+                site.line,
+                site.kind.words(),
+                site.function.as_deref().unwrap_or("file scope"),
+                why.join("; ")
+            ));
+        }
+    }
+    if !undriven.is_empty() {
+        out.push_str(
+            "\nThese findings you staged have no driver. Write one for each, as step 4 says, \
+             its `finding` the `stable_id` below; the runner runs it, and without one the \
+             finding is not reproduced:\n\n",
+        );
+        for id in undriven {
+            out.push_str(&format!("- `{id}`\n"));
+        }
     }
     out
 }
@@ -4849,5 +4894,47 @@ static void req_free(struct req *x) { release(x); }
         let f = functions(&mask(src));
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].name, "check_val");
+    }
+
+    /// A memory-safety finding the walk staged without a driver is asked
+    /// for one in the second-answer turn; one with a driver is not.
+    #[test]
+    fn a_staged_finding_without_a_driver_is_asked_for_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = tmp.path();
+        std::fs::create_dir_all(st.join("findings")).unwrap();
+        std::fs::create_dir_all(st.join("drivers")).unwrap();
+        let f = |id: &str, file: &str| {
+            format!(
+                "{{\"stable_id\": \"{id}\", \"framing\": [\"use_after_free\"], \
+                 \"location\": {{\"file\": \"{file}\", \"line_start\": 9}}}}"
+            )
+        };
+        std::fs::write(
+            st.join("findings/finding-001.json"),
+            f("use_after_free::lib/a.c:9", "lib/a.c"),
+        )
+        .unwrap();
+        std::fs::write(
+            st.join("findings/finding-002.json"),
+            f("use_after_free::lib/b.c:9", "lib/b.c"),
+        )
+        .unwrap();
+        std::fs::write(
+            st.join("findings/finding-003.json"),
+            f("use_after_free::lib/c.rs:9", "lib/c.rs"),
+        )
+        .unwrap();
+        std::fs::write(
+            st.join("drivers/driver-001.json"),
+            "{\"finding\": \"use_after_free::lib/b.c:9\", \"call\": \"f();\"}",
+        )
+        .unwrap();
+        let undriven = undriven_findings(st);
+        assert_eq!(undriven, vec!["use_after_free::lib/a.c:9".to_string()]);
+        let p = recheck_prompt(&[], &undriven);
+        assert!(p.contains("have no driver"));
+        assert!(p.contains("`use_after_free::lib/a.c:9`"));
+        assert!(!p.contains("checks below did not pass"));
     }
 }
