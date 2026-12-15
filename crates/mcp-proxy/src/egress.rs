@@ -65,6 +65,9 @@ pub struct McpEgressPolicy {
     /// `hosts` lists.
     pub inject_host: Option<String>,
     pub audit: Option<Arc<dyn SessionLog>>,
+    /// The calls under way at the agent's servers: a verdict names the
+    /// call under way at this server when it was taken.
+    pub calls: Option<Arc<crate::credentials::CallsUnderWay>>,
 }
 
 impl McpEgressPolicy {
@@ -129,6 +132,11 @@ impl EgressDecider for McpEgressPolicy {
             return Ok(());
         };
         let handle = log.handle_for(SessionId::new(MCP_SENTINEL_SESSION));
+        let call = self
+            .calls
+            .as_ref()
+            .map(|c| c.of(&self.agent_id, &self.server))
+            .unwrap_or_default();
         let event = SessionEvent::SandboxEgressVerdict {
             host: host.to_string(),
             port,
@@ -143,8 +151,8 @@ impl EgressDecider for McpEgressPolicy {
             adapter_id: None,
             sender_id: None,
             mcp_server: Some(self.server.clone()),
-            call_id: None,
-            session_id: None,
+            call_id: call.call_id,
+            session_id: call.session_id,
         };
         log.append(&handle, TrustLevel::System, event)
             .map(|_| ())
@@ -187,6 +195,7 @@ mod tests {
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
             inject_host: None,
             audit: None,
+            calls: None,
         }
     }
 
@@ -294,6 +303,61 @@ mod tests {
         );
     }
 
+    /// A verdict taken while a call is under way at the server names
+    /// that call and its session; a call under way at another server
+    /// of the agent is not this one's.
+    #[cfg_attr(miri, ignore = "calls into C (SQLite); miri cannot")]
+    #[test]
+    fn a_verdict_names_the_call_under_way_at_its_server() {
+        use crate::credentials::{CallRef, CallsUnderWay};
+        let log: Arc<dyn SessionLog> =
+            Arc::new(wirken_audit::SqliteSessionLog::open_in_memory().unwrap());
+        let calls: Arc<CallsUnderWay> = Arc::default();
+        let p = McpEgressPolicy {
+            audit: Some(log.clone()),
+            calls: Some(calls.clone()),
+            ..policy(&["api.github.com"])
+        };
+        let deny = Verdict::deny(SandboxEgressDenyReason::NotAllowed);
+        {
+            let _other = calls.during(
+                "agent-1",
+                "linear",
+                CallRef {
+                    call_id: Some("call-other".into()),
+                    session_id: Some("lane-b".into()),
+                },
+            );
+            p.record("evil.example.com", 443, "CONNECT", &deny).unwrap();
+            let _this = calls.during(
+                "agent-1",
+                &p.server,
+                CallRef {
+                    call_id: Some("call-3".into()),
+                    session_id: Some("lane-a".into()),
+                },
+            );
+            p.record("evil.example.com", 443, "CONNECT", &deny).unwrap();
+        }
+        let named: Vec<(Option<String>, Option<String>)> = log
+            .get_since(&log.handle_for(SessionId::new(MCP_SENTINEL_SESSION)), 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                SessionEvent::SandboxEgressVerdict {
+                    call_id,
+                    session_id,
+                    ..
+                } => Some((call_id, session_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [(None, None), (Some("call-3".into()), Some("lane-a".into()))]
+        );
+    }
+
     #[cfg_attr(miri, ignore = "calls into C (SQLite); miri cannot")]
     #[test]
     fn a_verdict_row_names_the_agent_and_server_on_the_mcp_session() {
@@ -301,6 +365,7 @@ mod tests {
             Arc::new(wirken_audit::SqliteSessionLog::open_in_memory().unwrap());
         let p = McpEgressPolicy {
             audit: Some(log.clone()),
+            calls: None,
             ..policy(&["api.github.com"])
         };
         p.record(

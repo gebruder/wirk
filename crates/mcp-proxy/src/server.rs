@@ -262,10 +262,16 @@ async fn dispatch(
             name,
             arguments,
             exchanged,
+            call_id,
+            session_id,
         } => {
+            let call = crate::credentials::CallRef {
+                call_id,
+                session_id,
+            };
             let mut reg = registry.lock().await;
             match reg
-                .execute(agent_id, &name, &arguments, exchanged.as_ref())
+                .execute(agent_id, &name, &arguments, exchanged.as_ref(), &call)
                 .await
             {
                 Ok(result) => Response::CallToolResult {

@@ -107,6 +107,67 @@ pub struct ProxyCredentials {
     /// The token exchanged for the caller of the call under way at a
     /// server, by agent and server, while that call runs.
     exchanged: Mutex<HashMap<(String, String), ExchangedCall>>,
+    /// The tool call under way at each of the agent's servers.
+    calls: Arc<CallsUnderWay>,
+}
+
+/// Which tool call a row is written for: the agent's call id and the
+/// session it came from, as the gateway sent them with the call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallRef {
+    pub call_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// The tool call under way at each server, by agent and server, while
+/// it runs. Calls to the proxy's servers are made one at a time, under
+/// the registry's lock, so what a server does meanwhile, a request on
+/// its injected route or through its egress sidecar, is done for that
+/// call. Between calls there is none.
+#[derive(Default)]
+pub struct CallsUnderWay(Mutex<HashMap<(String, String), CallRef>>);
+
+/// Holds a call as the one under way at its server, and clears it when
+/// dropped.
+pub struct CallGuard {
+    calls: Arc<CallsUnderWay>,
+    key: (String, String),
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        self.calls
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+impl CallsUnderWay {
+    /// Hold `call` as the one under way at `agent_id`'s `server` until
+    /// the guard is dropped.
+    pub fn during(self: &Arc<Self>, agent_id: &str, server: &str, call: CallRef) -> CallGuard {
+        let key = (agent_id.to_string(), server.to_string());
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), call);
+        CallGuard {
+            calls: self.clone(),
+            key,
+        }
+    }
+
+    /// The call under way at `agent_id`'s `server`; empty when none is.
+    pub fn of(&self, agent_id: &str, server: &str) -> CallRef {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(agent_id.to_string(), server.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 /// A token exchanged for one call's caller, and the audience it is for.
@@ -144,7 +205,13 @@ impl ProxyCredentials {
             pins: Mutex::new(None),
             placeholders: HashMap::new(),
             exchanged: Mutex::new(HashMap::new()),
+            calls: Arc::default(),
         }
+    }
+
+    /// The calls under way at this agent's servers.
+    pub fn calls(&self) -> Arc<CallsUnderWay> {
+        self.calls.clone()
     }
 
     /// Hold `call` as the exchanged token of the call under way at

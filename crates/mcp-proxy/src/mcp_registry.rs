@@ -124,6 +124,9 @@ pub struct ProxyRegistry {
     /// is exchanged for, per agent, and where its injected route reads
     /// a call's token from.
     exchanges_by_agent: HashMap<String, (SharedCredentials, HashMap<String, String>)>,
+    /// The calls under way at each agent's servers, which its injected
+    /// routes and egress brokers read to name the call on their rows.
+    calls_by_agent: HashMap<String, Arc<crate::credentials::CallsUnderWay>>,
     /// agent_id → Ed25519 public key used to authenticate incoming
     /// proxy connections claiming this agent_id. Populated at proxy
     /// startup from each agent's `identity.pub` file.
@@ -173,6 +176,7 @@ impl ProxyRegistry {
             by_agent: HashMap::new(),
             costs_by_agent: HashMap::new(),
             exchanges_by_agent: HashMap::new(),
+            calls_by_agent: HashMap::new(),
             identities: HashMap::new(),
             oauth_refresh_locks: HashMap::new(),
             sandbox: SandboxHost::unavailable(),
@@ -571,6 +575,8 @@ impl ProxyRegistry {
             .iter()
             .filter_map(|(server, c)| Some((server.clone(), c.exchange()?.audience.clone())))
             .collect();
+        self.calls_by_agent
+            .insert(agent_id.to_string(), credentials.calls());
         if exchanges.is_empty() {
             self.exchanges_by_agent.remove(agent_id);
         } else {
@@ -660,6 +666,7 @@ impl ProxyRegistry {
         }
         self.costs_by_agent.remove(agent_id);
         self.exchanges_by_agent.remove(agent_id);
+        self.calls_by_agent.remove(agent_id);
         self.host_servers.retain(|h| h.agent_id != agent_id);
         self.pending.retain(|p| p.agent_id != agent_id);
         self.supervised_agents.remove(agent_id);
@@ -704,12 +711,18 @@ impl ProxyRegistry {
     /// it while the call runs. Calls are made one at a time, under the
     /// lock the registry is held by, so no other call's token is set at
     /// that server meanwhile.
+    ///
+    /// `call` is the call's id and the session it came from. It is held
+    /// as the call under way at the server while the call runs, for the
+    /// rows written meanwhile on the server's behalf, and goes to no
+    /// server.
     pub async fn execute(
         &mut self,
         agent_id: &str,
         prefixed_name: &str,
         arguments: &str,
         exchanged: Option<&crate::wire::ExchangedToken>,
+        call: &crate::credentials::CallRef,
     ) -> Result<McpToolResult, ProxyError> {
         let rest = prefixed_name
             .strip_prefix("mcp_")
@@ -725,6 +738,10 @@ impl ProxyRegistry {
             let Some(tool_name) = rest.strip_prefix(&prefix) else {
                 continue;
             };
+            let _under_way = self
+                .calls_by_agent
+                .get(agent_id)
+                .map(|calls| calls.during(agent_id, server_name, call.clone()));
             let Some(token) = exchanged else {
                 return client.call_tool(tool_name, arguments).await;
             };
@@ -1075,14 +1092,21 @@ pub(crate) async fn start_stdio(
     let route = if !plan.needs_route() {
         None
     } else {
-        let route = crate::container::start_route(docker, host, &plan, audit.cloned(), inject)
-            .await
-            .map_err(|e| {
-                StartError::Failed(ProxyError::Mcp(format!(
-                    "egress route for '{}': {e}",
-                    plan.server
-                )))
-            })?;
+        let route = crate::container::start_route(
+            docker,
+            host,
+            &plan,
+            audit.cloned(),
+            inject,
+            Some(entry.credentials.calls()),
+        )
+        .await
+        .map_err(|e| {
+            StartError::Failed(ProxyError::Mcp(format!(
+                "egress route for '{}': {e}",
+                plan.server
+            )))
+        })?;
         Some(route)
     };
     let transport = StdioTransport::spawn_container(docker, &plan, resolved_env, route)
@@ -1544,18 +1568,30 @@ mod start_tests {
 
         let token = crate::wire::ExchangedToken::new("exchanged-for-alice".into());
         let made = registry
-            .execute("agent-1", "mcp_crm_lookup", "{}", Some(&token))
+            .execute(
+                "agent-1",
+                "mcp_crm_lookup",
+                "{}",
+                Some(&token),
+                &Default::default(),
+            )
             .await
             .unwrap();
         assert!(made.success, "{}", made.output);
         // The agent's own call to the same server: the entry's auth,
         // here none.
         registry
-            .execute("agent-1", "mcp_crm_lookup", "{}", None)
+            .execute("agent-1", "mcp_crm_lookup", "{}", None, &Default::default())
             .await
             .unwrap();
         let refused = registry
-            .execute("agent-1", "mcp_plain_lookup", "{}", Some(&token))
+            .execute(
+                "agent-1",
+                "mcp_plain_lookup",
+                "{}",
+                Some(&token),
+                &Default::default(),
+            )
             .await
             .unwrap_err();
         assert!(

@@ -149,6 +149,15 @@ pub enum Request {
         /// either side of this field talks to the other.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exchanged: Option<ExchangedToken>,
+        /// The agent's id for this tool call, as its session log
+        /// records it. The proxy writes it on the rows it records for
+        /// the call and sends it to no server. Left out of the frame
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        /// The session the call came from, written beside `call_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// Request the proxy shut down its servers and close the connection.
     Shutdown { id: u64 },

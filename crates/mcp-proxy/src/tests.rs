@@ -150,6 +150,44 @@ fn request_list_tools_round_trip() {
     assert_eq!(parsed.id(), 7);
 }
 
+/// A call's id and session travel with it, and a frame from a gateway
+/// that sends neither still parses.
+#[test]
+fn a_call_tool_frame_carries_its_call_and_session() {
+    let r = Request::CallTool {
+        id: 12,
+        name: "mcp_github_get_user".into(),
+        arguments: "{}".into(),
+        exchanged: None,
+        call_id: Some("call-7".into()),
+        session_id: Some("telegram:42".into()),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    match serde_json::from_str::<Request>(&s).unwrap() {
+        Request::CallTool {
+            call_id,
+            session_id,
+            ..
+        } => assert_eq!(
+            (call_id.as_deref(), session_id.as_deref()),
+            (Some("call-7"), Some("telegram:42"))
+        ),
+        _ => panic!("expected CallTool"),
+    }
+    let older = r#"{"kind":"call_tool","id":3,"name":"mcp_github_get_user","arguments":"{}"}"#;
+    assert!(
+        matches!(
+            serde_json::from_str::<Request>(older),
+            Ok(Request::CallTool {
+                call_id: None,
+                session_id: None,
+                ..
+            })
+        ),
+        "{older}"
+    );
+}
+
 #[test]
 fn request_call_tool_round_trip() {
     let r = Request::CallTool {
@@ -157,11 +195,14 @@ fn request_call_tool_round_trip() {
         name: "mcp_filesystem_read_file".into(),
         arguments: "{\"path\":\"x\"}".into(),
         exchanged: None,
+        call_id: None,
+        session_id: None,
     };
     let s = serde_json::to_string(&r).unwrap();
-    // A call with nothing exchanged is the frame it was before the
-    // field existed.
+    // A call with nothing exchanged and no call named is the frame it
+    // was before those fields existed.
     assert!(!s.contains("exchanged"), "{s}");
+    assert!(!s.contains("call_id") && !s.contains("session_id"), "{s}");
     let parsed: Request = serde_json::from_str(&s).unwrap();
     match parsed {
         Request::CallTool {
@@ -169,8 +210,11 @@ fn request_call_tool_round_trip() {
             name,
             arguments,
             exchanged,
+            call_id,
+            session_id,
         } => {
             assert_eq!(exchanged, None);
+            assert_eq!((call_id, session_id), (None, None));
             assert_eq!(id, 11);
             assert_eq!(name, "mcp_filesystem_read_file");
             assert!(arguments.contains("\"path\""));

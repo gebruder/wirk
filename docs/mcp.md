@@ -178,7 +178,7 @@ One block per entry: one credential, one host. The block, its `methods`, `basic`
 **What injection gives.**
 
 - The server and its sidecar hold a placeholder. The value is in no container environment, no secret file and nothing `docker inspect` reports.
-- The method and path of every request to the bound host are on the chain: one `mcp_credential_injected` row per request, written before it is made, naming the credential, the host, the method and the path without its query. A followed redirect is one more row. A request whose row cannot be written is not made.
+- The method and path of every request to the bound host are on the chain: one `mcp_credential_injected` row per request, written before it is made, naming the credential, the host, the method and the path without its query, and the tool call under way at the server (`call_id`, `session_id`) when there is one. A followed redirect is one more row. A request whose row cannot be written is not made.
 - There is no direct route to the bound host. The broker refuses a CONNECT or plain-HTTP request to it from an injected server, whatever `egress.hosts` lists, with a `sandbox_egress_verdict` row of reason `injected_host`.
 - The gateway mints the placeholder and its leak detection knows it. A tool result, a message or a model request that carries it is refused with a `leak_refused` row naming `<credential> (placeholder)`.
 
@@ -350,6 +350,8 @@ Treat such a server like a third-party CLI: audit the source and the package pro
 | `mcp_server_exited` | A contained server's container exited, with its exit code: on its own, or stopped by the proxy at shutdown (`stopped_by_proxy: true`). |
 | `mcp_server_restart` / `mcp_server_restart_abandoned` | See [Restarts](#restarts). |
 | `sandbox_egress_verdict` | One per connection the server's sidecar hands to the broker, with `mcp_server` set. A request the sidecar turns away before asking (a head that is too large, times out or does not parse) gets no row. |
+
+Calls to an agent's servers are made one at a time, so while a tool call runs at a server, what the server does is done for that call. An `mcp_credential_injected`, `mcp_inject_refused` or `sandbox_egress_verdict` row written then carries the call's `call_id`, the id on the agent's `assistant_tool_calls` and `tool_result` rows, and `session_id`, the lane the call came from, so two lanes of one agent calling the same server are told apart. Both are absent on a row written with no call under way (the server's own start-up, or work it does after a call has returned), and on every start, exit, restart and load row. The proxy sends neither to the server.
 
 The gateway writes one more on its own `gateway-mcp-credentials` lane:
 

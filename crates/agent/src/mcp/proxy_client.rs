@@ -217,6 +217,8 @@ impl McpProxyClient {
             name: name.to_string(),
             arguments: arguments.to_string(),
             exchanged: exchanged.cloned(),
+            call_id: None,
+            session_id: None,
         };
         let resp = self.rpc(req).await?;
         match resp {

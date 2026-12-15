@@ -715,6 +715,7 @@ impl InjectSource for McpSource {
         path: &str,
         exchanged_for: Option<String>,
     ) -> Result<(), String> {
+        let call = self.credentials.calls().of(&self.agent_id, &self.server);
         self.record(SessionEvent::McpCredentialInjected {
             server_name: self.server.clone(),
             agent_id: self.agent_id.clone(),
@@ -723,8 +724,8 @@ impl InjectSource for McpSource {
             method: method.to_string(),
             path: path.to_string(),
             exchanged_for,
-            call_id: None,
-            session_id: None,
+            call_id: call.call_id,
+            session_id: call.session_id,
         })
     }
 
@@ -735,6 +736,7 @@ impl InjectSource for McpSource {
         path: &str,
         reason: McpInjectRefusal,
     ) -> Result<(), String> {
+        let call = self.credentials.calls().of(&self.agent_id, &self.server);
         self.record(SessionEvent::McpInjectRefused {
             server_name: self.server.clone(),
             agent_id: self.agent_id.clone(),
@@ -742,8 +744,8 @@ impl InjectSource for McpSource {
             method: method.to_string(),
             path: path.to_string(),
             reason,
-            call_id: None,
-            session_id: None,
+            call_id: call.call_id,
+            session_id: call.session_id,
         })
     }
 }
@@ -2123,6 +2125,55 @@ mod tests {
             assert_eq!(refused[0].2, reason, "{raw:?}");
             assert!(rig.injected().is_empty());
         }
+    }
+
+    /// A request turned away while a call is under way at the server
+    /// names that call and its session, as one made with the credential
+    /// does; one turned away between calls names none.
+    #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
+    #[tokio::test]
+    async fn a_refused_injection_names_the_call_under_way() {
+        use crate::credentials::CallRef;
+        let rig = rig(|_, _| ok("{}")).await;
+        let call = |id: &str, session: &str| CallRef {
+            call_id: Some(id.into()),
+            session_id: Some(session.into()),
+        };
+        let calls = rig.credentials.calls();
+        {
+            let _elsewhere = calls.during("agent-1", "linear", call("call-other", "lane-b"));
+            let _under_way = calls.during("agent-1", "github", call("call-9", "lane-a"));
+            rig.send(&get("/api/uploads/x")).await;
+            rig.send(&get("/api/v3/user")).await;
+        }
+        rig.send(&get("/api/uploads/x")).await;
+
+        let named: Vec<(&str, Option<String>, Option<String>)> = rig
+            .rows()
+            .into_iter()
+            .filter_map(|e| match e {
+                SessionEvent::McpInjectRefused {
+                    call_id,
+                    session_id,
+                    ..
+                } => Some(("refused", call_id, session_id)),
+                SessionEvent::McpCredentialInjected {
+                    call_id,
+                    session_id,
+                    ..
+                } => Some(("injected", call_id, session_id)),
+                _ => None,
+            })
+            .collect();
+        let lane_a = || (Some("call-9".to_string()), Some("lane-a".to_string()));
+        assert_eq!(
+            named,
+            [
+                ("refused", lane_a().0, lane_a().1),
+                ("injected", lane_a().0, lane_a().1),
+                ("refused", None, None),
+            ]
+        );
     }
 
     /// A head over the limit, and bytes that are not HTTP/1.1, are

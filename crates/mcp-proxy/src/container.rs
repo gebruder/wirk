@@ -904,6 +904,7 @@ pub async fn start_route(
     plan: &ContainerPlan,
     audit: Option<Arc<dyn SessionLog>>,
     inject: Option<(Arc<dyn wirken_sandbox::egress::InjectRoute>, String)>,
+    calls: Option<Arc<crate::credentials::CallsUnderWay>>,
 ) -> Result<ServerRoute, String> {
     let binary = host.ready_sidecar_binary()?;
     let id = crate::mcp_transport::random_suffix();
@@ -929,6 +930,7 @@ pub async fn start_route(
             .and(plan.inject.as_ref())
             .map(|i| i.host.clone()),
         audit,
+        calls,
     };
     let relay_binary = spec.binary.clone();
     let route = wirken_sandbox::egress_net::provision(docker, spec, Arc::new(policy)).await?;
@@ -950,6 +952,7 @@ pub async fn start_route(
     _plan: &ContainerPlan,
     _audit: Option<Arc<dyn SessionLog>>,
     _inject: Option<(Arc<dyn wirken_sandbox::egress::InjectRoute>, String)>,
+    _calls: Option<Arc<crate::credentials::CallsUnderWay>>,
 ) -> Result<ServerRoute, String> {
     Err("the egress broker needs a Unix socket, which this host does not have".into())
 }
@@ -2297,7 +2300,7 @@ read rest"#;
         .unwrap();
         let log: Arc<dyn SessionLog> =
             Arc::new(wirken_audit::SqliteSessionLog::open_in_memory().unwrap());
-        let route = start_route(&docker, &host, &plan, Some(log.clone()), None)
+        let route = start_route(&docker, &host, &plan, Some(log.clone()), None, None)
             .await
             .unwrap();
         let network = route.facts().network;
@@ -2578,6 +2581,7 @@ read rest"#;
             &plan,
             Some(log.clone()),
             Some((injector, placeholder.clone())),
+            None,
         )
         .await
         .unwrap();
