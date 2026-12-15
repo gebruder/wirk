@@ -32,6 +32,7 @@ moves every process at once.
 | `budget.json` | Per-agent budgets: USD and model-time ceilings | Manual |
 | `budget.db` | Durable per-agent ledger of spend and model time | `wirken run` |
 | `mcp.json` | MCP server config | Manual or org config |
+| `mcp-proxy.json` | MCP call bounds. Keys read: `call_wait_secs`, how long a call waits for a server another call holds (default 20), and `call_timeout_secs`, how long a call waits for each answer (default 30); each 1 to 3600. Read by the MCP proxy at start; a file that does not parse, or a value out of range, stops the proxy. See [mcp.md](mcp.md#calls-at-a-server) | Manual |
 | `tool_policy.json` | Org allow and deny tool lists | `wirken setup --org` |
 | `org.url` | Organization config endpoint | `wirken setup --org` |
 | `registry-root.pub` | Operator skill-registry root (mode 0o644) | `wirken skills trust-root` |

@@ -248,6 +248,23 @@ On startup, `wirken-mcp-proxy`:
 
 When the LLM calls an MCP tool, the proxy routes the call to the correct server via `tools/call` and returns the result. When the gateway stops, the proxy stops and removes every container, sidecar, network and secret file it started. A gateway killed outright is noticed too: the proxy holds a connection open on the gateway's refresh socket, and when it closes the proxy shuts down the same way and exits. The removal at startup (step 1) stays as the backstop.
 
+### Calls at a server
+
+Each server of each agent takes one tool call at a time; calls to any other server, the same agent's or another's, run beside it. A slow or hung call holds up only the calls waiting for its own server. Two bounds, from `mcp-proxy.json` in the data directory, read when the proxy starts:
+
+| Key | Default | What it bounds |
+|---|---|---|
+| `call_wait_secs` | 20 | How long a call waits for its server while another call holds it. Past it the call is not made: nothing reaches the server, the agent is told the server was held by another call, and an `mcp_call_refused` row (`reason` `server_busy`, `waited_ms`, the call's `call_id` and `session_id`) is written on `gateway-mcp`. |
+| `call_timeout_secs` | 30 | How long a call that holds its server waits for each answer. Past it the call fails with `MCP server timed out after Ns`, as a hung call did before the key existed, and the server takes the next call. A stdio server still being sent a request at that point, because it stopped reading its input, is stopped, since its input holds half a request; a contained one is started again by its supervisor. |
+
+```json
+{ "call_wait_secs": 20, "call_timeout_secs": 30 }
+```
+
+Each is a whole number of seconds from 1 to 3600. A file that does not parse, or a value out of range, stops the proxy with an error naming the file and the key; any other key is named in a warning and ignored. The agent gives up on a call after 60 seconds whatever the proxy does, so a wait and a timeout that add up to 60 or more are named in a warning: past it the agent has stopped listening while the proxy still holds the call.
+
+Stopping an agent, or a server its supervisor retires, takes it out at once and stops it when the call under way at it has ended, bounded by the same timeout.
+
 ### Restarts
 
 When a contained server's container exits, the proxy writes `mcp_server_exited`, removes it, and starts the server again, running `initialize` and `tools/list` before the new run takes calls. Each agent turn asks the proxy for its current tool list, so the next turn offers the tools the restarted server has, including a server that was not up when the gateway started. Each restart is an `mcp_server_restart` row with its cause (`exited`, `start_failed`, `initialize_failed`, or `credential_changed` for a restart a vault change asked for, which has no delay) and delay. The delay starts at one second, doubles to a minute, and goes back to one second after a run that stayed up for a minute. After eight runs in a row that never complete `initialize`, the proxy writes `mcp_server_restart_abandoned`, logs an error, and stops trying until the gateway restarts. A server that initializes and later exits is restarted without limit.

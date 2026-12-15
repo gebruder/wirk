@@ -13,6 +13,7 @@
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub mod auth;
+pub mod call_bounds;
 pub mod container;
 pub mod credentials;
 pub mod egress;

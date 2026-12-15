@@ -80,7 +80,12 @@ pub async fn run(credentials: ProxyCredentials) -> Result<(), ProxyError> {
             );
         }
     }
-    let mut registry = ProxyRegistry::new().with_sandbox(sandbox);
+    // How long a call waits for its server and holds it, from
+    // `mcp-proxy.json`. A file that does not hold stops the proxy here.
+    let bounds = crate::call_bounds::load(&data_dir).map_err(ProxyError::Config)?;
+    let mut registry = ProxyRegistry::new()
+        .with_sandbox(sandbox)
+        .with_bounds(bounds);
 
     // Open the audit log so MCP signature-verify outcomes land on the
     // `gateway-mcp` sentinel session. The proxy is the sole writer of

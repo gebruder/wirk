@@ -116,7 +116,14 @@ pub struct StdioTransport {
     stdin: Pin<Box<dyn AsyncWrite + Send>>,
     reader: Pin<Box<dyn AsyncBufRead + Send>>,
     next_id: u64,
+    /// How long a request waits for its answer.
+    request_timeout: std::time::Duration,
 }
+
+/// How long a request to an MCP server waits for its answer until the
+/// proxy is told otherwise: the request timeout a call is given replaces
+/// it before the call is made.
+pub const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The confinement an MCP server run with the sandbox off gets on the
 /// host: Landlock and the socket filter, built, the scratch
@@ -362,6 +369,7 @@ impl StdioTransport {
             stdin: Box::pin(stdin),
             reader: Box::pin(BufReader::new(stdout)),
             next_id: 1,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
 
@@ -487,6 +495,7 @@ impl StdioTransport {
             stdin: attached.input,
             reader: Box::pin(tokio_util::io::StreamReader::new(Box::pin(stdout))),
             next_id: 1,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
 
@@ -522,7 +531,7 @@ impl StdioTransport {
             .await
             .map_err(|e| ProxyError::Mcp(format!("flush stdin: {e}")))?;
 
-        let timeout = std::time::Duration::from_secs(30);
+        let timeout = self.request_timeout;
         let response = tokio::time::timeout(timeout, self.read_response(id)).await;
 
         match response {
@@ -689,6 +698,8 @@ pub struct HttpTransport {
     session: Option<reqwest::header::HeaderValue>,
     /// `protocolVersion` from the `initialize` result.
     protocol_version: Option<reqwest::header::HeaderValue>,
+    /// How long a request may take, its answer read whole.
+    request_timeout: std::time::Duration,
 }
 
 /// What a client accepts on a POST: both reply forms, as every revision
@@ -699,6 +710,21 @@ const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 /// The largest event a reply stream may carry. A stream is read one
 /// event at a time; a larger event fails the call.
 const MAX_STREAM_EVENT: usize = 16 * 1024 * 1024;
+
+/// An HTTP failure as the call reports it: one that ran out of time is
+/// the server's timeout, as a stdio server's is; any other is named with
+/// `what`.
+fn http_error(
+    e: reqwest::Error,
+    timeout: std::time::Duration,
+    what: impl FnOnce() -> String,
+) -> ProxyError {
+    if e.is_timeout() {
+        ProxyError::Mcp(format!("MCP server timed out after {}s", timeout.as_secs()))
+    } else {
+        ProxyError::Mcp(format!("{}: {e}", what()))
+    }
+}
 
 impl HttpTransport {
     /// Construct an HTTP transport for `url` with the given auth
@@ -727,6 +753,7 @@ impl HttpTransport {
             next_id: 1,
             session: None,
             protocol_version: None,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
 
@@ -735,6 +762,7 @@ impl HttpTransport {
         let mut req = self
             .client
             .post(&self.url)
+            .timeout(self.request_timeout)
             .json(payload)
             .header(reqwest::header::ACCEPT, ACCEPT_BOTH);
         if let Some(session) = &self.session {
@@ -804,7 +832,7 @@ impl HttpTransport {
         let resp = req
             .send()
             .await
-            .map_err(|e| ProxyError::Mcp(format!("MCP HTTP {method}: {e}")))?;
+            .map_err(|e| http_error(e, self.request_timeout, || format!("MCP HTTP {method}")))?;
 
         let status = resp.status();
         if let Some(redirected) = redirect_refusal(method, status, resp.headers()) {
@@ -851,11 +879,13 @@ impl HttpTransport {
                     .starts_with("text/event-stream")
             });
         let parsed: JsonRpcResponse = if stream {
-            response_from_stream(method, id, resp).await?
+            response_from_stream(method, id, resp, self.request_timeout).await?
         } else {
-            resp.json()
-                .await
-                .map_err(|e| ProxyError::Mcp(format!("MCP HTTP {method} body parse: {e}")))?
+            resp.json().await.map_err(|e| {
+                http_error(e, self.request_timeout, || {
+                    format!("MCP HTTP {method} body parse")
+                })
+            })?
         };
         if initialize && parsed.error.is_none() {
             self.session = session;
@@ -909,13 +939,14 @@ async fn response_from_stream(
     method: &str,
     id: u64,
     mut resp: reqwest::Response,
+    timeout: std::time::Duration,
 ) -> Result<JsonRpcResponse, ProxyError> {
     let mut events = EventStream::default();
     loop {
         let chunk = resp
             .chunk()
             .await
-            .map_err(|e| ProxyError::Mcp(format!("MCP HTTP {method} event stream: {e}")))?;
+            .map_err(|e| http_error(e, timeout, || format!("MCP HTTP {method} event stream")))?;
         let ended = chunk.is_none();
         let data = match chunk {
             Some(bytes) => events.feed(&bytes),
@@ -1124,6 +1155,19 @@ impl Transport {
             Transport::Stdio(t) => t.notify(method, params).await,
             Transport::Http(t) => t.notify(method, params).await,
         }
+    }
+
+    /// How long each request from now on waits for its answer.
+    pub fn set_request_timeout(&mut self, timeout: std::time::Duration) {
+        match self {
+            Transport::Stdio(t) => t.request_timeout = timeout,
+            Transport::Http(t) => t.request_timeout = timeout,
+        }
+    }
+
+    /// Whether the server is a process the proxy writes requests to.
+    pub fn is_stdio(&self) -> bool {
+        matches!(self, Transport::Stdio(_))
     }
 
     /// The last lines a contained server wrote to stderr.

@@ -148,7 +148,11 @@ impl ServerSlot {
 pub(crate) struct Routed {
     server: String,
     tool: String,
+    /// The name the agent called, `mcp_{server}_{tool}`.
+    called: String,
     slot: Arc<ServerSlot>,
+    bounds: crate::call_bounds::CallBounds,
+    audit: Option<Arc<dyn SessionLog>>,
     /// The credentials and audience of a server whose entry asks for a
     /// token exchange, for a call made with an exchanged token.
     exchange: Option<(SharedCredentials, String)>,
@@ -163,7 +167,30 @@ impl Routed {
         exchanged: Option<&crate::wire::ExchangedToken>,
         call: &crate::credentials::CallRef,
     ) -> Result<McpToolResult, ProxyError> {
-        let mut held = self.slot.client.lock().await;
+        // A server another call holds is waited for, as long as the
+        // bounds allow. Past that the call is refused, with a row, and
+        // nothing reaches the server.
+        let waiting = std::time::Instant::now();
+        let Ok(mut held) = tokio::time::timeout(self.bounds.wait, self.slot.client.lock()).await
+        else {
+            record(
+                self.audit.as_ref(),
+                SessionEvent::McpCallRefused {
+                    server_name: self.server.clone(),
+                    agent_id: agent_id.to_string(),
+                    tool: self.called.clone(),
+                    reason: wirken_audit::McpCallRefusal::ServerBusy,
+                    waited_ms: u64::try_from(waiting.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    call_id: call.call_id.clone(),
+                    session_id: call.session_id.clone(),
+                },
+            );
+            return Err(ProxyError::Mcp(format!(
+                "server '{}' was held by another call for {}s; the call was not made",
+                self.server,
+                self.bounds.wait.as_secs()
+            )));
+        };
         let Some(client) = held.as_mut() else {
             return Err(ProxyError::Mcp(format!(
                 "server '{}' was stopped; the call was not made",
@@ -175,22 +202,63 @@ impl Routed {
             .calls
             .as_ref()
             .map(|calls| calls.during(agent_id, &self.server, call.clone()));
-        let (Some(token), Some((credentials, audience))) = (exchanged, &self.exchange) else {
-            return client.call_tool(&self.tool, arguments).await;
+        // Each answer is waited for `hold` by the transport, and fails
+        // as a hung call does. The whole call is held to a little more,
+        // for what the transport does not time: a stdio server that
+        // stops reading its input before the request is written.
+        let hold = self.bounds.hold;
+        client.set_request_timeout(hold);
+        let stdio = client.is_stdio();
+        let made = {
+            let exchange = match (exchanged, &self.exchange) {
+                (Some(token), Some((credentials, audience))) => Some((
+                    token,
+                    credentials.exchanged_during(
+                        agent_id,
+                        &self.server,
+                        crate::credentials::ExchangedCall {
+                            audience: audience.clone(),
+                            token: token.clone(),
+                        },
+                    ),
+                )),
+                _ => None,
+            };
+            let calling = async {
+                match &exchange {
+                    Some((token, _)) => {
+                        client
+                            .call_tool_as(&self.tool, arguments, Some(token))
+                            .await
+                    }
+                    None => client.call_tool(&self.tool, arguments).await,
+                }
+            };
+            tokio::time::timeout(hold + HOLD_MARGIN, calling).await
         };
-        let _held = credentials.exchanged_during(
-            agent_id,
-            &self.server,
-            crate::credentials::ExchangedCall {
-                audience: audience.clone(),
-                token: token.clone(),
-            },
-        );
-        client
-            .call_tool_as(&self.tool, arguments, Some(token))
-            .await
+        match made {
+            Ok(result) => result,
+            Err(_) => {
+                // A stdio server whose request was cut off mid-write has
+                // half a line on its input: it is stopped, and one in a
+                // container is restarted by its supervisor.
+                if stdio && let Some(mut stuck) = held.take() {
+                    tokio::spawn(async move {
+                        stuck.shutdown().await;
+                    });
+                }
+                Err(ProxyError::Mcp(format!(
+                    "MCP server timed out after {}s",
+                    hold.as_secs()
+                )))
+            }
+        }
     }
 }
+
+/// What the whole of a call may take past the transport's own timeout on
+/// each answer, before it is cut off.
+const HOLD_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// An agent's servers taken out of the registry, to be stopped after its
 /// lock is released.
@@ -268,6 +336,8 @@ pub struct ProxyRegistry {
     deferred: std::collections::HashSet<String>,
     /// Where shutdown records the containers it stopped.
     audit: Option<Arc<dyn SessionLog>>,
+    /// How long a call may wait for a server, and hold it.
+    bounds: crate::call_bounds::CallBounds,
     /// Stdio servers run without a container, kept to start one again
     /// when a vault value it reads changes. Contained ones have a
     /// supervisor for that.
@@ -301,6 +371,7 @@ impl ProxyRegistry {
             supervised_agents: Default::default(),
             deferred: Default::default(),
             audit: None,
+            bounds: crate::call_bounds::CallBounds::default(),
             host_servers: Vec::new(),
             skipped: HashMap::new(),
         }
@@ -395,6 +466,13 @@ impl ProxyRegistry {
             restarted.push(format!("{agent_id}/{server}"));
         }
         restarted
+    }
+
+    /// Hold calls to `bounds`: how long one waits for its server, and
+    /// how long it holds it.
+    pub fn with_bounds(mut self, bounds: crate::call_bounds::CallBounds) -> Self {
+        self.bounds = bounds;
+        self
     }
 
     /// Use `host` to start contained stdio servers.
@@ -895,7 +973,10 @@ impl ProxyRegistry {
             return Ok(Routed {
                 server: server_name.clone(),
                 tool: tool_name.to_string(),
+                called: prefixed_name.to_string(),
                 slot: slot.clone(),
+                bounds: self.bounds,
+                audit: self.audit.clone(),
                 exchange,
             });
         }

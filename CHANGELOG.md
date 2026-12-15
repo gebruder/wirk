@@ -26,6 +26,15 @@ tagged.
 
 ### Added
 
+- Two bounds on an MCP tool call, in a new `mcp-proxy.json`: `call_wait_secs`
+  (default 20), how long a call waits for a server another call holds, after
+  which it is not made and an `mcp_call_refused` row is written; and
+  `call_timeout_secs` (default 30), how long a call waits for each answer,
+  after which it fails as a hung call does and the server takes the next call.
+  A stdio server that stopped reading its input is stopped at the timeout
+  ([mcp.md](docs/mcp.md#calls-at-a-server)). **For wirken-siem:** new kind
+  `mcp_call_refused`, with `server_name`, `agent_id`, `tool`, `reason`
+  (`server_busy`), `waited_ms`, and optional `call_id` and `session_id`.
 - A row the MCP proxy writes on the `gateway-mcp` lane while a tool call is
   under way at a server, an injected or refused request on its credential
   route or a verdict on its egress, names that call: the agent sends the
@@ -98,7 +107,7 @@ tagged.
   servers, the same agent's or another's, run beside it, so a slow or hung
   call holds up only its own server. Stopping an agent or a server waits for
   the call under way at it without holding up the rest
-  ([mcp.md](docs/mcp.md#signing-mcp-entries)).
+  ([mcp.md](docs/mcp.md#calls-at-a-server)).
 - A staged Lyrik finding whose strings hold raw control characters is rewritten
   with them escaped after each walk turn, and one that still cannot be parsed
   is dropped on its own and listed under `unparseable_findings`; the rest of

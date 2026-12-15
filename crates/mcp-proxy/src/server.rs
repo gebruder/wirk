@@ -799,4 +799,217 @@ mod concurrency_tests {
         assert!(!hanging.is_finished(), "the hanging call ended first");
         assert!(ok(&hanging.await.unwrap()));
     }
+
+    fn bounded(wait_ms: u64, hold_ms: u64) -> Arc<Mutex<ProxyRegistry>> {
+        Arc::new(Mutex::new(ProxyRegistry::new().with_bounds(
+            crate::call_bounds::CallBounds {
+                wait: Duration::from_millis(wait_ms),
+                hold: Duration::from_millis(hold_ms),
+            },
+        )))
+    }
+
+    /// Two lanes call one server while it holds each call longer than
+    /// the other may wait. One call is made; the other gives up at the
+    /// bound, reaches nothing, and is refused with a row that names it
+    /// and how long it waited.
+    #[tokio::test]
+    async fn a_call_waiting_past_the_bound_is_refused_with_a_row() {
+        let log = log();
+        let gauge = Arc::new(Gauge::default());
+        let registry = bounded(200, 5_000);
+        let credentials: SharedCredentials = Arc::new(ProxyCredentials::none());
+        let held = Answer {
+            hold: Duration::from_millis(1_000),
+            want: 0,
+        };
+        let url = acting_server("agent-a", "crm", &credentials, &log, gauge.clone(), held);
+        load(&registry, "agent-a", &credentials, &[("crm", &url)], &log).await;
+        let first = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                call(
+                    &registry,
+                    "agent-a",
+                    "mcp_crm_work",
+                    "call-1",
+                    "telegram:alice",
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = Instant::now();
+        let second = call(
+            &registry,
+            "agent-a",
+            "mcp_crm_work",
+            "call-2",
+            "proxy-client:bob",
+        )
+        .await;
+        let waited = started.elapsed();
+        assert!(ok(&first.await.unwrap()));
+        match &second {
+            Response::Error { message, .. } => {
+                assert!(message.contains("held by another call"), "{message}")
+            }
+            other => panic!("the second call was not refused: {other:?}"),
+        }
+        assert!(
+            waited >= Duration::from_millis(200) && waited < Duration::from_millis(900),
+            "the refusal came after {waited:?}"
+        );
+        assert_eq!(
+            gauge.spans.lock().unwrap().len(),
+            1,
+            "the refused call reached the server"
+        );
+
+        let rows = log
+            .get_since(
+                &log.handle_for(SessionId::new(crate::mcp_registry::MCP_SENTINEL_SESSION)),
+                0,
+            )
+            .unwrap();
+        let refused: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match &r.event {
+                SessionEvent::McpCallRefused {
+                    server_name,
+                    tool,
+                    reason,
+                    waited_ms,
+                    call_id,
+                    session_id,
+                    ..
+                } => Some((
+                    server_name.clone(),
+                    tool.clone(),
+                    *reason,
+                    *waited_ms,
+                    call_id.clone(),
+                    session_id.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        let (server, tool, reason, waited_ms, call_id, session_id) = refused[0].clone();
+        assert_eq!((server.as_str(), tool.as_str()), ("crm", "mcp_crm_work"));
+        assert_eq!(reason, wirken_audit::McpCallRefusal::ServerBusy);
+        assert!(waited_ms >= 200, "{waited_ms}");
+        assert_eq!(
+            (call_id.as_deref(), session_id.as_deref()),
+            (Some("call-2"), Some("proxy-client:bob"))
+        );
+        let lanes = HashMap::from([("call-1", "telegram:alice")]);
+        assert_eq!(assert_rows_name_their_calls(&log, &lanes), 2);
+    }
+
+    /// A call whose server does not answer within its timeout ends as a
+    /// hung call does, with the server's timeout, and lets the server
+    /// go: the next call to it is not held behind the one that hung.
+    #[tokio::test]
+    async fn a_call_past_its_timeout_is_ended_and_lets_its_server_go() {
+        let log = log();
+        let registry = bounded(5_000, 300);
+        let credentials: SharedCredentials = Arc::new(ProxyCredentials::none());
+        let hangs = Answer {
+            hold: Duration::from_secs(3),
+            want: 0,
+        };
+        let url = acting_server(
+            "agent-a",
+            "slow",
+            &credentials,
+            &log,
+            Arc::new(Gauge::default()),
+            hangs,
+        );
+        load(&registry, "agent-a", &credentials, &[("slow", &url)], &log).await;
+        let started = Instant::now();
+        let (a, b) = tokio::join!(
+            call(&registry, "agent-a", "mcp_slow_work", "call-1", "lane-a"),
+            call(&registry, "agent-a", "mcp_slow_work", "call-2", "lane-b"),
+        );
+        for response in [&a, &b] {
+            match response {
+                Response::CallToolResult {
+                    success: false,
+                    output,
+                    ..
+                } => {
+                    assert!(output.contains("timed out"), "{output}")
+                }
+                Response::Error { message, .. } => {
+                    assert!(message.contains("timed out"), "{message}")
+                }
+                other => panic!("a call outlived its timeout: {other:?}"),
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(2_000),
+            "the two calls took {:?}, more than two timeouts",
+            started.elapsed()
+        );
+    }
+
+    /// A stdio server that answers its start and then stops reading its
+    /// input. A call whose request is larger than a pipe holds cannot be
+    /// written whole; at its timeout it is ended, and the server, its
+    /// input left half-written, is stopped: the next call is told so
+    /// instead of reaching a server reading half a request.
+    #[cfg_attr(miri, ignore = "starts a process; miri cannot")]
+    #[tokio::test]
+    async fn a_stdio_server_that_stops_reading_is_stopped_at_the_timeout() {
+        let script = r#"read a; printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"t","version":"1"}}}\n'; read b; read c; printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"work","description":"d","inputSchema":{"type":"object","properties":{}}}]}}\n'; sleep 300"#;
+        let stdio = crate::mcp_transport::StdioTransport::spawn(
+            "sh",
+            &["-c".to_string(), script.to_string()],
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let mut client = crate::mcp_client::McpClient::new(
+            "deaf".into(),
+            crate::mcp_transport::Transport::Stdio(Box::new(stdio)),
+        );
+        crate::mcp_registry::init_and_list(&mut client, "agent-a")
+            .await
+            .unwrap();
+        let registry = bounded(5_000, 400);
+        registry
+            .lock()
+            .await
+            .install("agent-a", "deaf", client, None);
+
+        let big = "x".repeat(4 << 20);
+        let request = Request::CallTool {
+            id: 1,
+            name: "mcp_deaf_work".into(),
+            arguments: serde_json::json!({ "blob": big }).to_string(),
+            exchanged: None,
+            call_id: Some("call-1".into()),
+            session_id: Some("lane-a".into()),
+        };
+        let started = Instant::now();
+        let response = dispatch("agent-a", request, &registry).await;
+        match &response {
+            Response::Error { message, .. } => assert!(message.contains("timed out"), "{message}"),
+            other => panic!("the call was not ended: {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "ended after {:?}",
+            started.elapsed()
+        );
+        let next = call(&registry, "agent-a", "mcp_deaf_work", "call-2", "lane-a").await;
+        match &next {
+            Response::Error { message, .. } => {
+                assert!(message.contains("was stopped"), "{message}")
+            }
+            other => panic!("the next call reached the server: {other:?}"),
+        }
+    }
 }

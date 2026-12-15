@@ -229,6 +229,16 @@ impl McpClient {
         &self.tools
     }
 
+    /// How long each request from now on waits for its answer.
+    pub fn set_request_timeout(&mut self, timeout: std::time::Duration) {
+        self.transport.set_request_timeout(timeout);
+    }
+
+    /// Whether the server is a process the proxy writes requests to.
+    pub fn is_stdio(&self) -> bool {
+        self.transport.is_stdio()
+    }
+
     /// Shut down the MCP server: ask it to stop, then stop it whether or
     /// not it answered within a second.
     /// The last lines a contained server wrote to stderr.
