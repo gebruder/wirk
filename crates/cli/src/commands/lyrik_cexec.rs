@@ -381,7 +381,12 @@ pub fn parse_report(output: &str) -> Option<Report> {
         (kind, None)
     } else {
         let (loc, msg) = head.split_once(": runtime error: ")?;
-        let words: Vec<&str> = msg.split_whitespace().take(3).collect();
+        // The message up to its operands or its type: "signed integer
+        // overflow", "member access within null pointer".
+        let msg = msg.split(" of type").next().unwrap_or(msg);
+        let msg = msg.split(" for type").next().unwrap_or(msg);
+        let msg = msg.split(':').next().unwrap_or(msg);
+        let words: Vec<&str> = msg.split_whitespace().take(6).collect();
         (format!("ubsan: {}", words.join(" ")), file_line(loc.trim()))
     };
     let mut frames = Vec::new();
@@ -1733,6 +1738,8 @@ pub fn driver_source(d: &Driver) -> Result<String, String> {
 /// A staged C memory-safety finding and the driver its walk staged.
 struct Case {
     walk: String,
+    /// The finding's memory-safety classes.
+    classes: Vec<String>,
     stable_id: String,
     file: String,
     line: usize,
@@ -1798,8 +1805,20 @@ fn cases(staging: &Path, walks: &[String]) -> Vec<Case> {
                 Some(Err(e)) => (None, Some(e)),
                 None => (None, None),
             };
+            let classes: Vec<String> = match f.get("framing") {
+                Some(serde_json::Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+                Some(serde_json::Value::String(c)) => vec![c.clone()],
+                _ => Vec::new(),
+            }
+            .into_iter()
+            .filter(|c| MEMORY_SAFETY_CLASSES.contains(&c.as_str()))
+            .collect();
             out.push(Case {
                 walk: walk.clone(),
+                classes,
                 stable_id: id,
                 file: file.to_string(),
                 line,
@@ -2131,21 +2150,76 @@ fn judge_run(
     }
 }
 
+/// Whether a sanitizer report of `kind` shows a defect of one of
+/// `classes`. A null-pointer access or a SEGV shows only a null
+/// dereference: a driver that leaves an argument zeroed gets one
+/// anywhere.
+fn fits(kind: &str, classes: &[String]) -> bool {
+    let k = kind.to_ascii_lowercase();
+    let null = k == "segv" || k.contains("null pointer");
+    let bounds = k.contains("buffer-overflow")
+        || k.contains("out of bounds")
+        || k.contains("out-of-bounds")
+        || k == "stack-overflow"
+        || k.contains("negative-size-param")
+        || k.contains("param-overlap");
+    let freed = [
+        "use-after-free",
+        "use-after-return",
+        "use-after-scope",
+        "use-after-poison",
+    ]
+    .iter()
+    .any(|f| k.contains(f));
+    let double = ["double-free", "bad-free", "alloc-dealloc-mismatch"]
+        .iter()
+        .any(|f| k.contains(f));
+    let arith = k.starts_with("ubsan:")
+        && !null
+        && ["overflow", "negation", "shift", "not representable"]
+            .iter()
+            .any(|f| k.contains(f));
+    classes.iter().any(|c| match c.as_str() {
+        "heap_overflow"
+        | "buffer_overflow"
+        | "stack_overflow"
+        | "out_of_bounds"
+        | "out_of_bounds_read"
+        | "out_of_bounds_write" => bounds,
+        "use_after_free" | "dangling_reference" | "double_free" => freed || double,
+        "integer_overflow" | "integer_underflow" => arith || bounds,
+        "null_dereference" | "null_pointer_dereference" => null,
+        "uninitialized_memory" => k.contains("uninitialized"),
+        "type_confusion" => bounds || k.contains("misaligned"),
+        "memory_safety" | "memory_corruption" => bounds || freed || double || arith,
+        _ => false,
+    })
+}
+
 /// A built harness's record from its two runs: reproduced only when
-/// the first run's report lands in the cited function and the replay
-/// in a fresh container shows the same kind at the same place.
+/// the first run's report lands in the cited function, is of a kind
+/// that shows a defect of the finding's classes, and the replay in a
+/// fresh container shows the same kind at the same place.
 fn settle(
     mut ex: Executed,
     first: &str,
     replay: &str,
     function: &str,
     span: (usize, usize),
+    classes: &[String],
 ) -> Executed {
     let file = ex.file.clone();
     match judge_run(first, function, &file, span) {
         Ok((kind, location)) => {
             ex.kind = Some(kind.clone());
             ex.location = Some(location.clone());
+            if !fits(&kind, classes) {
+                let why = format!(
+                    "a {kind} report in `{function}`, which does not show a {} defect",
+                    classes.join(" or ")
+                );
+                return ex.not_reproduced(why);
+            }
             let why = match judge_run(replay, function, &file, span) {
                 Ok((k2, l2)) if k2 == kind && l2 == location => {
                     ex.status = "reproduced".into();
@@ -2297,7 +2371,14 @@ pub async fn run(
             continue;
         };
         ex.path = Some(path.to_string());
-        out.push(settle(ex, &first, &replay, &function, (s, e)));
+        out.push(settle(
+            ex,
+            &first,
+            &replay,
+            &function,
+            (s, e),
+            &case.classes,
+        ));
     }
     let _ = std::fs::write(
         staging.join(EXECUTED_FILE),
@@ -2493,7 +2574,13 @@ lyrik-exit=1
         assert_eq!(parse_report(double).unwrap().kind, "double-free");
         let ub = "lib/a.c:40:9: runtime error: signed integer overflow: 1 + 2147483647\n    #0 0x1 in add lib/a.c:40\n";
         let r = parse_report(ub).unwrap();
-        assert_eq!(r.kind, "ubsan: signed integer overflow:");
+        assert_eq!(r.kind, "ubsan: signed integer overflow");
+        let null =
+            "a.c:9:3: runtime error: member access within null pointer of type 'struct X509'\n";
+        assert_eq!(
+            parse_report(null).unwrap().kind,
+            "ubsan: member access within null pointer"
+        );
         assert!(lands_in(&r, "zzz", "lib/a.c", (35, 45)));
         // Reaching an abort stub is not a reproduction.
         assert!(
@@ -2710,23 +2797,45 @@ int resize(buffer_st *b, size_t n)
             )
         };
         let span = (959, 1060);
-        let r = settle(ex(), ASAN, ASAN, "merge_handshake_packet", span);
+        let heap = vec!["heap_overflow".to_string()];
+        let r = settle(ex(), ASAN, ASAN, "merge_handshake_packet", span, &heap);
         assert!(r.reproduced());
         assert_eq!(r.kind.as_deref(), Some("heap-buffer-overflow"));
         assert_eq!(r.location.as_deref(), Some("lib/buffers.c:1035"));
         assert_eq!(r.replay.as_deref(), Some("agreed"));
 
-        let r = settle(ex(), ASAN, "lyrik-exit=0\n", "merge_handshake_packet", span);
+        let r = settle(
+            ex(),
+            ASAN,
+            "lyrik-exit=0\n",
+            "merge_handshake_packet",
+            span,
+            &heap,
+        );
         assert!(!r.reproduced());
         assert!(r.reason.unwrap().starts_with("the replay disagreed"));
 
-        let r = settle(ex(), "lyrik-exit=0\n", ASAN, "merge_handshake_packet", span);
+        let r = settle(
+            ex(),
+            "lyrik-exit=0\n",
+            ASAN,
+            "merge_handshake_packet",
+            span,
+            &heap,
+        );
         assert_eq!(
             r.reason.as_deref(),
             Some("the harness ran with no sanitizer report")
         );
 
-        let r = settle(ex(), ASAN, ASAN, "parse_handshake_header", (850, 958));
+        let r = settle(
+            ex(),
+            ASAN,
+            ASAN,
+            "parse_handshake_header",
+            (850, 958),
+            &heap,
+        );
         assert!(
             r.reason
                 .unwrap()
@@ -2740,6 +2849,7 @@ int resize(buffer_st *b, size_t n)
             &unextracted,
             "merge_handshake_packet",
             span,
+            &heap,
         );
         assert!(r.reason.unwrap().contains("which the harness stubs"));
     }
@@ -3011,5 +3121,52 @@ int resize(buffer_st *b, size_t n)
         let bit = x.source.find("typedef unsigned int bit;").unwrap();
         let st = x.source.find("struct s {").unwrap();
         assert!(bit < st, "{}", x.source);
+    }
+
+    /// A report counts only where its kind shows the finding's class: a
+    /// null-pointer access, which a zeroed argument gets anywhere, shows
+    /// only a null dereference.
+    #[test]
+    fn a_report_counts_only_when_its_kind_fits_the_class() {
+        let null = "crypto/x509/x509_vfy.c:1276:26: runtime error: member access within null pointer of type 'struct X509'\n    #0 0x1 in check_cert_crl crypto/x509/x509_vfy.c:1276\n    #1 0x2 in main lyrik-driver.c:12\n";
+        let ex = || Executed::new("lifetime-review", "x", "crypto/x509/x509_vfy.c", 1317);
+        let span = (1250, 1330);
+        let uaf = vec![
+            "dangling_reference".to_string(),
+            "use_after_free".to_string(),
+        ];
+        let r = settle(ex(), null, null, "check_cert_crl", span, &uaf);
+        assert!(!r.reproduced());
+        assert_eq!(
+            r.kind.as_deref(),
+            Some("ubsan: member access within null pointer")
+        );
+        assert!(
+            r.reason
+                .unwrap()
+                .contains("does not show a dangling_reference or use_after_free defect")
+        );
+        let nd = vec!["null_dereference".to_string()];
+        assert!(settle(ex(), null, null, "check_cert_crl", span, &nd).reproduced());
+
+        let cls = |c: &str| vec![c.to_string()];
+        assert!(fits("heap-buffer-overflow", &cls("heap_overflow")));
+        assert!(fits("heap-buffer-overflow", &cls("integer_overflow")));
+        assert!(!fits("SEGV", &cls("heap_overflow")));
+        assert!(!fits("SEGV", &cls("memory_safety")));
+        assert!(fits("double-free", &cls("double_free")));
+        assert!(fits("heap-use-after-free", &cls("double_free")));
+        assert!(fits(
+            "ubsan: signed integer overflow",
+            &cls("integer_overflow")
+        ));
+        assert!(!fits(
+            "ubsan: signed integer overflow",
+            &cls("use_after_free")
+        ));
+        assert!(!fits(
+            "ubsan: load of null pointer",
+            &cls("integer_overflow")
+        ));
     }
 }

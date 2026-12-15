@@ -1693,8 +1693,13 @@ with `-fsanitize=address,undefined` and runs it in the exec sandbox:
 
 The harness runs twice, the second time in a fresh container. It counts as
 reproduced only when a sanitizer report has the cited function in its stack
-(the cited function, or a function it calls), and the replay shows the same
-kind at the same place. A run that reaches a stub, a report elsewhere, a
+(the cited function, or a function it calls), the report's kind shows a defect
+of the finding's class, and the replay shows the same kind at the same place.
+An out-of-bounds access shows an overflow or out-of-bounds class, a
+use-after-free or double free shows a use-after-free, dangling-reference or
+double-free class, and an arithmetic overflow an integer class. A null-pointer
+access or a SEGV shows only a null dereference: a call that leaves an argument
+zeroed gets one anywhere. A run that reaches a stub, a report elsewhere, a
 timeout, no report, a harness that does not compile, a missing driver, or a
 run without `exec` (any mode but `gvisor` or `kata`) is not reproduced, with
 the reason.
