@@ -1099,7 +1099,19 @@ impl ToolRegistry {
         // Decided on the first call: a container under the runtime the
         // mode names, a refusal when that runtime cannot run one, or
         // the host when the operator set `off`.
-        match self.sandbox().await {
+        let chosen = self.sandbox().await;
+        // Files are masked by the container's mounts, which only a
+        // container has.
+        if !self.sandbox_config.masked_file_names.is_empty()
+            && !matches!(chosen, ExecSandbox::Container(_))
+        {
+            return Err(AgentError::Sandbox(format!(
+                "exec refused: files are masked from this command, and sandbox mode {} runs \
+                 no container to mask them in",
+                self.sandbox_config.mode.config_name()
+            )));
+        }
+        match chosen {
             ExecSandbox::Container(sandbox) => {
                 let egress = self.sandbox_egress.read().ok().and_then(|g| g.clone());
                 let resolver = self.credential_resolver.read().ok().and_then(|g| g.clone());

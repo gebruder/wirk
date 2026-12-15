@@ -328,6 +328,12 @@ pub struct SandboxConfig {
     /// What an `exec` may touch of the workspace. `None` mounts the
     /// whole workspace read-write.
     pub workspace_scope: Option<WorkspaceScope>,
+    /// File-name globs (`*.key`, `id_rsa*`, `.env`) whose files an
+    /// `exec` does not see: each one in the workspace is covered by an
+    /// empty read-only file, found anew at every command. Empty masks
+    /// nothing. Set, only a container can run the command; the host and
+    /// `landlock` modes refuse it.
+    pub masked_file_names: Vec<String>,
 }
 
 /// Default wall-clock limit on one command.
@@ -363,6 +369,7 @@ impl Default for SandboxConfig {
             command_rules: CommandRules::default(),
             instance: String::new(),
             workspace_scope: None,
+            masked_file_names: Vec::new(),
         }
     }
 }
@@ -950,6 +957,19 @@ impl DockerSandbox {
                 .check(Path::new(&workspace_str))
                 .map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?;
         }
+        // Found at each command, so a file made by an earlier one is
+        // covered too. A mask that cannot be made refuses the command.
+        let masks = if self.config.masked_file_names.is_empty() {
+            Vec::new()
+        } else {
+            masked_files(
+                Path::new(&workspace_str),
+                &self.config.masked_file_names,
+                self.config.workspace_scope.as_ref(),
+            )
+            .and_then(|files| mask_mounts(&files))
+            .map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?
+        };
 
         let mut resources = ExecResources::new(self.client.clone());
 
@@ -1079,6 +1099,7 @@ impl DockerSandbox {
             env,
             host_config: Some({
                 let mut host = build_host_config(&self.config, &workspace_str, decision);
+                host.mounts.get_or_insert_with(Vec::new).extend(masks);
                 wirken_sandbox::seccomp::apply(&mut host, &seccomp);
                 // `/etc/passwd` and `/etc/group` with a name for the
                 // sandbox's uid, read-only over the image's own.
@@ -1605,6 +1626,131 @@ fn workspace_mounts(
         })
         .collect();
     (binds, mounts)
+}
+
+/// Whether a file name matches one glob: `*` at the start or the end,
+/// or none; compared without case.
+pub fn name_matches_glob(name: &str, glob: &str) -> bool {
+    let (name, glob) = (name.to_ascii_lowercase(), glob.to_ascii_lowercase());
+    if let Some(suffix) = glob.strip_prefix('*') {
+        name.len() > suffix.len() && name.ends_with(suffix)
+    } else if let Some(prefix) = glob.strip_suffix('*') {
+        name.starts_with(prefix)
+    } else {
+        name == glob
+    }
+}
+
+/// The most files one command can have masked. A workspace with more
+/// refuses the command rather than run it with some unmasked.
+pub const MAX_MASKED_FILES: usize = 4096;
+
+/// The files of `workspace` an exec under `globs` must not see, relative
+/// to it: every regular file whose name matches, and the file inside the
+/// workspace a symlink whose name matches resolves to. A symlink with
+/// another name that leads to a matching file reaches the mask on that
+/// file. `.git` is not walked, nor a directory `scope` masks, nor a
+/// symlinked directory.
+pub fn masked_files(
+    workspace: &Path,
+    globs: &[String],
+    scope: Option<&WorkspaceScope>,
+) -> Result<Vec<PathBuf>, String> {
+    let matches = |name: &str| globs.iter().any(|g| name_matches_glob(name, g));
+    let masked_dirs: Vec<&PathBuf> = scope.map(|s| s.masked.iter().collect()).unwrap_or_default();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let dir = workspace.join(&rel);
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(format!(
+                    "{} has a name that is not UTF-8 and cannot be masked",
+                    entry.path().display()
+                ));
+            };
+            let child = rel.join(name);
+            let meta = std::fs::symlink_metadata(entry.path())
+                .map_err(|e| format!("{} cannot be read: {e}", entry.path().display()))?;
+            if meta.is_dir() {
+                if name != ".git" && !masked_dirs.iter().any(|m| child.starts_with(m)) {
+                    stack.push(child);
+                }
+            } else if matches(name) {
+                if meta.file_type().is_symlink() {
+                    // What a command would read through it, when that is
+                    // in the workspace; elsewhere it reads nothing.
+                    if let Ok(real) = entry.path().canonicalize()
+                        && real.is_file()
+                        && let Ok(inside) = real.strip_prefix(workspace)
+                    {
+                        out.push(inside.to_path_buf());
+                    }
+                } else {
+                    out.push(child);
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    if out.len() > MAX_MASKED_FILES {
+        return Err(format!(
+            "{} files are to be masked, more than {MAX_MASKED_FILES}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// An empty read-only file in a directory only this process's user
+/// reads, bound over each masked file.
+fn empty_file() -> Result<PathBuf, String> {
+    static EMPTY: std::sync::OnceLock<Result<tempfile::TempDir, String>> =
+        std::sync::OnceLock::new();
+    let dir = EMPTY
+        .get_or_init(|| {
+            let dir = tempfile::Builder::new()
+                .prefix("wirken-mask-")
+                .tempdir()
+                .map_err(|e| format!("the empty file for masks cannot be made: {e}"))?;
+            let file = dir.path().join("empty");
+            std::fs::write(&file, b"")
+                .map_err(|e| format!("the empty file for masks cannot be made: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444))
+                    .map_err(|e| format!("the empty file for masks cannot be made: {e}"))?;
+            }
+            Ok(dir)
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    Ok(dir.path().join("empty"))
+}
+
+/// One read-only bind of the empty file over each masked file.
+pub fn mask_mounts(files: &[PathBuf]) -> Result<Vec<bollard::models::Mount>, String> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let empty = empty_file()?;
+    let source = empty.to_string_lossy().to_string();
+    Ok(files
+        .iter()
+        .map(|rel| bollard::models::Mount {
+            target: Some(format!("/workspace/{}", rel.to_string_lossy())),
+            source: Some(source.clone()),
+            typ: Some(bollard::models::MountType::BIND),
+            read_only: Some(true),
+            ..Default::default()
+        })
+        .collect())
 }
 
 /// The sidecar for one exec. It runs as the operator, so the broker's

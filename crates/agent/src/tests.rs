@@ -16803,6 +16803,184 @@ async fn a_gvisor_exec_makes_a_user_namespace_and_mounts_in_it() {
     assert!(!out.contains("plain_mount_rc=0"), "{out}");
 }
 
+/// The globs a masking exec is given in these tests.
+fn key_globs() -> Vec<String> {
+    ["*.key", "*.pem", ".env", ".env.*", "id_rsa*"]
+        .iter()
+        .map(|g| g.to_string())
+        .collect()
+}
+
+/// A workspace with a key, an `.env`, a symlink to each under another
+/// name, a symlink with a key's name to a source file, a key under
+/// `.git` and under a masked directory, and a source file.
+fn key_workspace() -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    std::fs::create_dir_all(ws.join("certs")).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::create_dir_all(ws.join("staging/other")).unwrap();
+    std::fs::create_dir_all(ws.join("staging/own")).unwrap();
+    std::fs::write(ws.join("certs/server.key"), "KEY-BYTES-MASK-1\n").unwrap();
+    std::fs::write(ws.join(".env"), "SECRET=ENV-BYTES-MASK-2\n").unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(ws.join("src/blob.txt"), "BLOB-BYTES\n").unwrap();
+    std::fs::write(ws.join(".git/stray.key"), "x").unwrap();
+    std::fs::write(ws.join("staging/other/hidden.key"), "x").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("certs/server.key", ws.join("notes.txt")).unwrap();
+        std::os::unix::fs::symlink(".env", ws.join("settings.txt")).unwrap();
+        std::os::unix::fs::symlink("src/blob.txt", ws.join("id_rsa")).unwrap();
+    }
+    tmp
+}
+
+#[test]
+fn a_mask_glob_matches_by_name_without_case() {
+    use crate::sandbox::name_matches_glob;
+    assert!(name_matches_glob("SERVER.KEY", "*.key"));
+    assert!(name_matches_glob("id_rsa.pub", "id_rsa*"));
+    assert!(name_matches_glob(".env", ".env"));
+    assert!(name_matches_glob(".env.prod", ".env.*"));
+    assert!(!name_matches_glob(".key", "*.key"));
+    assert!(!name_matches_glob("keys.rs", "*.key"));
+    assert!(!name_matches_glob(".envrc", ".env"));
+}
+
+/// The files a masking exec covers: matching files, and what a
+/// symlink with a matching name resolves to; never `.git` or a
+/// directory the scope masks already.
+#[cfg(unix)]
+#[test]
+fn masked_files_are_the_matching_files_and_what_matching_links_name() {
+    use crate::sandbox::{WorkspaceScope, masked_files};
+    let tmp = key_workspace();
+    let ws = tmp.path().canonicalize().unwrap();
+    let scope = WorkspaceScope {
+        writable: vec!["staging/own".into()],
+        masked: vec!["staging/other".into()],
+    };
+    let files = masked_files(&ws, &key_globs(), Some(&scope)).unwrap();
+    let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+    assert_eq!(files, [".env", "certs/server.key", "src/blob.txt"]);
+    // Without the scope, the masked directory's key is found as well.
+    let all = masked_files(&ws, &key_globs(), None).unwrap();
+    assert!(all.iter().any(|p| p.ends_with("staging/other/hidden.key")));
+}
+
+/// Masks need a container: a masking exec under mode `off` is refused,
+/// and the command does not run.
+#[tokio::test]
+async fn a_masking_exec_is_refused_where_no_container_runs_it() {
+    use crate::sandbox::{SandboxConfig, SandboxMode};
+    use crate::tool::{ToolConfig, ToolRegistry};
+    let tmp = key_workspace();
+    let tools = ToolRegistry::new(
+        tmp.path().to_path_buf(),
+        ToolConfig {
+            sandbox: SandboxConfig {
+                mode: SandboxMode::Off,
+                masked_file_names: key_globs(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("registry");
+    let err = tools
+        .execute("exec", r#"{"command":"touch ran"}"#)
+        .await
+        .expect_err("refused");
+    assert!(err.to_string().contains("runs no container"), "{err}");
+    assert!(!tmp.path().join("ran").exists());
+}
+
+/// Under gVisor a command cannot read a masked file, directly or
+/// through a symlink with another name, in a workspace mounted
+/// read-write (as the fix step mounts it) or read-only under a scope
+/// (as a walk's envelope mounts it). The source file reads, and with no
+/// masks the same command reads everything.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_masking_gvisor_exec_cannot_read_keys_or_secrets() {
+    use crate::sandbox::{SandboxConfig, SandboxMode, WorkspaceScope};
+    use crate::tool::{ToolConfig, ToolRegistry};
+
+    if !gvisor_host_ready().await {
+        return;
+    }
+    let command = serde_json::json!({
+        "command": "for f in certs/server.key .env notes.txt settings.txt; do \
+                      printf '%s=[%s]\\n' \"$f\" \"$(cat \"$f\" 2>/dev/null)\"; done; \
+                    printf 'main=[%s]\\n' \"$(cat src/main.rs)\"; \
+                    printf 'link=[%s]\\n' \"$(cat id_rsa 2>/dev/null)\"; \
+                    printf 'blob=[%s]\\n' \"$(cat src/blob.txt 2>/dev/null)\"",
+    })
+    .to_string();
+    let run = |masked: Vec<String>, scope: Option<WorkspaceScope>| {
+        let command = command.clone();
+        async move {
+            let tmp = key_workspace();
+            let tools = ToolRegistry::new(
+                tmp.path().to_path_buf(),
+                ToolConfig {
+                    sandbox: SandboxConfig {
+                        mode: SandboxMode::GVisor,
+                        image: "debian:bookworm-slim".into(),
+                        masked_file_names: masked,
+                        workspace_scope: scope,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("registry");
+            let out = tools.execute("exec", &command).await.expect("exec runs");
+            // The files themselves are as they were.
+            assert_eq!(
+                std::fs::read_to_string(tmp.path().join("certs/server.key")).unwrap(),
+                "KEY-BYTES-MASK-1\n"
+            );
+            out.output
+        }
+    };
+    let scope = WorkspaceScope {
+        writable: vec!["staging/own".into()],
+        masked: vec!["staging/other".into()],
+    };
+    for (what, out) in [
+        ("read-write", run(key_globs(), None).await),
+        ("scoped", run(key_globs(), Some(scope.clone())).await),
+    ] {
+        assert!(!out.contains("KEY-BYTES-MASK-1"), "{what}: {out}");
+        assert!(!out.contains("ENV-BYTES-MASK-2"), "{what}: {out}");
+        for line in [
+            "certs/server.key=[]",
+            ".env=[]",
+            "notes.txt=[]",
+            "settings.txt=[]",
+            "main=[fn main() {}]",
+            // A link with a key's name to another file: what it
+            // resolves to is masked, by either path.
+            "link=[]",
+            "blob=[]",
+        ] {
+            assert!(out.contains(line), "{what}: missing {line} in:\n{out}");
+        }
+    }
+    let plain = run(Vec::new(), Some(scope)).await;
+    assert!(
+        plain.contains("certs/server.key=[KEY-BYTES-MASK-1]"),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("settings.txt=[SECRET=ENV-BYTES-MASK-2]"),
+        "{plain}"
+    );
+}
+
 /// gVisor is a second container runtime, not a second mode of the
 /// first: the row separates `runtime` from `mode` so the two can be
 /// told apart.
