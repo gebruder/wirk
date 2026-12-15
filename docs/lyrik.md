@@ -1670,10 +1670,13 @@ cited function. A call that calls any other function, or not the cited one, is
 not run. The runner owns the rest of the harness: it composes it, compiles it
 with `-fsanitize=address,undefined` and runs it in the exec sandbox:
 
-1. **Full build.** Where the target has a CMake build that configures and
-   builds offline in the sandbox, it is built once with ASan and UBSan, and the
-   driver is compiled with the cited file's flags and linked against the
-   build's static libraries.
+1. **Full build.** Where the target has a CMake build, or a top-level Perl
+   `Configure` that writes a Makefile, and it configures and builds offline in
+   the sandbox, it is built once with ASan and UBSan as static libraries. The
+   harness compiles the cited file with its flags from the build
+   (`compile_commands.json`, or the Makefile's command for its object) and
+   links against the build. A target whose build fetches anything, such as one
+   that needs its submodules or gnulib, falls through to extraction.
 2. **Extraction.** Otherwise the runner lifts the cited function from the
    source, with the function finder the lifetime review uses, and the
    functions it calls, nearest first, up to 80 functions and 8,000 lines, with

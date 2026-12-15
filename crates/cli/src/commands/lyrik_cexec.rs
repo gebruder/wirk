@@ -1485,96 +1485,195 @@ async fn exec(
         .map_err(|e| e.to_string())
 }
 
-/// The full build: once per run, a CMake build of the target with ASan
-/// and UBSan into the runner's directory. The directory of the build, or
-/// why there is none.
+/// How a target builds offline, when the runner knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Builder {
+    /// `CMakeLists.txt`: configured with `compile_commands.json`.
+    Cmake,
+    /// A top-level Perl `Configure`, which writes a Makefile.
+    Configure,
+}
+
+fn builder(target: &Path) -> Option<Builder> {
+    if target.join("CMakeLists.txt").is_file() {
+        return Some(Builder::Cmake);
+    }
+    let first = std::fs::read_to_string(target.join("Configure")).ok()?;
+    first
+        .lines()
+        .next()
+        .is_some_and(|l| l.starts_with("#!") && l.contains("perl"))
+        .then_some(Builder::Configure)
+}
+
+/// A full build of the target, relative to it.
+#[derive(Debug, Clone)]
+struct Build {
+    dir: PathBuf,
+    builder: Builder,
+}
+
+/// The full build: once per run, the target built with ASan and UBSan
+/// into the runner's directory, as static libraries. The build, or why
+/// there is none.
 async fn full_build(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     target: &Path,
     rel: &Path,
-    cache: &mut Option<Result<PathBuf, String>>,
-) -> Result<PathBuf, String> {
+    cache: &mut Option<Result<Build, String>>,
+) -> Result<Build, String> {
     if let Some(c) = cache {
         return c.clone();
     }
-    let result = if !target.join("CMakeLists.txt").is_file() {
-        Err("the target has no CMake build to build offline".to_string())
-    } else {
-        let b = rel.join("build");
-        let _ = std::fs::create_dir_all(target.join(&b));
-        let w = format!("/workspace/{}", b.display());
-        let command = format!(
-            "set -u; mkdir -p {w}/src && cd /workspace && tar --exclude=./.lyrik --exclude=./.git -cf - . \
-             | (cd {w}/src && tar xf -) && cd {w} && \
-             cmake -S src -B out -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF \
-             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-             -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1' \
-             > cmake.log 2>&1 && cmake --build out -j4 > build.log 2>&1; echo built=$?; \
-             tail -c 300 {w}/cmake.log; tail -c 300 {w}/build.log"
-        );
-        match exec(sandbox, target, rel, &command).await {
-            Ok(o)
-                if o.contains("built=0")
-                    && target.join(&b).join("out/compile_commands.json").is_file() =>
-            {
-                Ok(b)
+    let b = rel.join("build");
+    let w = format!("/workspace/{}", b.display());
+    let copy = format!(
+        "set -u; mkdir -p {w}/src {w}/out && cd /workspace && \
+         tar --exclude=./.lyrik --exclude=./.git -cf - . | (cd {w}/src && tar xf -)"
+    );
+    let result = match builder(target) {
+        None => Err(
+            "the target has neither a CMake build nor a Perl Configure to build offline"
+                .to_string(),
+        ),
+        Some(kind) => {
+            let _ = std::fs::create_dir_all(target.join(&b));
+            let command = match kind {
+                Builder::Cmake => format!(
+                    "{copy} && cd {w} && \
+                     cmake -S src -B out -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF \
+                     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+                     -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1' \
+                     > configure.log 2>&1 && cmake --build out -j4 > build.log 2>&1; echo built=$?; \
+                     tail -c 300 {w}/configure.log; tail -c 300 {w}/build.log"
+                ),
+                Builder::Configure => format!(
+                    "{copy} && cd {w}/out && \
+                     perl ../src/Configure no-shared no-tests no-asm enable-asan enable-ubsan -d \
+                     > ../configure.log 2>&1 && make -j8 build_libs > ../build.log 2>&1; echo built=$?; \
+                     tail -c 300 {w}/configure.log; tail -c 300 {w}/build.log"
+                ),
+            };
+            // What the build leaves for the harness to compile against.
+            let left = match kind {
+                Builder::Cmake => "out/compile_commands.json",
+                Builder::Configure => "out/Makefile",
+            };
+            match exec(sandbox, target, rel, &command).await {
+                Ok(o) if o.contains("built=0") && target.join(&b).join(left).is_file() => {
+                    Ok(Build {
+                        dir: b,
+                        builder: kind,
+                    })
+                }
+                Ok(o) => Err(format!(
+                    "the full build did not complete: {}",
+                    o.lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty() && !l.starts_with("built="))
+                        .unwrap_or("no output")
+                )),
+                Err(e) => Err(format!("the full build could not run: {e}")),
             }
-            Ok(o) => Err(format!(
-                "the full build did not complete: {}",
-                o.lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty() && !l.starts_with("built="))
-                    .unwrap_or("no output")
-            )),
-            Err(e) => Err(format!("the full build could not run: {e}")),
         }
     };
     *cache = Some(result.clone());
     result
 }
 
-/// The cited file's compile flags in the full build (`-I`, `-D`,
-/// `-isystem`, `-include`, `-std`), and the libraries the build found.
-fn build_flags(target: &Path, build: &Path, file: &str) -> Option<(String, Vec<String>)> {
-    let cc: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(target.join(build).join("out/compile_commands.json")).ok()?,
-    )
-    .ok()?;
-    let entry = cc.as_array()?.iter().find(|e| {
-        e["file"]
-            .as_str()
-            .is_some_and(|f| f.ends_with(&format!("/src/{file}")))
-    })?;
-    let words: Vec<String> = match entry.get("arguments").and_then(|a| a.as_array()) {
-        Some(a) => a
-            .iter()
-            .filter_map(|w| w.as_str().map(str::to_string))
-            .collect(),
-        None => entry["command"]
-            .as_str()?
-            .split_whitespace()
-            .map(str::to_string)
-            .collect(),
+/// The include, define and standard flags of a compile command
+/// (`-I`, `-D`, `-isystem`, `-include`, `-std`), a relative include
+/// directory made absolute against `base`, the directory it ran in.
+fn flags_of(words: &[String], base: &str) -> String {
+    let abs = |d: &str| {
+        if d.starts_with('/') {
+            d.to_string()
+        } else {
+            format!("{base}/{d}")
+        }
     };
     let mut flags = Vec::new();
-    let mut it = words.iter().peekable();
+    let mut it = words.iter();
     while let Some(w) = it.next() {
-        if w.starts_with("-I") || w.starts_with("-D") || w.starts_with("-std=") {
+        if let Some(d) = w.strip_prefix("-I").filter(|d| !d.is_empty()) {
+            flags.push(format!("-I{}", abs(d)));
+        } else if w.starts_with("-D") && w.len() > 2 || w.starts_with("-std=") {
             flags.push(w.clone());
-        } else if (w == "-isystem" || w == "-include" || w == "-I" || w == "-D")
+        } else if matches!(w.as_str(), "-isystem" | "-I")
+            && let Some(v) = it.next()
+        {
+            flags.push(format!("{w} {}", abs(v)));
+        } else if matches!(w.as_str(), "-include" | "-D")
             && let Some(v) = it.next()
         {
             flags.push(format!("{w} {v}"));
         }
     }
-    let libs: Vec<String> = std::fs::read_to_string(target.join(build).join("out/CMakeCache.txt"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.split_once(":FILEPATH=").map(|(_, v)| v.to_string()))
-        .filter(|v| v.ends_with(".so") || v.ends_with(".a"))
-        .filter(|v| v.starts_with('/'))
-        .collect();
-    Some((flags.join(" "), libs))
+    flags.join(" ")
+}
+
+/// The cited file's compile flags in the full build, and the libraries
+/// the build found to link.
+async fn compile_flags(
+    sandbox: &wirken_agent::sandbox::SandboxConfig,
+    target: &Path,
+    rel: &Path,
+    build: &Build,
+    file: &str,
+) -> Option<(String, Vec<String>)> {
+    let out = target.join(&build.dir).join("out");
+    let base = format!("/workspace/{}/out", build.dir.display());
+    match build.builder {
+        Builder::Cmake => {
+            let cc: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(out.join("compile_commands.json")).ok()?,
+            )
+            .ok()?;
+            let entry = cc.as_array()?.iter().find(|e| {
+                e["file"]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with(&format!("/src/{file}")))
+            })?;
+            let words: Vec<String> = match entry.get("arguments").and_then(|a| a.as_array()) {
+                Some(a) => a
+                    .iter()
+                    .filter_map(|w| w.as_str().map(str::to_string))
+                    .collect(),
+                None => entry["command"]
+                    .as_str()?
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect(),
+            };
+            let dir = entry["directory"].as_str().unwrap_or(&base).to_string();
+            let libs: Vec<String> = std::fs::read_to_string(out.join("CMakeCache.txt"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split_once(":FILEPATH=").map(|(_, v)| v.to_string()))
+                .filter(|v| v.ends_with(".so") || v.ends_with(".a"))
+                .filter(|v| v.starts_with('/'))
+                .collect();
+            Some((flags_of(&words, &dir), libs))
+        }
+        Builder::Configure => {
+            // The Makefile's own command for the file's object.
+            if !file
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+            {
+                return None;
+            }
+            let command = format!(
+                "cd {base} && obj=$(awk -v s='../src/{file}' '$2 == s && $1 ~ /\\.o:$/ \
+                 {{ sub(\":$\", \"\", $1); print $1; exit }}' Makefile) && [ -n \"$obj\" ] && \
+                 make -n -W '../src/{file}' \"$obj\" | grep -m1 -- ' -c '"
+            );
+            let o = exec(sandbox, target, rel, &command).await.ok()?;
+            let line = o.lines().find(|l| l.contains(" -c "))?;
+            let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+            Some((flags_of(&words, &base), Vec::new()))
+        }
+    }
 }
 
 /// Build `harness.c` in `dir` (relative to the target) and run it twice,
@@ -1729,7 +1828,7 @@ pub async fn run(
         .strip_prefix(target)
         .map(|r| r.join("staging").join(CEXEC_DIR))
         .unwrap_or_else(|_| PathBuf::from(CEXEC_DIR));
-    let mut build_cache: Option<Result<PathBuf, String>> = None;
+    let mut build_cache: Option<Result<Build, String>> = None;
     let mut out = Vec::new();
     for (n, case) in cases(&staging, walks).into_iter().enumerate() {
         let mut ex = Executed::new(&case.walk, &case.stable_id, &case.file, case.line);
@@ -1775,8 +1874,9 @@ pub async fn run(
         // The full build, then the extraction.
         let mut attempt: Option<(&'static str, String, String, String)> = None;
         match full_build(sandbox, target, &rel_dir, &mut build_cache).await {
-            Ok(b) => match build_flags(target, &b, &case.file) {
+            Ok(build) => match compile_flags(sandbox, target, &rel_dir, &build, &case.file).await {
                 Some((flags, libs)) => {
+                    let b = &build.dir;
                     let src = format!(
                         "#include \"/workspace/{}/src/{}\"\n{tail}",
                         b.display(),
@@ -2448,5 +2548,34 @@ int resize(buffer_st *b, size_t n)
         );
         let all = extract_within(tmp.path(), "lib/a.c", 6, "", (3, 100)).unwrap();
         assert!(!all.source.contains(UNEXTRACTED));
+    }
+
+    /// The runner builds a CMake target or one with a Perl `Configure`,
+    /// and nothing else.
+    #[test]
+    fn a_full_build_is_tried_for_cmake_or_a_perl_configure() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(builder(tmp.path()), None);
+        std::fs::write(tmp.path().join("Configure"), "#!/bin/sh\n").unwrap();
+        assert_eq!(builder(tmp.path()), None);
+        std::fs::write(tmp.path().join("Configure"), "#! /usr/bin/env perl\n").unwrap();
+        assert_eq!(builder(tmp.path()), Some(Builder::Configure));
+        std::fs::write(tmp.path().join("CMakeLists.txt"), "").unwrap();
+        assert_eq!(builder(tmp.path()), Some(Builder::Cmake));
+    }
+
+    /// A compile command's include directories are made absolute against
+    /// the directory it ran in; its defines are kept as written.
+    #[test]
+    fn compile_flags_keep_includes_and_defines() {
+        let line = "gcc  -I. -Iinclude -I../src/include -isystem /opt/x -fPIC -pthread \
+                    -fsanitize=address -DL_ENDIAN -DOPENSSLDIR=\"\\\"/usr/local/ssl\\\"\" -D X=1 \
+                    -std=c99 -MMD -MF a.d -c -o a.o ../src/a.c";
+        let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        assert_eq!(
+            flags_of(&words, "/workspace/b/out"),
+            "-I/workspace/b/out/. -I/workspace/b/out/include -I/workspace/b/out/../src/include \
+             -isystem /opt/x -DL_ENDIAN -DOPENSSLDIR=\"\\\"/usr/local/ssl\\\"\" -D X=1 -std=c99"
+        );
     }
 }
