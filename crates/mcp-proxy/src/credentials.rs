@@ -124,49 +124,88 @@ pub struct CallRef {
 /// each holding that server's slot in the registry, so what the server
 /// does meanwhile, a request on its injected route or through its
 /// egress sidecar, is done for that call. Between calls there is none.
+///
+/// A row names a call only while it is the one call under way at its
+/// server. Should a second be held at the same server (the slot makes
+/// that impossible, and this is the check that it held), the two are
+/// logged as an error and a row written while both are under way names
+/// neither: a row's call is never a guess.
 #[derive(Default)]
-pub struct CallsUnderWay(Mutex<HashMap<(String, String), CallRef>>);
+pub struct CallsUnderWay(Mutex<UnderWay>);
 
-/// Holds a call as the one under way at its server, and clears it when
+#[derive(Default)]
+struct UnderWay {
+    next: u64,
+    at: HashMap<(String, String), Vec<(u64, CallRef)>>,
+}
+
+/// Holds a call as one under way at its server, and clears it when
 /// dropped.
 pub struct CallGuard {
     calls: Arc<CallsUnderWay>,
     key: (String, String),
+    token: u64,
 }
 
 impl Drop for CallGuard {
     fn drop(&mut self) {
-        self.calls
+        let mut under = self
+            .calls
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.key);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(calls) = under.at.get_mut(&self.key) {
+            calls.retain(|(token, _)| *token != self.token);
+            if calls.is_empty() {
+                under.at.remove(&self.key);
+            }
+        }
     }
 }
 
 impl CallsUnderWay {
-    /// Hold `call` as the one under way at `agent_id`'s `server` until
-    /// the guard is dropped.
+    /// Hold `call` as under way at `agent_id`'s `server` until the guard
+    /// is dropped.
     pub fn during(self: &Arc<Self>, agent_id: &str, server: &str, call: CallRef) -> CallGuard {
         let key = (agent_id.to_string(), server.to_string());
-        self.0
+        let mut under = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.clone(), call);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        under.next += 1;
+        let token = under.next;
+        let calls = under.at.entry(key.clone()).or_default();
+        calls.push((token, call));
+        if calls.len() > 1 {
+            tracing::error!(
+                agent_id,
+                server,
+                calls = ?calls.iter().map(|(_, c)| c.call_id.clone()).collect::<Vec<_>>(),
+                "more than one call under way at one MCP server; rows written meanwhile name none"
+            );
+        }
         CallGuard {
             calls: self.clone(),
             key,
+            token,
         }
     }
 
-    /// The call under way at `agent_id`'s `server`; empty when none is.
+    /// The call under way at `agent_id`'s `server`: empty when there is
+    /// none, or more than one.
     pub fn of(&self, agent_id: &str, server: &str) -> CallRef {
-        self.0
+        let under = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match under
+            .at
             .get(&(agent_id.to_string(), server.to_string()))
-            .cloned()
-            .unwrap_or_default()
+            .map(Vec::as_slice)
+        {
+            Some([(_, call)]) => call.clone(),
+            _ => CallRef::default(),
+        }
     }
 }
 
@@ -695,5 +734,31 @@ mod pin_tests {
             Some("wirken-placeholder-abc")
         );
         assert_eq!(credentials.placeholder("linear-token"), None);
+    }
+
+    /// A row names a call only while that call is the one under way at
+    /// its server: with two at once it names neither, and once one has
+    /// ended it names the other. A call at another server, or of another
+    /// agent, is not this server's.
+    #[test]
+    fn a_row_names_a_call_only_while_it_is_the_one_under_way_at_its_server() {
+        let calls: Arc<CallsUnderWay> = Arc::default();
+        let call = |id: &str| CallRef {
+            call_id: Some(id.into()),
+            session_id: Some(format!("lane-{id}")),
+        };
+        assert_eq!(calls.of("agent-1", "crm"), CallRef::default());
+        let first = calls.during("agent-1", "crm", call("1"));
+        let _elsewhere = calls.during("agent-1", "wiki", call("w"));
+        let _other_agent = calls.during("agent-2", "crm", call("o"));
+        assert_eq!(calls.of("agent-1", "crm"), call("1"));
+        let second = calls.during("agent-1", "crm", call("2"));
+        assert_eq!(calls.of("agent-1", "crm"), CallRef::default());
+        drop(first);
+        assert_eq!(calls.of("agent-1", "crm"), call("2"));
+        drop(second);
+        assert_eq!(calls.of("agent-1", "crm"), CallRef::default());
+        assert_eq!(calls.of("agent-1", "wiki"), call("w"));
+        assert_eq!(calls.of("agent-2", "crm"), call("o"));
     }
 }
