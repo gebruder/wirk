@@ -93,6 +93,12 @@ tagged.
 
 ### Changed
 
+- The MCP proxy no longer makes one tool call at a time across the gateway.
+  Each server of each agent takes one call at a time, and calls to other
+  servers, the same agent's or another's, run beside it, so a slow or hung
+  call holds up only its own server. Stopping an agent or a server waits for
+  the call under way at it without holding up the rest
+  ([mcp.md](docs/mcp.md#signing-mcp-entries)).
 - A staged Lyrik finding whose strings hold raw control characters is rewritten
   with them escaped after each walk turn, and one that still cannot be parsed
   is dropped on its own and listed under `unparseable_findings`; the rest of

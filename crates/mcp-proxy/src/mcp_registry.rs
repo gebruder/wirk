@@ -112,10 +112,131 @@ pub(crate) fn skip_reason(error: &str, url: &str) -> String {
     }
 }
 
+/// One server of one agent: its client, which one call uses at a time,
+/// the tools it listed when it started, and where the call under way at
+/// it is named for the rows written on its behalf.
+///
+/// The registry's lock is held to find a slot, put one in or take one
+/// out, never across a call. A call holds its slot's own lock for as
+/// long as it runs, so calls to one server of one agent are made one at
+/// a time, which keeps "the call under way at this server" exact, and
+/// calls to any other server run beside them.
+pub(crate) struct ServerSlot {
+    tools: Vec<ToolDefWire>,
+    calls: Option<Arc<crate::credentials::CallsUnderWay>>,
+    client: tokio::sync::Mutex<Option<McpClient>>,
+}
+
+impl ServerSlot {
+    fn new(client: McpClient, calls: Option<Arc<crate::credentials::CallsUnderWay>>) -> Arc<Self> {
+        Arc::new(Self {
+            tools: client.tools().to_vec(),
+            calls,
+            client: tokio::sync::Mutex::new(Some(client)),
+        })
+    }
+
+    /// The client, taken out to stop it, once any call on it has ended.
+    /// `None` when it was taken already.
+    pub(crate) async fn take_client(&self) -> Option<McpClient> {
+        self.client.lock().await.take()
+    }
+}
+
+/// One tool call, routed to its server's slot under the registry's lock,
+/// and run after that lock is released.
+pub(crate) struct Routed {
+    server: String,
+    tool: String,
+    slot: Arc<ServerSlot>,
+    /// The credentials and audience of a server whose entry asks for a
+    /// token exchange, for a call made with an exchanged token.
+    exchange: Option<(SharedCredentials, String)>,
+}
+
+impl Routed {
+    /// Make the call at the server, holding its slot while it runs.
+    pub(crate) async fn run(
+        self,
+        agent_id: &str,
+        arguments: &str,
+        exchanged: Option<&crate::wire::ExchangedToken>,
+        call: &crate::credentials::CallRef,
+    ) -> Result<McpToolResult, ProxyError> {
+        let mut held = self.slot.client.lock().await;
+        let Some(client) = held.as_mut() else {
+            return Err(ProxyError::Mcp(format!(
+                "server '{}' was stopped; the call was not made",
+                self.server
+            )));
+        };
+        let _under_way = self
+            .slot
+            .calls
+            .as_ref()
+            .map(|calls| calls.during(agent_id, &self.server, call.clone()));
+        let (Some(token), Some((credentials, audience))) = (exchanged, &self.exchange) else {
+            return client.call_tool(&self.tool, arguments).await;
+        };
+        let _held = credentials.exchanged_during(
+            agent_id,
+            &self.server,
+            crate::credentials::ExchangedCall {
+                audience: audience.clone(),
+                token: token.clone(),
+            },
+        );
+        client
+            .call_tool_as(&self.tool, arguments, Some(token))
+            .await
+    }
+}
+
+/// An agent's servers taken out of the registry, to be stopped after its
+/// lock is released.
+pub struct Detached {
+    agent_id: String,
+    servers: Vec<(String, Arc<ServerSlot>)>,
+    audit: Option<Arc<dyn SessionLog>>,
+}
+
+impl Detached {
+    /// Stop each server once any call on it has ended. Each container
+    /// stopped is an `McpServerExited` row with `stopped_by_proxy` set.
+    /// Returns how many servers there were.
+    pub async fn stop(self) -> usize {
+        let count = self.servers.len();
+        let agent_id = self.agent_id.as_str();
+        let stopping = self.servers.into_iter().map(|(name, slot)| async move {
+            tracing::info!("Stopping MCP server '{name}' (agent '{agent_id}')");
+            let exit = match slot.take_client().await {
+                Some(mut client) => client.shutdown().await,
+                None => None,
+            };
+            (name, exit)
+        });
+        for (server_name, exit) in futures_util::future::join_all(stopping).await {
+            if let Some(exit) = exit {
+                record(
+                    self.audit.as_ref(),
+                    SessionEvent::McpServerExited {
+                        server_name,
+                        agent_id: agent_id.to_string(),
+                        container_id: exit.container_id,
+                        exit_code: exit.exit_code,
+                        stopped_by_proxy: true,
+                    },
+                );
+            }
+        }
+        count
+    }
+}
+
 /// All MCP clients owned by the proxy, keyed by agent id.
 pub struct ProxyRegistry {
-    /// agent_id → server_name → client
-    by_agent: HashMap<String, HashMap<String, McpClient>>,
+    /// agent_id → server_name → the server's slot
+    by_agent: HashMap<String, HashMap<String, Arc<ServerSlot>>>,
     /// Declared tool costs per agent, per server, keyed by bare tool
     /// name. Read from the signed `mcp.json` entry at load time and
     /// stamped onto each definition handed to an agent.
@@ -124,9 +245,6 @@ pub struct ProxyRegistry {
     /// is exchanged for, per agent, and where its injected route reads
     /// a call's token from.
     exchanges_by_agent: HashMap<String, (SharedCredentials, HashMap<String, String>)>,
-    /// The calls under way at each agent's servers, which its injected
-    /// routes and egress brokers read to name the call on their rows.
-    calls_by_agent: HashMap<String, Arc<crate::credentials::CallsUnderWay>>,
     /// agent_id → Ed25519 public key used to authenticate incoming
     /// proxy connections claiming this agent_id. Populated at proxy
     /// startup from each agent's `identity.pub` file.
@@ -176,7 +294,6 @@ impl ProxyRegistry {
             by_agent: HashMap::new(),
             costs_by_agent: HashMap::new(),
             exchanges_by_agent: HashMap::new(),
-            calls_by_agent: HashMap::new(),
             identities: HashMap::new(),
             oauth_refresh_locks: HashMap::new(),
             sandbox: SandboxHost::unavailable(),
@@ -214,8 +331,14 @@ impl ProxyRegistry {
                 self.host_servers[i].agent_id.clone(),
                 self.host_servers[i].server.clone(),
             );
-            if let Some(mut old) = self.take(&agent_id, &server) {
-                old.shutdown().await;
+            // The old process stops once a call on it has ended, not
+            // under this lock.
+            if let Some(old) = self.take(&agent_id, &server) {
+                tokio::spawn(async move {
+                    if let Some(mut client) = old.take_client().await {
+                        client.shutdown().await;
+                    }
+                });
             }
             let h = &self.host_servers[i];
             let resolved = resolve_env(&h.env, credentials, &h.pin);
@@ -236,7 +359,7 @@ impl ProxyRegistry {
                         McpClient::new(server.clone(), Transport::Stdio(Box::new(stdio)));
                     match init_and_list(&mut client, &agent_id).await {
                         Ok(()) => {
-                            self.install(&agent_id, &server, client);
+                            self.install(&agent_id, &server, client, Some(credentials.calls()));
                             "a vault value it is started with changed".to_string()
                         }
                         Err(e) => {
@@ -575,8 +698,6 @@ impl ProxyRegistry {
             .iter()
             .filter_map(|(server, c)| Some((server.clone(), c.exchange()?.audience.clone())))
             .collect();
-        self.calls_by_agent
-            .insert(agent_id.to_string(), credentials.calls());
         if exchanges.is_empty() {
             self.exchanges_by_agent.remove(agent_id);
         } else {
@@ -584,7 +705,12 @@ impl ProxyRegistry {
                 .insert(agent_id.to_string(), (credentials.clone(), exchanges));
         }
         if !clients.is_empty() {
-            self.by_agent.insert(agent_id.to_string(), clients);
+            let calls = credentials.calls();
+            let slots = clients
+                .into_iter()
+                .map(|(name, client)| (name, ServerSlot::new(client, Some(calls.clone()))))
+                .collect();
+            self.by_agent.insert(agent_id.to_string(), slots);
         }
         Ok(count)
     }
@@ -597,16 +723,25 @@ impl ProxyRegistry {
         std::mem::take(&mut self.pending)
     }
 
-    /// Put a started server's client in place, replacing any before it.
-    pub(crate) fn install(&mut self, agent_id: &str, server: &str, client: McpClient) {
+    /// Put a started server's client in place, in a slot of its own,
+    /// replacing any before it. `calls` is where the call under way at
+    /// it is named: the agent's credentials'.
+    pub(crate) fn install(
+        &mut self,
+        agent_id: &str,
+        server: &str,
+        client: McpClient,
+        calls: Option<Arc<crate::credentials::CallsUnderWay>>,
+    ) {
         self.by_agent
             .entry(agent_id.to_string())
             .or_default()
-            .insert(server.to_string(), client);
+            .insert(server.to_string(), ServerSlot::new(client, calls));
     }
 
-    /// Take a server's client out, to stop it.
-    pub(crate) fn take(&mut self, agent_id: &str, server: &str) -> Option<McpClient> {
+    /// Take a server's slot out, to stop its client once any call on it
+    /// has ended, after this lock is released.
+    pub(crate) fn take(&mut self, agent_id: &str, server: &str) -> Option<Arc<ServerSlot>> {
         self.by_agent.get_mut(agent_id)?.remove(server)
     }
 
@@ -643,36 +778,32 @@ impl ProxyRegistry {
     /// container stopping here is not taken for an exit to restart
     /// from. Returns how many servers were running.
     pub async fn unload_agent(&mut self, agent_id: &str) -> usize {
-        let servers = self.by_agent.remove(agent_id).unwrap_or_default();
-        let count = servers.len();
-        let stopping = servers.into_iter().map(|(name, mut client)| async move {
-            tracing::info!("Stopping MCP server '{name}' (agent '{agent_id}' stopped)");
-            let exit = client.shutdown().await;
-            (name, exit)
-        });
-        for (server_name, exit) in futures_util::future::join_all(stopping).await {
-            if let Some(exit) = exit {
-                record(
-                    self.audit.as_ref(),
-                    SessionEvent::McpServerExited {
-                        server_name,
-                        agent_id: agent_id.to_string(),
-                        container_id: exit.container_id,
-                        exit_code: exit.exit_code,
-                        stopped_by_proxy: true,
-                    },
-                );
-            }
-        }
+        self.detach_agent(agent_id).stop().await
+    }
+
+    /// Take `agent_id`'s servers out and hold its place, as a stop does,
+    /// leaving them to be stopped with [`Detached::stop`] once this lock
+    /// is released: a call under way at one of them is not waited for
+    /// under it.
+    pub fn detach_agent(&mut self, agent_id: &str) -> Detached {
+        let servers = self
+            .by_agent
+            .remove(agent_id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         self.costs_by_agent.remove(agent_id);
         self.exchanges_by_agent.remove(agent_id);
-        self.calls_by_agent.remove(agent_id);
         self.host_servers.retain(|h| h.agent_id != agent_id);
         self.pending.retain(|p| p.agent_id != agent_id);
         self.supervised_agents.remove(agent_id);
         self.skipped.remove(agent_id);
         self.deferred.insert(agent_id.to_string());
-        count
+        Detached {
+            agent_id: agent_id.to_string(),
+            servers,
+            audit: self.audit.clone(),
+        }
     }
 
     /// Tool definitions for one agent. Empty if the agent has no servers.
@@ -687,10 +818,10 @@ impl ProxyRegistry {
         let costs = self.costs_by_agent.get(agent_id);
         servers
             .iter()
-            .flat_map(|(server_name, client)| {
+            .flat_map(|(server_name, slot)| {
                 let prefix = format!("mcp_{server_name}_");
                 let server_costs = costs.and_then(|c| c.get(server_name));
-                client.tools().iter().map(move |t| {
+                slot.tools.iter().map(move |t| {
                     let bare = t.name.strip_prefix(&prefix).unwrap_or(&t.name);
                     let mut def = t.clone();
                     def.cost_usd_micros = server_costs.and_then(|m| m.get(bare)).copied();
@@ -708,65 +839,66 @@ impl ProxyRegistry {
     /// proxy client's call. It is refused for a server whose entry asks
     /// for no exchange. For one that does, an HTTP server gets it as
     /// the call's bearer, and a contained server's injected route sets
-    /// it while the call runs. Calls are made one at a time, under the
-    /// lock the registry is held by, so no other call's token is set at
-    /// that server meanwhile.
+    /// it while the call runs. Calls to one server of one agent are made
+    /// one at a time, each holding the server's slot, so no other call's
+    /// token is set at that server meanwhile.
     ///
     /// `call` is the call's id and the session it came from. It is held
     /// as the call under way at the server while the call runs, for the
     /// rows written meanwhile on the server's behalf, and goes to no
     /// server.
     pub async fn execute(
-        &mut self,
+        &self,
         agent_id: &str,
         prefixed_name: &str,
         arguments: &str,
         exchanged: Option<&crate::wire::ExchangedToken>,
         call: &crate::credentials::CallRef,
     ) -> Result<McpToolResult, ProxyError> {
+        self.route(agent_id, prefixed_name, exchanged.is_some())?
+            .run(agent_id, arguments, exchanged, call)
+            .await
+    }
+
+    /// Find the server a tool call goes to, under this lock. The call is
+    /// made with [`Routed::run`] once it is released. `exchanged` says the
+    /// call carries an exchanged token, which a server whose entry asks
+    /// for no exchange is refused.
+    pub(crate) fn route(
+        &self,
+        agent_id: &str,
+        prefixed_name: &str,
+        exchanged: bool,
+    ) -> Result<Routed, ProxyError> {
         let rest = prefixed_name
             .strip_prefix("mcp_")
             .ok_or_else(|| ProxyError::Mcp(format!("not an MCP tool: {prefixed_name}")))?;
-
         let servers = self
             .by_agent
-            .get_mut(agent_id)
+            .get(agent_id)
             .ok_or_else(|| ProxyError::Mcp(format!("no MCP servers for agent '{agent_id}'")))?;
-
-        for (server_name, client) in servers.iter_mut() {
-            let prefix = format!("{server_name}_");
-            let Some(tool_name) = rest.strip_prefix(&prefix) else {
+        for (server_name, slot) in servers {
+            let Some(tool_name) = rest.strip_prefix(&format!("{server_name}_")) else {
                 continue;
-            };
-            let _under_way = self
-                .calls_by_agent
-                .get(agent_id)
-                .map(|calls| calls.during(agent_id, server_name, call.clone()));
-            let Some(token) = exchanged else {
-                return client.call_tool(tool_name, arguments).await;
             };
             let exchange =
                 self.exchanges_by_agent
                     .get(agent_id)
                     .and_then(|(credentials, audiences)| {
-                        Some((credentials, audiences.get(server_name)?))
+                        Some((credentials.clone(), audiences.get(server_name)?.clone()))
                     });
-            let Some((credentials, audience)) = exchange else {
+            if exchanged && exchange.is_none() {
                 return Err(ProxyError::Mcp(format!(
                     "server '{server_name}' takes no exchanged token; the call was not made"
                 )));
-            };
-            let _held = credentials.exchanged_during(
-                agent_id,
-                server_name,
-                crate::credentials::ExchangedCall {
-                    audience: audience.clone(),
-                    token: token.clone(),
-                },
-            );
-            return client.call_tool_as(tool_name, arguments, Some(token)).await;
+            }
+            return Ok(Routed {
+                server: server_name.clone(),
+                tool: tool_name.to_string(),
+                slot: slot.clone(),
+                exchange,
+            });
         }
-
         Err(ProxyError::Mcp(format!(
             "tool '{prefixed_name}' not found for agent '{agent_id}'"
         )))
@@ -778,30 +910,21 @@ impl ProxyRegistry {
     /// rather than the sum of them. Each container stopped is an
     /// `McpServerExited` row with `stopped_by_proxy` set.
     pub async fn shutdown(&mut self) {
-        let stopping = self.by_agent.drain().flat_map(|(agent_id, servers)| {
-            servers.into_iter().map(move |(name, mut client)| {
-                let agent_id = agent_id.clone();
-                async move {
-                    tracing::info!("Shutting down MCP server '{name}' (agent '{agent_id}')");
-                    let exit = client.shutdown().await;
-                    (agent_id, name, exit)
-                }
+        let agents: Vec<String> = self.by_agent.keys().cloned().collect();
+        let detached: Vec<Detached> = agents
+            .iter()
+            .map(|agent_id| Detached {
+                agent_id: agent_id.clone(),
+                servers: self
+                    .by_agent
+                    .remove(agent_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
+                audit: self.audit.clone(),
             })
-        });
-        for (agent_id, server_name, exit) in futures_util::future::join_all(stopping).await {
-            if let Some(exit) = exit {
-                record(
-                    self.audit.as_ref(),
-                    SessionEvent::McpServerExited {
-                        server_name,
-                        agent_id,
-                        container_id: exit.container_id,
-                        exit_code: exit.exit_code,
-                        stopped_by_proxy: true,
-                    },
-                );
-            }
-        }
+            .collect();
+        futures_util::future::join_all(detached.into_iter().map(Detached::stop)).await;
     }
 }
 

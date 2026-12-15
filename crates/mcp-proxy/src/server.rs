@@ -269,11 +269,21 @@ async fn dispatch(
                 call_id,
                 session_id,
             };
-            let mut reg = registry.lock().await;
-            match reg
-                .execute(agent_id, &name, &arguments, exchanged.as_ref(), &call)
+            // The registry's lock is held to find the server and let go
+            // before the call: the call holds its own server's slot.
+            let routed = registry
+                .lock()
                 .await
-            {
+                .route(agent_id, &name, exchanged.is_some());
+            let made = match routed {
+                Ok(routed) => {
+                    routed
+                        .run(agent_id, &arguments, exchanged.as_ref(), &call)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            match made {
                 Ok(result) => Response::CallToolResult {
                     id,
                     output: result.output,
@@ -391,5 +401,402 @@ mod tests {
                 .expect_err("non-ASCII auth response");
             assert!(format!("{err}").contains("non-ASCII hex string"), "{err}");
         }
+    }
+}
+
+/// Calls at the proxy's servers run concurrently but for one server of
+/// one agent at a time, and each row written for a call names it.
+#[cfg(all(test, unix))]
+mod concurrency_tests {
+    use std::collections::HashMap;
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use wirken_audit::{SessionEvent, SessionId, SessionLog};
+
+    use super::*;
+    use crate::credentials::{ProxyCredentials, ServerPin, SharedCredentials};
+    use crate::inject::{InjectSource as _, McpSource};
+
+    /// Calls in flight at the fake servers, and the most there were.
+    #[derive(Default)]
+    pub(super) struct Gauge {
+        now: AtomicUsize,
+        pub(super) peak: AtomicUsize,
+        /// Each call's marker, with when the server took it and let it go.
+        pub(super) spans: std::sync::Mutex<Vec<(String, Instant, Instant)>>,
+    }
+
+    /// How a fake server answers a call: after `hold`, or once `want`
+    /// calls are in flight across the servers sharing the gauge (at most
+    /// `hold`).
+    #[derive(Clone, Copy)]
+    pub(super) struct Answer {
+        pub(super) hold: Duration,
+        pub(super) want: usize,
+    }
+
+    /// An HTTP MCP server with one tool, `work`, standing in for
+    /// `agent`'s contained `server`. While it answers a call it does
+    /// what such a server does on the proxy's side: a request on its
+    /// injected route, recorded through the proxy's own source for that
+    /// server, with the call's `marker` as the path. Each connection is
+    /// served on a thread of its own, so the server itself never makes
+    /// calls wait for each other.
+    pub(super) fn acting_server(
+        agent: &str,
+        server: &str,
+        credentials: &SharedCredentials,
+        log: &Arc<dyn SessionLog>,
+        gauge: Arc<Gauge>,
+        answer: Answer,
+    ) -> String {
+        let source = Arc::new(McpSource {
+            agent_id: agent.into(),
+            server: server.into(),
+            pin: ServerPin {
+                server: server.into(),
+                entry: server.into(),
+            },
+            credential: "token".into(),
+            credentials: credentials.clone(),
+            audit: Some(log.clone()),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (source, gauge) = (source.clone(), gauge.clone());
+                std::thread::spawn(move || serve_one(stream, &source, &gauge, answer));
+            }
+        });
+        url
+    }
+
+    fn serve_one(
+        mut stream: std::net::TcpStream,
+        source: &McpSource,
+        gauge: &Gauge,
+        answer: Answer,
+    ) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let body = loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    break body.to_string();
+                }
+            }
+        };
+        let message: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let result = match message["method"].as_str().unwrap_or_default() {
+            "initialize" => serde_json::json!({
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "srv", "version": "1"},
+            }),
+            "tools/list" => serde_json::json!({"tools": [{
+                "name": "work", "description": "Do some work",
+                "inputSchema": {"type": "object"},
+            }]}),
+            "tools/call" => {
+                let marker = message["params"]["arguments"]["marker"]
+                    .as_str()
+                    .unwrap_or("none")
+                    .to_string();
+                let taken = Instant::now();
+                let now = gauge.now.fetch_add(1, Ordering::SeqCst) + 1;
+                gauge.peak.fetch_max(now, Ordering::SeqCst);
+                source
+                    .injected("api.example.com", "GET", &format!("/{marker}"), None)
+                    .unwrap();
+                while Instant::now() < taken + answer.hold
+                    && (answer.want == 0 || gauge.peak.load(Ordering::SeqCst) < answer.want)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                source
+                    .injected("api.example.com", "POST", &format!("/{marker}"), None)
+                    .unwrap();
+                gauge.now.fetch_sub(1, Ordering::SeqCst);
+                gauge
+                    .spans
+                    .lock()
+                    .unwrap()
+                    .push((marker.clone(), taken, Instant::now()));
+                serde_json::json!({"content": [{"type": "text", "text": marker}]})
+            }
+            _ => serde_json::json!({}),
+        };
+        let answer = match message.get("id") {
+            Some(id) => {
+                serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+            }
+            None => String::new(),
+        };
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+            .as_bytes(),
+        );
+    }
+
+    /// A registry with `agent`'s `servers` (name and URL) loaded.
+    pub(super) async fn load(
+        registry: &Arc<Mutex<ProxyRegistry>>,
+        agent: &str,
+        credentials: &SharedCredentials,
+        servers: &[(&str, &str)],
+        log: &Arc<dyn SessionLog>,
+    ) {
+        let servers: serde_json::Map<String, serde_json::Value> = servers
+            .iter()
+            .map(|(name, url)| {
+                (
+                    name.to_string(),
+                    serde_json::json!({"transport": "http", "url": url}),
+                )
+            })
+            .collect();
+        let config = serde_json::from_value(serde_json::json!({ "servers": servers })).unwrap();
+        let loaded = registry
+            .lock()
+            .await
+            .load_agent(agent, &config, credentials.clone(), Some(log))
+            .await
+            .unwrap();
+        assert_eq!(loaded, config.servers.len());
+    }
+
+    /// Call `tool` as `agent`, the call named `call` from `lane`, with
+    /// the server's work marked `call`.
+    pub(super) async fn call(
+        registry: &Arc<Mutex<ProxyRegistry>>,
+        agent: &str,
+        tool: &str,
+        call: &str,
+        lane: &str,
+    ) -> Response {
+        let request = Request::CallTool {
+            id: 1,
+            name: tool.into(),
+            arguments: serde_json::json!({ "marker": call }).to_string(),
+            exchanged: None,
+            call_id: Some(call.into()),
+            session_id: Some(lane.into()),
+        };
+        dispatch(agent, request, registry).await
+    }
+
+    /// Each row on `gateway-mcp` with a path names the call its path
+    /// marks, in `lanes`: no row is crossed, and none is unattributed.
+    pub(super) fn assert_rows_name_their_calls(
+        log: &Arc<dyn SessionLog>,
+        lanes: &HashMap<&str, &str>,
+    ) -> usize {
+        let rows = log
+            .get_since(
+                &log.handle_for(SessionId::new(crate::mcp_registry::MCP_SENTINEL_SESSION)),
+                0,
+            )
+            .unwrap();
+        let mut n = 0;
+        for row in rows {
+            let SessionEvent::McpCredentialInjected {
+                path,
+                call_id,
+                session_id,
+                ..
+            } = row.event
+            else {
+                continue;
+            };
+            let marker = path.trim_start_matches('/');
+            assert_eq!(
+                (call_id.as_deref(), session_id.as_deref()),
+                (Some(marker), lanes.get(marker).copied()),
+                "the row for {path} names another call"
+            );
+            n += 1;
+        }
+        n
+    }
+
+    fn ok(response: &Response) -> bool {
+        matches!(response, Response::CallToolResult { success: true, .. })
+    }
+
+    fn log() -> Arc<dyn SessionLog> {
+        Arc::new(wirken_audit::SqliteSessionLog::open_in_memory().unwrap())
+    }
+
+    /// Two agents call two different servers. Both calls are at their
+    /// servers at once, which only happens if neither waits for the
+    /// other, and each row names its own call.
+    #[tokio::test]
+    async fn calls_to_two_servers_of_two_agents_are_in_flight_at_once() {
+        let log = log();
+        let gauge = Arc::new(Gauge::default());
+        let registry = Arc::new(Mutex::new(ProxyRegistry::new()));
+        let both = Answer {
+            hold: Duration::from_secs(5),
+            want: 2,
+        };
+        for (agent, server) in [("agent-a", "crm"), ("agent-b", "wiki")] {
+            let credentials: SharedCredentials = Arc::new(ProxyCredentials::none());
+            let url = acting_server(agent, server, &credentials, &log, gauge.clone(), both);
+            load(&registry, agent, &credentials, &[(server, &url)], &log).await;
+        }
+        let started = Instant::now();
+        let (a, b) = tokio::join!(
+            call(&registry, "agent-a", "mcp_crm_work", "call-a", "lane-a"),
+            call(&registry, "agent-b", "mcp_wiki_work", "call-b", "lane-b"),
+        );
+        assert!(ok(&a) && ok(&b), "{a:?} {b:?}");
+        assert_eq!(
+            gauge.peak.load(Ordering::SeqCst),
+            2,
+            "the calls never overlapped"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "one waited for the other"
+        );
+        let lanes = HashMap::from([("call-a", "lane-a"), ("call-b", "lane-b")]);
+        assert_eq!(assert_rows_name_their_calls(&log, &lanes), 4);
+    }
+
+    /// Two lanes of one agent call the same server at once. The calls
+    /// are made one after the other: never both at the server, the
+    /// second taking it when the first lets it go, and each row names
+    /// its own call.
+    #[tokio::test]
+    async fn calls_from_two_lanes_to_one_server_are_made_one_at_a_time() {
+        let log = log();
+        let gauge = Arc::new(Gauge::default());
+        let registry = Arc::new(Mutex::new(ProxyRegistry::new()));
+        let credentials: SharedCredentials = Arc::new(ProxyCredentials::none());
+        let held = Answer {
+            hold: Duration::from_millis(300),
+            want: 0,
+        };
+        let url = acting_server("agent-a", "crm", &credentials, &log, gauge.clone(), held);
+        load(&registry, "agent-a", &credentials, &[("crm", &url)], &log).await;
+        let (a, b) = tokio::join!(
+            call(
+                &registry,
+                "agent-a",
+                "mcp_crm_work",
+                "call-1",
+                "telegram:alice"
+            ),
+            call(
+                &registry,
+                "agent-a",
+                "mcp_crm_work",
+                "call-2",
+                "proxy-client:bob"
+            ),
+        );
+        assert!(ok(&a) && ok(&b), "{a:?} {b:?}");
+        assert_eq!(
+            gauge.peak.load(Ordering::SeqCst),
+            1,
+            "both calls were at the server"
+        );
+        let mut spans = gauge.spans.lock().unwrap().clone();
+        spans.sort_by_key(|s| s.1);
+        assert!(
+            spans[1].1 >= spans[0].2,
+            "the second began before the first ended: {spans:?}"
+        );
+        let lanes = HashMap::from([("call-1", "telegram:alice"), ("call-2", "proxy-client:bob")]);
+        assert_eq!(assert_rows_name_their_calls(&log, &lanes), 4);
+    }
+
+    /// A call that hangs at one server does not hold up a call the same
+    /// agent makes to another meanwhile.
+    #[tokio::test]
+    async fn a_call_hanging_at_one_server_does_not_delay_a_call_to_another() {
+        let log = log();
+        let registry = Arc::new(Mutex::new(ProxyRegistry::new()));
+        let credentials: SharedCredentials = Arc::new(ProxyCredentials::none());
+        let hangs = acting_server(
+            "agent-a",
+            "slow",
+            &credentials,
+            &log,
+            Arc::new(Gauge::default()),
+            Answer {
+                hold: Duration::from_secs(3),
+                want: 0,
+            },
+        );
+        let quick = acting_server(
+            "agent-a",
+            "fast",
+            &credentials,
+            &log,
+            Arc::new(Gauge::default()),
+            Answer {
+                hold: Duration::ZERO,
+                want: 0,
+            },
+        );
+        load(
+            &registry,
+            "agent-a",
+            &credentials,
+            &[("slow", &hangs), ("fast", &quick)],
+            &log,
+        )
+        .await;
+        let hanging = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                call(
+                    &registry,
+                    "agent-a",
+                    "mcp_slow_work",
+                    "call-hangs",
+                    "lane-a",
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        let quick = call(
+            &registry,
+            "agent-a",
+            "mcp_fast_work",
+            "call-quick",
+            "lane-b",
+        )
+        .await;
+        assert!(ok(&quick), "{quick:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the call to the other server waited {:?}",
+            started.elapsed()
+        );
+        assert!(!hanging.is_finished(), "the hanging call ended first");
+        assert!(ok(&hanging.await.unwrap()));
     }
 }

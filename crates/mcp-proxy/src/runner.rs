@@ -204,7 +204,8 @@ pub async fn run(credentials: ProxyCredentials) -> Result<(), ProxyError> {
                     }
                     crate::credentials::ProxyNotice::AgentStopped(agent_id) => {
                         supervisors.lock().await.stop_agent(&agent_id).await;
-                        let stopped = registry.lock().await.unload_agent(&agent_id).await;
+                        let detached = registry.lock().await.detach_agent(&agent_id);
+                        let stopped = detached.stop().await;
                         tracing::info!(agent_id, servers = stopped, "agent stopped");
                     }
                     crate::credentials::ProxyNotice::AgentResumed(agent_id) => {

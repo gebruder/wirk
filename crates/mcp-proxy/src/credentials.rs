@@ -120,10 +120,10 @@ pub struct CallRef {
 }
 
 /// The tool call under way at each server, by agent and server, while
-/// it runs. Calls to the proxy's servers are made one at a time, under
-/// the registry's lock, so what a server does meanwhile, a request on
-/// its injected route or through its egress sidecar, is done for that
-/// call. Between calls there is none.
+/// it runs. Calls to one server of one agent are made one at a time,
+/// each holding that server's slot in the registry, so what the server
+/// does meanwhile, a request on its injected route or through its
+/// egress sidecar, is done for that call. Between calls there is none.
 #[derive(Default)]
 pub struct CallsUnderWay(Mutex<HashMap<(String, String), CallRef>>);
 
@@ -215,8 +215,8 @@ impl ProxyCredentials {
     }
 
     /// Hold `call` as the exchanged token of the call under way at
-    /// `agent_id`'s `server` until the guard is dropped. Calls to the
-    /// proxy's servers are made one at a time, so the token held is
+    /// `agent_id`'s `server` until the guard is dropped. Calls to one
+    /// server of one agent are made one at a time, so the token held is
     /// that of the one call the server is answering.
     pub(crate) fn exchanged_during(
         &self,

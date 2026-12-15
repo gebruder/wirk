@@ -497,10 +497,12 @@ impl ServerLife for ContainerLife {
                 output,
             });
         }
-        self.registry
-            .lock()
-            .await
-            .install(&p.agent_id, &p.server, client);
+        self.registry.lock().await.install(
+            &p.agent_id,
+            &p.server,
+            client,
+            Some(self.credentials.calls()),
+        );
         Ok(container_id)
     }
 
@@ -520,12 +522,14 @@ impl ServerLife for ContainerLife {
     }
 
     async fn retire(&mut self) -> Option<String> {
-        let client = self
+        // Out of the registry under its lock; the client is waited for,
+        // a call on it ending first, after the lock is released.
+        let slot = self
             .registry
             .lock()
             .await
             .take(&self.pending.agent_id, &self.pending.server);
-        let mut client = client?;
+        let mut client = slot?.take_client().await?;
         let output = client.stderr_tail().await;
         client.shutdown().await;
         output
