@@ -341,9 +341,27 @@ pub struct Report {
     pub at: Option<(String, usize)>,
 }
 
+/// A path a sanitizer prints, as the target's own: the full build's
+/// copy and the runner's case directory are the sandbox's, not the
+/// target's.
+fn target_path(path: &str) -> String {
+    if let Some((_, rest)) = path.split_once("/cexec/build/src/") {
+        return rest.to_string();
+    }
+    if path.contains("/cexec/case-") {
+        return path.rsplit('/').next().unwrap_or(path).to_string();
+    }
+    path.strip_prefix("/workspace/").unwrap_or(path).to_string()
+}
+
 /// `file:line` from a frame's location, `path/file.c:12:3` or
-/// `path/file.c:12`.
+/// `path/file.c:12`, the path as the target's.
 fn file_line(loc: &str) -> Option<(String, usize)> {
+    let (f, l) = raw_file_line(loc)?;
+    Some((target_path(&f), l))
+}
+
+fn raw_file_line(loc: &str) -> Option<(String, usize)> {
     let mut parts: Vec<&str> = loc.rsplitn(3, ':').collect();
     parts.reverse();
     match parts.as_slice() {
@@ -3168,5 +3186,24 @@ int resize(buffer_st *b, size_t n)
             "ubsan: load of null pointer",
             &cls("integer_overflow")
         ));
+    }
+
+    /// A location in the full build's copy or the case directory is
+    /// recorded as the target's path, never the sandbox's.
+    #[test]
+    fn a_location_is_recorded_as_the_target_s_path() {
+        let ub = "/workspace/.lyrik/state/runs/r1/staging/cexec/build/src/crypto/x509/x509_vfy.c:1276:26: runtime error: index 5 out of bounds for type 'int [4]'\n    #0 0x1 in check_cert_crl /workspace/.lyrik/state/runs/r1/staging/cexec/build/src/crypto/x509/x509_vfy.c:1276\n    #1 0x2 in main /workspace/.lyrik/state/runs/r1/staging/cexec/case-005/lyrik-driver.c:12\n";
+        let r = parse_report(ub).unwrap();
+        assert_eq!(r.kind, "ubsan: index 5 out of bounds");
+        assert_eq!(r.at, Some(("crypto/x509/x509_vfy.c".to_string(), 1276)));
+        assert_eq!(r.frames[0].file, "crypto/x509/x509_vfy.c");
+        assert_eq!(r.frames[1].file, "lyrik-driver.c");
+        assert_eq!(
+            judge_run(ub, "check_cert_crl", "crypto/x509/x509_vfy.c", (1250, 1330)),
+            Ok((
+                "ubsan: index 5 out of bounds".into(),
+                "crypto/x509/x509_vfy.c:1276".into()
+            ))
+        );
     }
 }
