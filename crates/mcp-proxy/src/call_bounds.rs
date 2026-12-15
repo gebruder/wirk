@@ -97,6 +97,7 @@ mod tests {
 
     /// No file, or no key, is the defaults: a wait of 20 seconds and a
     /// timeout of 30.
+    #[cfg_attr(miri, ignore = "creates a temporary directory; miri cannot")]
     #[test]
     fn the_bounds_default_to_a_20s_wait_and_a_30s_timeout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -123,6 +124,7 @@ mod tests {
     /// A value that is not a whole number of seconds from 1 to 3600, or
     /// a file that is not a JSON object, is refused with the key or the
     /// fault named.
+    #[cfg_attr(miri, ignore = "creates a temporary directory; miri cannot")]
     #[test]
     fn a_bound_out_of_range_is_refused() {
         for (text, named) in [

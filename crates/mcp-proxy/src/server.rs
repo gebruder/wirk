@@ -649,6 +649,7 @@ mod concurrency_tests {
     /// Two agents call two different servers. Both calls are at their
     /// servers at once, which only happens if neither waits for the
     /// other, and each row names its own call.
+    #[cfg_attr(miri, ignore = "opens sockets and calls into C (SQLite); miri cannot")]
     #[tokio::test]
     async fn calls_to_two_servers_of_two_agents_are_in_flight_at_once() {
         let log = log();
@@ -686,6 +687,7 @@ mod concurrency_tests {
     /// are made one after the other: never both at the server, the
     /// second taking it when the first lets it go, and each row names
     /// its own call.
+    #[cfg_attr(miri, ignore = "opens sockets and calls into C (SQLite); miri cannot")]
     #[tokio::test]
     async fn calls_from_two_lanes_to_one_server_are_made_one_at_a_time() {
         let log = log();
@@ -732,6 +734,7 @@ mod concurrency_tests {
 
     /// A call that hangs at one server does not hold up a call the same
     /// agent makes to another meanwhile.
+    #[cfg_attr(miri, ignore = "opens sockets and calls into C (SQLite); miri cannot")]
     #[tokio::test]
     async fn a_call_hanging_at_one_server_does_not_delay_a_call_to_another() {
         let log = log();
@@ -813,6 +816,7 @@ mod concurrency_tests {
     /// the other may wait. One call is made; the other gives up at the
     /// bound, reaches nothing, and is refused with a row that names it
     /// and how long it waited.
+    #[cfg_attr(miri, ignore = "opens sockets and calls into C (SQLite); miri cannot")]
     #[tokio::test]
     async fn a_call_waiting_past_the_bound_is_refused_with_a_row() {
         let log = log();
@@ -910,6 +914,7 @@ mod concurrency_tests {
     /// A call whose server does not answer within its timeout ends as a
     /// hung call does, with the server's timeout, and lets the server
     /// go: the next call to it is not held behind the one that hung.
+    #[cfg_attr(miri, ignore = "opens sockets and calls into C (SQLite); miri cannot")]
     #[tokio::test]
     async fn a_call_past_its_timeout_is_ended_and_lets_its_server_go() {
         let log = log();
