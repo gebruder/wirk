@@ -464,6 +464,10 @@ struct Item {
     header: String,
 }
 
+/// Each name's definitions, each with the conditions it sits under: a
+/// preprocessor condition and whether it must hold.
+type Definitions = HashMap<String, Vec<(usize, Vec<(String, bool)>)>>;
+
 /// Every definition in the target's C sources and headers, by name.
 #[derive(Debug, Default)]
 struct Index {
@@ -474,6 +478,60 @@ struct Index {
     /// constants.
     types: HashMap<String, usize>,
     globals: HashMap<String, usize>,
+    /// Every definition of each macro, with the `#ifdef` conditions it
+    /// sits under: each a name and whether the branch wants it defined.
+    macro_defs: Definitions,
+    /// Every definition under each type key, the same way.
+    type_defs: Definitions,
+}
+
+/// `raw` C with its comments taken out, string and character literals
+/// kept. A macro's comment may run past its last line.
+fn without_comments(raw: &str) -> String {
+    let c: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < c.len() {
+        match (c[i], c.get(i + 1).copied()) {
+            ('/', Some('*')) => {
+                i += 2;
+                while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i += 2;
+                out.push(' ');
+            }
+            ('/', Some('/')) => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            (q @ ('"' | '\''), _) => {
+                out.push(q);
+                i += 1;
+                while i < c.len() && c[i] != q {
+                    if c[i] == '\\' && i + 1 < c.len() {
+                        out.push(c[i]);
+                        i += 1;
+                    }
+                    out.push(c[i]);
+                    i += 1;
+                }
+                if i < c.len() {
+                    out.push(q);
+                    i += 1;
+                }
+            }
+            (ch, _) => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The identifiers a masked text uses, each with whether it follows `.`
@@ -583,8 +641,18 @@ impl Index {
             });
             self.funcs.entry(f.name).or_default().push(id);
         }
-        // Macros, object-like and function-like.
+        // Macros, object-like and function-like, each with the
+        // conditions it is defined under: per `#if` level, the branch's
+        // own condition and each earlier branch's, which must not hold.
+        // An include guard's `#ifndef` is not a condition.
         let mlines: Vec<&str> = masked.lines().collect();
+        struct Level {
+            prior: Vec<String>,
+            current: Option<String>,
+        }
+        let mut levels: Vec<Level> = Vec::new();
+        // The conditions each line sits under, for the declarations.
+        let mut line_conds: Vec<Vec<(String, bool)>> = vec![Vec::new(); mlines.len() + 1];
         let mut i = 0;
         while i < mlines.len() {
             let start = i;
@@ -595,11 +663,89 @@ impl Index {
             }
             let end = i;
             i += 1;
+            let now: Vec<(String, bool)> = levels
+                .iter()
+                .flat_map(|l| {
+                    l.prior
+                        .iter()
+                        .map(|p| (p.clone(), false))
+                        .chain(l.current.iter().map(|c| (c.clone(), true)))
+                })
+                .collect();
+            for slot in line_conds.iter_mut().take(end + 1).skip(start) {
+                slot.clone_from(&now);
+            }
             let first = mlines.get(start).copied().unwrap_or_default().trim_start();
             let Some(rest) = first.strip_prefix('#') else {
                 continue;
             };
-            let Some(rest) = rest.trim_start().strip_prefix("define") else {
+            let rest = rest.trim_start();
+            let word: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            let arg: String = mlines
+                .get(start..=end)
+                .unwrap_or_default()
+                .join(" ")
+                .replace('\\', " ")
+                .trim_start()
+                .trim_start_matches('#')
+                .trim_start()
+                .get(word.len()..)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let defined = |a: &str| format!("defined({})", a.trim());
+            match word.as_str() {
+                "if" | "ifdef" | "ifndef" => {
+                    let current = match word.as_str() {
+                        "if" => Some(arg.clone()),
+                        "ifdef" => Some(defined(&arg)),
+                        _ => {
+                            // A guard: the next line defines the name.
+                            let next = mlines
+                                .get(i..)
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|l| l.trim())
+                                .find(|l| !l.is_empty())
+                                .unwrap_or_default();
+                            let guard = next
+                                .strip_prefix('#')
+                                .map(str::trim_start)
+                                .and_then(|r| r.strip_prefix("define"))
+                                .is_some_and(|r| r.split_whitespace().next() == Some(arg.trim()));
+                            (!guard).then(|| format!("!{}", defined(&arg)))
+                        }
+                    };
+                    levels.push(Level {
+                        prior: Vec::new(),
+                        current,
+                    });
+                    continue;
+                }
+                "elif" | "elifdef" | "elifndef" | "else" => {
+                    if let Some(l) = levels.last_mut() {
+                        if let Some(c) = l.current.take() {
+                            l.prior.push(c);
+                        }
+                        l.current = match word.as_str() {
+                            "elif" => Some(arg.clone()),
+                            "elifdef" => Some(defined(&arg)),
+                            "elifndef" => Some(format!("!{}", defined(&arg))),
+                            _ => None,
+                        };
+                    }
+                    continue;
+                }
+                "endif" => {
+                    levels.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            let Some(rest) = rest.strip_prefix("define") else {
                 continue;
             };
             let name: String = rest
@@ -607,13 +753,10 @@ impl Index {
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
-            if name.is_empty()
-                || NOT_TARGET.contains(&name.as_str())
-                || self.macros.contains_key(&name)
-            {
+            if name.is_empty() || NOT_TARGET.contains(&name.as_str()) {
                 continue;
             }
-            let text = raw_lines(&raw, start + 1, end + 1);
+            let text = without_comments(&raw_lines(&raw, start + 1, end + 1));
             let id = self.add(Item {
                 kind: ItemKind::Macro,
                 file: rel.into(),
@@ -622,7 +765,8 @@ impl Index {
                 name: name.clone(),
                 header: String::new(),
             });
-            self.macros.insert(name, id);
+            let under = line_conds.get(start).cloned().unwrap_or_default();
+            self.macro_defs.entry(name).or_default().push((id, under));
         }
         // Declarations at file scope: types, enums, globals. The lines of
         // every function are blanked first: a function's braces split
@@ -690,7 +834,8 @@ impl Index {
                             .matches('\n')
                             .count();
                     let last_line = line;
-                    self.declaration(rel, &raw, masked_piece.trim(), first_line, last_line);
+                    let under = line_conds.get(first_line - 1).cloned().unwrap_or_default();
+                    self.declaration(rel, &raw, masked_piece.trim(), first_line, last_line, under);
                     piece_start = k + 1;
                     piece_line = line;
                 }
@@ -703,7 +848,15 @@ impl Index {
 
     /// Index one file-scope declaration, masked, spanning the raw lines
     /// `first..=last`.
-    fn declaration(&mut self, rel: &str, raw: &[&str], masked: &str, first: usize, last: usize) {
+    fn declaration(
+        &mut self,
+        rel: &str,
+        raw: &[&str],
+        masked: &str,
+        first: usize,
+        last: usize,
+        under: Vec<(String, bool)>,
+    ) {
         if masked.is_empty() {
             return;
         }
@@ -766,7 +919,10 @@ impl Index {
                 header: String::new(),
             });
             for k in keys {
-                self.types.entry(k).or_insert(id);
+                self.type_defs
+                    .entry(k)
+                    .or_default()
+                    .push((id, under.clone()));
             }
             return;
         }
@@ -784,7 +940,10 @@ impl Index {
                 header: String::new(),
             });
             for k in keys {
-                self.types.entry(k).or_insert(id);
+                self.type_defs
+                    .entry(k)
+                    .or_default()
+                    .push((id, under.clone()));
             }
             return;
         }
@@ -813,9 +972,37 @@ impl Index {
             header: String::new(),
         });
         for k in keys {
-            self.types.entry(k).or_insert(id);
+            self.type_defs
+                .entry(k)
+                .or_default()
+                .push((id, under.clone()));
         }
         self.globals.entry(name).or_insert(id);
+    }
+
+    /// Each macro's and type's definition: the first whose `#ifdef` conditions hold,
+    /// a name counting as defined when the target defines it anywhere,
+    /// else the first. A configuration header the build generates is not
+    /// in the tree, so the names it would define count as undefined and
+    /// the branch for their absence is taken.
+    fn choose_macros(&mut self) {
+        let defined: HashSet<String> = self.macro_defs.keys().cloned().collect();
+        let choose = |defs: &Definitions| {
+            defs.iter()
+                .filter_map(|(name, defs)| {
+                    defs.iter()
+                        .find(|(_, under)| {
+                            under
+                                .iter()
+                                .all(|(c, want)| condition(c, &defined).is_none_or(|v| v == *want))
+                        })
+                        .or_else(|| defs.first())
+                        .map(|(id, _)| (name.clone(), *id))
+                })
+                .collect::<HashMap<String, usize>>()
+        };
+        self.macros = choose(&self.macro_defs);
+        self.types = choose(&self.type_defs);
     }
 
     /// The definitions `name` may refer to, the cited file's own first.
@@ -889,6 +1076,138 @@ fn local_names(func_masked: &str, idx: &Index) -> HashSet<String> {
     out
 }
 
+/// A preprocessor condition's value when names count as defined by
+/// `defined`: `defined(X)`, `defined X`, a name (as defined or not), a
+/// number, `!`, `&&`, `||` and parentheses. Anything else, a comparison
+/// or arithmetic, has no value, and neither does an expression that
+/// depends on it.
+fn condition(expr: &str, defined: &HashSet<String>) -> Option<bool> {
+    let mut toks: Vec<String> = Vec::new();
+    let c: Vec<char> = expr.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        if ch.is_whitespace() {
+            i += 1;
+        } else if ch.is_ascii_alphanumeric() || ch == '_' {
+            let s = i;
+            while i < c.len() && (c[i].is_ascii_alphanumeric() || c[i] == '_') {
+                i += 1;
+            }
+            toks.push(c[s..i].iter().collect());
+        } else if (ch == '&' || ch == '|') && c.get(i + 1) == Some(&ch) {
+            toks.push(format!("{ch}{ch}"));
+            i += 2;
+        } else if ch == '!' && c.get(i + 1) == Some(&'=') {
+            return None;
+        } else {
+            toks.push(ch.to_string());
+            i += 1;
+        }
+    }
+    struct P<'a> {
+        t: &'a [String],
+        k: usize,
+        defined: &'a HashSet<String>,
+        bad: bool,
+    }
+    impl P<'_> {
+        fn peek(&self) -> Option<&str> {
+            self.t.get(self.k).map(String::as_str)
+        }
+        fn or(&mut self) -> Option<bool> {
+            let mut v = self.and();
+            while self.peek() == Some("||") {
+                self.k += 1;
+                let r = self.and();
+                v = match (v, r) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                };
+            }
+            v
+        }
+        fn and(&mut self) -> Option<bool> {
+            let mut v = self.unary();
+            while self.peek() == Some("&&") {
+                self.k += 1;
+                let r = self.unary();
+                v = match (v, r) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+            }
+            v
+        }
+        fn unary(&mut self) -> Option<bool> {
+            match self.peek() {
+                Some("!") => {
+                    self.k += 1;
+                    self.unary().map(|v| !v)
+                }
+                Some("(") => {
+                    self.k += 1;
+                    let v = self.or();
+                    if self.peek() == Some(")") {
+                        self.k += 1;
+                    } else {
+                        self.bad = true;
+                    }
+                    v
+                }
+                Some("defined") => {
+                    self.k += 1;
+                    let paren = self.peek() == Some("(");
+                    if paren {
+                        self.k += 1;
+                    }
+                    let name = self.peek().map(str::to_string);
+                    self.k += 1;
+                    if paren {
+                        if self.peek() == Some(")") {
+                            self.k += 1;
+                        } else {
+                            self.bad = true;
+                        }
+                    }
+                    name.map(|n| self.defined.contains(&n))
+                }
+                Some(w) if w.chars().all(|c| c.is_ascii_digit()) => {
+                    let v = w != "0" && w.chars().any(|c| c != '0');
+                    self.k += 1;
+                    Some(v)
+                }
+                Some(w) if w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                    let v = self.defined.contains(w);
+                    self.k += 1;
+                    // A name followed by `(` is a macro call: no value.
+                    if self.peek() == Some("(") {
+                        self.bad = true;
+                    }
+                    Some(v)
+                }
+                _ => {
+                    self.bad = true;
+                    None
+                }
+            }
+        }
+    }
+    let mut p = P {
+        t: &toks,
+        k: 0,
+        defined,
+        bad: false,
+    };
+    let v = p.or();
+    if p.bad || p.k != toks.len() {
+        return None;
+    }
+    v
+}
+
 /// Index every C source and header of the target.
 fn index_target(target: &Path) -> Index {
     let mut idx = Index::default();
@@ -910,6 +1229,7 @@ fn index_target(target: &Path) -> Index {
             idx.file(&rel, &text);
         }
     }
+    idx.choose_macros();
     idx
 }
 
@@ -1241,7 +1561,21 @@ fn compose(
             (i, keys)
         })
         .collect();
+    // What each lifted macro names, so a type that uses one depends on
+    // the types its body names.
+    let macro_words: HashMap<String, HashSet<String>> = of(ItemKind::Macro)
+        .map(|i| {
+            let it = &idx.items[i];
+            let words = identifiers(&mask(&it.text))
+                .into_iter()
+                .filter(|w| !w.1 && w.0 != it.name && w.0 != "define")
+                .map(|w| w.0)
+                .collect();
+            (it.name.clone(), words)
+        })
+        .collect();
     let mut emitted: HashSet<usize> = HashSet::new();
+    #[allow(clippy::too_many_arguments)]
     fn emit(
         i: usize,
         types: &[usize],
@@ -1250,11 +1584,12 @@ fn compose(
         emitted: &mut HashSet<usize>,
         visiting: &mut HashSet<usize>,
         out: &mut String,
+        macro_words: &HashMap<String, HashSet<String>>,
     ) {
         if emitted.contains(&i) || !visiting.insert(i) {
             return;
         }
-        let words: HashSet<String> = identifiers(&mask(&pruned[&i]))
+        let mut words: HashSet<String> = identifiers(&mask(&pruned[&i]))
             .into_iter()
             .filter(|w| !w.1)
             .map(|w| match w.2 {
@@ -1262,9 +1597,22 @@ fn compose(
                 None => w.0,
             })
             .collect();
+        for _ in 0..4 {
+            let through: Vec<String> = words
+                .iter()
+                .filter_map(|w| macro_words.get(w))
+                .flatten()
+                .filter(|w| !words.contains(*w))
+                .cloned()
+                .collect();
+            if through.is_empty() {
+                break;
+            }
+            words.extend(through);
+        }
         for &j in types {
             if j != i && names[&j].iter().any(|n| words.contains(n)) {
-                emit(j, types, pruned, names, emitted, visiting, out);
+                emit(j, types, pruned, names, emitted, visiting, out, macro_words);
             }
         }
         if emitted.insert(i) {
@@ -1281,6 +1629,7 @@ fn compose(
             &mut emitted,
             &mut HashSet::new(),
             &mut out,
+            &macro_words,
         );
     }
     out.push_str("\n/* globals */\n");
@@ -2577,5 +2926,90 @@ int resize(buffer_st *b, size_t n)
             "-I/workspace/b/out/. -I/workspace/b/out/include -I/workspace/b/out/../src/include \
              -isystem /opt/x -DL_ENDIAN -DOPENSSLDIR=\"\\\"/usr/local/ssl\\\"\" -D X=1 -std=c99"
         );
+    }
+
+    /// A macro defined in both branches of an `#ifdef` on a name the
+    /// target never defines is lifted from the `#else`; one whose name
+    /// the target does define, from the `#ifdef`.
+    #[test]
+    fn a_macro_is_lifted_from_the_branch_whose_ifdef_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("lib")).unwrap();
+        std::fs::write(
+            tmp.path().join("lib/conf.h"),
+            "#ifndef CONF_H\n#define CONF_H\n#define HAVE_WIDE 1\n#endif\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("lib/p.c"),
+            "#include \"conf.h\"\n\
+             #ifdef HAVE_LONG_LONG_TYPE\n#  define mp_intmax_t LONG_LONG_TYPE\n#else\n#  define mp_intmax_t long\n#endif\n\
+             #if defined(HAVE_WIDE)\n#define WIDTH 64\n#else\n#define WIDTH 32\n#endif\n\
+             int f(void)\n{\n\tmp_intmax_t v = WIDTH;\n\treturn (int)v;\n}\n",
+        )
+        .unwrap();
+        let x = extract(tmp.path(), "lib/p.c", 15, "f();").unwrap();
+        assert!(
+            x.source.contains("#  define mp_intmax_t long"),
+            "{}",
+            x.source
+        );
+        assert!(!x.source.contains("LONG_LONG_TYPE"));
+        assert!(x.source.contains("#define WIDTH 64"));
+        assert!(!x.source.contains("#define WIDTH 32"));
+    }
+
+    /// A preprocessor condition has a value only where every part of it
+    /// is `defined`, a name, a number or logic.
+    #[test]
+    fn a_condition_is_valued_only_where_it_can_be() {
+        let d: HashSet<String> = ["A".to_string(), "B".to_string()].into();
+        assert_eq!(condition("defined(A)", &d), Some(true));
+        assert_eq!(condition("defined C", &d), Some(false));
+        assert_eq!(condition("defined(A) && !defined(C)", &d), Some(true));
+        assert_eq!(condition("defined(C) || (B && !A)", &d), Some(false));
+        assert_eq!(condition("0", &d), Some(false));
+        assert_eq!(condition("A > 2", &d), None);
+        assert_eq!(condition("defined(C) || A > 2", &d), None);
+        assert_eq!(condition("defined(A) || A > 2", &d), None);
+        assert_eq!(condition("__has_include(<x.h>)", &d), None);
+    }
+
+    /// Types picked through an `#if`/`#elif` chain on compilers the
+    /// target never defines come from its last branch.
+    #[test]
+    fn a_type_is_lifted_from_the_branch_of_an_elif_chain_that_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("lib")).unwrap();
+        std::fs::write(
+            tmp.path().join("lib/sys.h"),
+            "#ifndef SYS_H\n#define SYS_H\n\
+             #if defined(__DJGPP__) || defined(__GO32__)\n#  define OFF_T long long\n\
+             #elif defined(_MSC_VER)\n#  define OFF_T __int64\n\
+             #else\n#  define OFF_T long\n#endif\n\
+             #ifdef _MSC_VER\ntypedef bool bit;\n#define BIT(x) bool x\n#else\ntypedef unsigned int bit;\n#define BIT(x) bit x:1\n#endif\n\
+             #define SIZE 4 /* a comment that runs\n  past the line */\n#define NEXT 5\n\
+             #endif\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("lib/p.c"),
+            "#include \"sys.h\"\nstruct s { BIT(flag); OFF_T off; int a[SIZE + NEXT]; };\n\
+             int f(struct s *x)\n{\n\treturn x->flag + (int)x->off + x->a[0];\n}\n",
+        )
+        .unwrap();
+        let x = extract(tmp.path(), "lib/p.c", 5, "struct s v = {0}; f(&v);").unwrap();
+        assert!(x.source.contains("#  define OFF_T long\n"), "{}", x.source);
+        assert!(
+            x.source.contains("typedef unsigned int bit;"),
+            "{}",
+            x.source
+        );
+        assert!(x.source.contains("#define BIT(x) bit x:1"));
+        assert!(x.source.contains("#define SIZE 4\n"), "{}", x.source);
+        assert!(x.source.contains("#define NEXT 5"));
+        let bit = x.source.find("typedef unsigned int bit;").unwrap();
+        let st = x.source.find("struct s {").unwrap();
+        assert!(bit < st, "{}", x.source);
     }
 }

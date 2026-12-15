@@ -1684,7 +1684,12 @@ with `-fsanitize=address,undefined` and runs it in the exec sandbox:
    from the target's own files only. Each lifted piece keeps its file and line
    (`#line`). Every function of the target past that limit is compiled with its
    own signature as a stub that prints `LYRIK-UNEXTRACTED` and aborts, as is a
-   function the link cannot find.
+   function the link cannot find. A macro or type the target defines more than once
+   under `#if` branches is taken from the first branch whose condition holds,
+   with earlier branches of its chain not holding; a name counts as defined
+   when the target defines it anywhere, so a configuration header the build
+   would generate counts as absent. A condition it cannot value, such as a
+   comparison, is not held against a definition.
 
 The harness runs twice, the second time in a fresh container. It counts as
 reproduced only when a sanitizer report has the cited function in its stack
