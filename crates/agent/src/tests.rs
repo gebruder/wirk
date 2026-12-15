@@ -6658,10 +6658,25 @@ async fn a_denied_policy_leaves_a_live_container_with_no_interface() {
         )
         .await
         .expect("exec runs");
+    // The resolver it names and the domains it searches are the claim.
+    // `options` lines carry resolver flags only, and vary with the
+    // host's own file (`options edns0 trust-ad` on some runners).
+    let lines: Vec<&str> = resolv.output.lines().map(str::trim).collect();
+    let nameservers: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("nameserver"))
+        .collect();
     assert_eq!(
-        resolv.output.trim(),
-        "nameserver 127.0.0.1",
-        "the host's resolver and search domains are not in the container"
+        nameservers,
+        ["nameserver 127.0.0.1"],
+        "the host's resolver is not in the container: {lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("search") || l.starts_with("domain")),
+        "the host's search domains are not in the container: {lines:?}"
     );
 }
 
