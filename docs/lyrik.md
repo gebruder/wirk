@@ -343,7 +343,16 @@ the [executed reproduction](#executed-reproductions-for-c-memory-safety-findings
 cleared and finding; one that still does not check leaves the site unreviewed. A
 check the harness cannot run is not asked again. Sites still without a verdict
 are then sent again, in batches of 6 groups. `batches.follow_up_turns` counts
-these turns. Unreviewed sites are listed in `findings.json`
+these turns. A site whose clearance did not check is not left to the
+review's word. In the turn that shows the failed checks the review is asked
+for a driver for each such site, its `finding` the site's id
+(`site::<file>:<line>`). Each site still `check_failed` after the review is
+settled goes, with that driver, to the
+[executed reproduction](#executed-reproductions-for-c-memory-safety-findings),
+held to a use after free or a double free. A report that lands on the site's
+path makes it a finding of the review, staged by the runner with the executed
+evidence (`observed`); anything else leaves it unreviewed, its `detail`
+recording what ran. A site unreviewed for any other reason is not sent. Unreviewed sites are listed in `findings.json`
 under `unreviewed_sites`, never among the findings, and the run's summary line
 counts them by reason.
 

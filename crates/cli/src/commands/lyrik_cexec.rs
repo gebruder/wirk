@@ -1843,33 +1843,77 @@ struct Case {
 }
 
 /// Every C memory-safety finding the walks staged, with its driver.
+/// The drivers a walk staged, by the finding (or site) each names.
+fn read_drivers(walk_dir: &Path) -> HashMap<String, Result<Driver, String>> {
+    let mut drivers: HashMap<String, Result<Driver, String>> = HashMap::new();
+    let mut dfiles: Vec<PathBuf> = std::fs::read_dir(walk_dir.join(DRIVERS_DIR))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    dfiles.sort();
+    for p in dfiles {
+        let Ok(v) = super::lyrik_walks::read_staged_json(&p) else {
+            continue;
+        };
+        match serde_json::from_value::<Driver>(v.clone()) {
+            Ok(d) => {
+                drivers.insert(d.finding.clone(), Ok(d));
+            }
+            Err(e) => {
+                if let Some(f) = v.get("finding").and_then(|f| f.as_str()) {
+                    drivers.insert(
+                        f.to_string(),
+                        Err(format!("the driver does not parse: {e}")),
+                    );
+                }
+            }
+        }
+    }
+    drivers
+}
+
+/// What a lifetime site's driver names it by: `site::<file>:<line>`.
+pub fn site_id(file: &str, line: usize) -> String {
+    format!("{SITE_PREFIX}{file}:{line}")
+}
+
+/// The prefix of a lifetime site's id.
+pub const SITE_PREFIX: &str = "site::";
+
+/// The classes a lifetime site's report must show.
+const SITE_CLASSES: &[&str] = &["use_after_free", "double_free"];
+
+/// A case for each lifetime site whose clearance did not check, with
+/// the driver the review staged for it.
+fn site_cases(staging: &Path, sites: &[(String, usize)]) -> Vec<Case> {
+    let walk = super::lyrik_lifetime::LIFETIME_WALK;
+    let mut drivers = read_drivers(&staging.join(walk));
+    sites
+        .iter()
+        .map(|(file, line)| {
+            let id = site_id(file, *line);
+            let (driver, driver_error) = match drivers.remove(&id) {
+                Some(Ok(d)) => (Some(d), None),
+                Some(Err(e)) => (None, Some(e)),
+                None => (None, None),
+            };
+            Case {
+                walk: walk.to_string(),
+                classes: SITE_CLASSES.iter().map(|c| c.to_string()).collect(),
+                stable_id: id,
+                file: file.clone(),
+                line: *line,
+                driver,
+                driver_error,
+            }
+        })
+        .collect()
+}
+
 fn cases(staging: &Path, walks: &[String]) -> Vec<Case> {
     let mut out = Vec::new();
     for walk in walks {
         let dir = staging.join(walk);
-        let mut drivers: HashMap<String, Result<Driver, String>> = HashMap::new();
-        let mut dfiles: Vec<PathBuf> = std::fs::read_dir(dir.join(DRIVERS_DIR))
-            .map(|d| d.flatten().map(|e| e.path()).collect())
-            .unwrap_or_default();
-        dfiles.sort();
-        for p in dfiles {
-            match super::lyrik_walks::read_staged_json(&p) {
-                Ok(v) => match serde_json::from_value::<Driver>(v.clone()) {
-                    Ok(d) => {
-                        drivers.insert(d.finding.clone(), Ok(d));
-                    }
-                    Err(e) => {
-                        if let Some(f) = v.get("finding").and_then(|f| f.as_str()) {
-                            drivers.insert(
-                                f.to_string(),
-                                Err(format!("the driver does not parse: {e}")),
-                            );
-                        }
-                    }
-                },
-                Err(_) => continue,
-            }
-        }
+        let mut drivers = read_drivers(&dir);
         let mut ffiles: Vec<PathBuf> = std::fs::read_dir(dir.join("findings"))
             .map(|d| d.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
@@ -2491,6 +2535,7 @@ pub async fn run(
     target: &Path,
     run_dir: &Path,
     walks: &[String],
+    sites: &[(String, usize)],
     exec_reason: Option<&str>,
 ) -> Vec<Executed> {
     let staging = run_dir.join("staging");
@@ -2500,7 +2545,8 @@ pub async fn run(
         .unwrap_or_else(|_| PathBuf::from(CEXEC_DIR));
     let mut build_cache: Option<Result<Build, String>> = None;
     let mut out = Vec::new();
-    let cases = cases(&staging, walks);
+    let mut cases = cases(&staging, walks);
+    cases.extend(site_cases(&staging, sites));
     let files: Vec<String> = cases.iter().map(|c| c.file.clone()).collect();
     let options = guard_options(target, &files);
     for (n, case) in cases.into_iter().enumerate() {
@@ -2622,11 +2668,64 @@ pub async fn run(
             &case.classes,
         ));
     }
-    let _ = std::fs::write(
-        staging.join(EXECUTED_FILE),
-        serde_json::to_string_pretty(&out).unwrap_or_default(),
-    );
+    write_executed(run_dir, &out);
     out
+}
+
+/// Write the run's executed reproductions to `staging/executed.json`.
+pub fn write_executed(run_dir: &Path, executed: &[Executed]) {
+    let _ = std::fs::write(
+        run_dir.join("staging").join(EXECUTED_FILE),
+        serde_json::to_string_pretty(executed).unwrap_or_default(),
+    );
+}
+
+/// Stage the finding a lifetime site's executed reproduction makes, in
+/// the review's staging, and give the record the finding's id. The
+/// class is the report's: a double free, else a use after free.
+pub fn stage_site_finding(target: &Path, run_dir: &Path, r: &mut Executed) -> std::io::Result<()> {
+    let kind = r.kind.clone().unwrap_or_default();
+    let class = if kind.contains("double-free") {
+        "double_free"
+    } else {
+        "use_after_free"
+    };
+    let id = format!("{class}::{}:{}", r.file, r.line);
+    let quote = std::fs::read_to_string(target.join(&r.file))
+        .ok()
+        .and_then(|t| t.lines().nth(r.line.saturating_sub(1)).map(str::to_string))
+        .unwrap_or_default();
+    let at = r.location.clone().unwrap_or_default();
+    let function = r.function.clone().unwrap_or_default();
+    let finding = serde_json::json!({
+        "id": id,
+        "stable_id": id,
+        "framing": [class],
+        "location": {"file": r.file, "line_start": r.line, "quote": quote.trim()},
+        "title": format!("{kind} at the lifetime site in `{function}()` whose clearance did not check"),
+        "summary": format!(
+            "The lifetime review cleared this site, the runner's check of the clearance did \
+             not pass, and the review's driver for it, run under ASan and UBSan, reported a \
+             {kind} at {at}."
+        ),
+        "tier": "HIGH",
+        "threat_model": {
+            "attacker_capability": "drives the calls the driver makes",
+            "harm_path": format!("the call sequence reaches the site, then a {kind} at {at}"),
+        },
+    });
+    let dir = run_dir
+        .join("staging")
+        .join(super::lyrik_lifetime::LIFETIME_WALK)
+        .join("findings");
+    std::fs::create_dir_all(&dir)?;
+    let n = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+    std::fs::write(
+        dir.join(format!("finding-executed-{:03}.json", n + 1)),
+        serde_json::to_string_pretty(&finding).unwrap_or_default(),
+    )?;
+    r.stable_id = id;
+    Ok(())
 }
 
 /// The executed reproductions in a run's staging, read back.
@@ -3020,6 +3119,7 @@ int resize(buffer_st *b, size_t n)
             tmp.path(),
             &run_dir,
             &walks,
+            &[],
             Some("sandbox mode exec-only"),
         )
         .await;
@@ -3032,7 +3132,7 @@ int resize(buffer_st *b, size_t n)
                 .unwrap()
                 .contains("exec cannot run")
         );
-        let out = run(&sandbox, tmp.path(), &run_dir, &walks, None).await;
+        let out = run(&sandbox, tmp.path(), &run_dir, &walks, &[], None).await;
         assert_eq!(
             out[0].reason.as_deref(),
             Some("the walk staged no driver for it")
@@ -3592,5 +3692,75 @@ int resize(buffer_st *b, size_t n)
         assert!(l.starts_with("$(for l in gsasl;"), "{l}");
         assert!(!l.contains("bad"));
         assert_eq!(sandbox_libraries(&[]), "");
+    }
+
+    /// A lifetime site whose clearance did not check is a case with the
+    /// review's driver for it, held to a use after free or double free;
+    /// a reproduced one becomes a finding of the review.
+    #[tokio::test]
+    async fn a_failed_clearance_goes_to_execution_with_the_review_s_driver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join(".lyrik/state/runs/r1");
+        let ddir = run_dir.join("staging/lifetime-review/drivers");
+        std::fs::create_dir_all(&ddir).unwrap();
+        std::fs::create_dir_all(tmp.path().join("lib")).unwrap();
+        std::fs::write(tmp.path().join("lib/a.c"), SRC).unwrap();
+        std::fs::write(
+            ddir.join("driver-001.json"),
+            serde_json::json!({"finding": "site::lib/a.c:21", "call": "merge(0, 0);"}).to_string(),
+        )
+        .unwrap();
+        let cases = site_cases(
+            &run_dir.join("staging"),
+            &[("lib/a.c".to_string(), 21), ("lib/a.c".to_string(), 22)],
+        );
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].stable_id, "site::lib/a.c:21");
+        assert_eq!(cases[0].walk, "lifetime-review");
+        assert_eq!(cases[0].classes, vec!["use_after_free", "double_free"]);
+        assert!(cases[0].driver.is_some());
+        assert!(cases[1].driver.is_none());
+
+        let sandbox = wirken_agent::sandbox::SandboxConfig::default();
+        let out = run(
+            &sandbox,
+            tmp.path(),
+            &run_dir,
+            &[],
+            &[("lib/a.c".to_string(), 22)],
+            None,
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].stable_id, "site::lib/a.c:22");
+        assert_eq!(
+            out[0].reason.as_deref(),
+            Some("the walk staged no driver for it")
+        );
+
+        let mut r = Executed::new("lifetime-review", "site::lib/a.c:21", "lib/a.c", 21);
+        r.status = "reproduced".into();
+        r.kind = Some("heap-use-after-free".into());
+        r.location = Some("lib/a.c:21".into());
+        r.function = Some("merge".into());
+        stage_site_finding(tmp.path(), &run_dir, &mut r).unwrap();
+        assert_eq!(r.stable_id, "use_after_free::lib/a.c:21");
+        let staged: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                run_dir.join("staging/lifetime-review/findings/finding-executed-001.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(staged["stable_id"], "use_after_free::lib/a.c:21");
+        assert_eq!(staged["framing"][0], "use_after_free");
+        assert_eq!(
+            staged["location"]["quote"],
+            SRC.lines().nth(20).unwrap().trim()
+        );
+        // The aggregator stamps it with the record, as any finding.
+        let mut f = staged.clone();
+        stamp_executed(&mut f, &[r]);
+        assert_eq!(f["evidence"], "observed");
     }
 }

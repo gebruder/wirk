@@ -3660,6 +3660,55 @@ fn staged_locations(staging: &Path) -> Vec<Line> {
         .unwrap_or_default()
 }
 
+/// The sites whose clearance did not check, for the executed
+/// reproduction step.
+pub fn check_failed_sites(settled: &Settled) -> Vec<(String, usize)> {
+    settled
+        .checks
+        .iter()
+        .filter(|c| c.state == SiteState::Unreviewed && c.reason == Some(unreviewed::CHECK_FAILED))
+        .map(|c| (c.file.clone(), c.line))
+        .collect()
+}
+
+/// What the executed reproduction showed of a site whose clearance did
+/// not check: a report of a kind that fits makes it a finding; anything
+/// else leaves it unreviewed. Either way its detail says what ran.
+pub fn apply_execution(
+    settled: &mut Settled,
+    file: &str,
+    line: usize,
+    reproduced: bool,
+    detail: String,
+) {
+    let Some(c) = settled
+        .checks
+        .iter_mut()
+        .find(|c| c.file == file && c.line == line && c.reason == Some(unreviewed::CHECK_FAILED))
+    else {
+        return;
+    };
+    c.detail.push(detail);
+    if !reproduced {
+        return;
+    }
+    c.state = SiteState::Finding;
+    c.reason = None;
+    settled.findings += 1;
+    settled.unreviewed = settled.unreviewed.saturating_sub(1);
+    if let Some(n) = settled
+        .unreviewed_by_reason
+        .get_mut(unreviewed::CHECK_FAILED)
+    {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            settled
+                .unreviewed_by_reason
+                .remove(unreviewed::CHECK_FAILED);
+        }
+    }
+}
+
 /// The turn that shows the walk each check that did not pass, for a
 /// second answer.
 fn recheck_prompt(again: &[(&Site, Vec<String>)], undriven: &[String]) -> String {
@@ -3671,15 +3720,22 @@ fn recheck_prompt(again: &[(&Site, Vec<String>)], undriven: &[String]) -> String
              wrote: either evidence (or a guard) that checks, citing each line with its quote, \
              or a verdict that the site does not hold, with its finding and its driver staged. \
              Your second answer decides the site: cleared if it checks, a finding if it does \
-             not hold. One that still does not check leaves the site unreviewed.\n\n",
+             not hold. One that still does not check leaves the site unreviewed. For each site \
+             whose clearance you give again, also write a driver for it, as step 4 says, its \
+             `finding` the site's id below (`site::<file>:<line>`), with the call that drives \
+             the path to the release or the use your clearance says cannot happen. If the \
+             clearance still does not check, the runner runs it: a sanitizer report of a use \
+             after free or a double free on the site's path makes the site a finding with \
+             that evidence; with none, it stays unreviewed.\n\n",
         );
         for (site, why) in again {
             out.push_str(&format!(
-                "- `{}:{}` ({}, `{}()`): {}\n",
+                "- `{}:{}` ({}, `{}()`, driver `{}`): {}\n",
                 site.file,
                 site.line,
                 site.kind.words(),
                 site.function.as_deref().unwrap_or("file scope"),
+                super::lyrik_cexec::site_id(&site.file, site.line),
                 why.join("; ")
             ));
         }
@@ -4936,5 +4992,78 @@ static void req_free(struct req *x) { release(x); }
         assert!(p.contains("have no driver"));
         assert!(p.contains("`use_after_free::lib/a.c:9`"));
         assert!(!p.contains("checks below did not pass"));
+    }
+
+    /// Only a site unreviewed because its check failed goes to
+    /// execution; a report that fits moves it to the findings, none
+    /// leaves it unreviewed with what ran.
+    #[test]
+    fn a_failed_check_alone_goes_to_execution_and_a_report_makes_it_a_finding() {
+        let check = |line: usize, reason: &'static str| SiteCheck {
+            file: "lib/multi_ev.c".into(),
+            line,
+            kind: SiteKind::HeldAcrossCall,
+            function: Some("mev_sh_entry_update".into()),
+            state: SiteState::Unreviewed,
+            reason: Some(reason),
+            basis: Some("guard"),
+            detail: Vec::new(),
+        };
+        let mut settled = Settled {
+            unreviewed: 3,
+            unreviewed_by_reason: [(unreviewed::CHECK_FAILED, 2), (unreviewed::NO_VERDICT, 1)]
+                .into_iter()
+                .collect(),
+            checks: vec![
+                check(214, unreviewed::CHECK_FAILED),
+                check(285, unreviewed::CHECK_FAILED),
+                check(300, unreviewed::NO_VERDICT),
+            ],
+            ..Settled::default()
+        };
+        assert_eq!(
+            check_failed_sites(&settled),
+            vec![
+                ("lib/multi_ev.c".to_string(), 214),
+                ("lib/multi_ev.c".to_string(), 285)
+            ]
+        );
+        apply_execution(
+            &mut settled,
+            "lib/multi_ev.c",
+            285,
+            true,
+            "reproduced".into(),
+        );
+        apply_execution(
+            &mut settled,
+            "lib/multi_ev.c",
+            214,
+            false,
+            "not reproduced: why".into(),
+        );
+        apply_execution(&mut settled, "lib/multi_ev.c", 300, true, "never".into());
+        assert_eq!(settled.checks[1].state, SiteState::Finding);
+        assert_eq!(settled.checks[1].reason, None);
+        assert_eq!(settled.checks[0].state, SiteState::Unreviewed);
+        assert_eq!(
+            settled.checks[0].detail,
+            vec!["not reproduced: why".to_string()]
+        );
+        assert_eq!(settled.checks[2].state, SiteState::Unreviewed);
+        assert_eq!((settled.findings, settled.unreviewed), (1, 2));
+        assert_eq!(settled.unreviewed_by_reason[unreviewed::CHECK_FAILED], 1);
+        let p = recheck_prompt(
+            &[(
+                &Site {
+                    file: "lib/multi_ev.c".into(),
+                    line: 285,
+                    ..sites_in("a.c", SRC)[0].clone()
+                },
+                vec!["P1 not stopped".into()],
+            )],
+            &[],
+        );
+        assert!(p.contains("driver `site::lib/multi_ev.c:285`"), "{p}");
     }
 }

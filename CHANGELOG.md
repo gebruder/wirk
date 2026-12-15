@@ -29,14 +29,18 @@ tagged.
 - A per-walk Lyrik run reproduces each C finding of a memory-safety class
   itself: the walk stages input bytes and a call, and the runner builds them
   against a full ASan and UBSan build of the target where it builds offline
-  (CMake, or a Perl `Configure`), the call held to the target's exported API, or against the cited function lifted from the source with
-  its callees, each past a limit an aborting stub, the call held to the cited
-  function, and runs the harness under
-  the exec sandbox, then again in a fresh container. The
-  finding is `observed` only when a sanitizer report lands in the cited
-  function; otherwise it is `reasoned`, with the reason. `findings.json`
-  carries `executed_reproduction`
+  (CMake, or a Perl `Configure`), the call held to the target's exported API,
+  or against the cited function lifted from the source with its callees, each
+  past a limit an aborting stub, the call held to the cited function. It runs
+  the harness under the exec sandbox, then again in a fresh container. The
+  finding is `observed` only when a sanitizer report of a kind that fits its
+  class lands in the cited function; otherwise it is `reasoned`, with the
+  reason. `findings.json` carries `executed_reproduction`
   ([lyrik.md](docs/lyrik.md#executed-reproductions-for-c-memory-safety-findings)).
+- A Lyrik lifetime site whose clearance the runner's check disproved is run
+  with the review's driver for it: a fitting sanitizer report on its path makes
+  it a finding with executed evidence; without one it stays unreviewed
+  ([lyrik.md](docs/lyrik.md#the-run-config-configjson)).
 - A per-walk Lyrik run whose scoped files include C source gets a
   `lifetime-review` walk the runner writes: each callback, release,
   long-lived insert, and store of a pointer or shallow copy into a holder from

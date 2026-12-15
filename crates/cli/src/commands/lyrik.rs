@@ -2499,7 +2499,7 @@ async fn dispatch_via_agent_runtime(
         .flatten()
         .find(|o| o.walk_name == super::lyrik_lifetime::LIFETIME_WALK)
         .map_or(0, |o| if o.started { 1 + o.batches as usize } else { 0 });
-    let lifetime_settled = walks_cfg
+    let mut lifetime_settled = walks_cfg
         .as_ref()
         .filter(|wc| {
             wc.walks
@@ -2552,16 +2552,43 @@ async fn dispatch_via_agent_runtime(
     // ASan and UBSan and run in the exec sandbox, then run again in a
     // fresh container. Only a sanitizer report in the cited function
     // counts; the aggregator stamps each finding with its record.
+    // A lifetime site whose clearance the runner's check disproved goes
+    // to it too, with the review's driver for it: a report that fits
+    // makes it a finding; none leaves it unreviewed.
     let mut executed: Vec<super::lyrik_cexec::Executed> = Vec::new();
     if let Some(wc) = walks_cfg.as_ref() {
+        let sites = lifetime_settled
+            .as_ref()
+            .map(super::lyrik_lifetime::check_failed_sites)
+            .unwrap_or_default();
         executed = super::lyrik_cexec::run(
             &super::load_sandbox_config(&cfg.data_dir)?,
             target,
             &run_dir,
             &wc.walks,
+            &sites,
             exec_refusal,
         )
         .await;
+        let mut staged_from_sites = false;
+        for e in executed
+            .iter_mut()
+            .filter(|e| e.stable_id.starts_with(super::lyrik_cexec::SITE_PREFIX))
+        {
+            let (file, line, reproduced) = (e.file.clone(), e.line, e.reproduced());
+            let detail = super::lyrik_cexec::summary_line(e);
+            if reproduced {
+                super::lyrik_cexec::stage_site_finding(target, &run_dir, e)
+                    .context("stage a lifetime site's executed finding")?;
+                staged_from_sites = true;
+            }
+            if let Some(settled) = lifetime_settled.as_mut() {
+                super::lyrik_lifetime::apply_execution(settled, &file, line, reproduced, detail);
+            }
+        }
+        if staged_from_sites {
+            super::lyrik_cexec::write_executed(&run_dir, &executed);
+        }
         for e in &executed {
             audit.emit("lyrik.reproduction.executed", serde_json::to_value(e)?)?;
             println!("{}", super::lyrik_cexec::summary_line(e));
