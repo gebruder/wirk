@@ -1680,7 +1680,12 @@ owns the rest of the harness: it composes it, compiles it with
 
 1. **Full build.** Where the target has a CMake build, or a top-level Perl
    `Configure` that writes a Makefile, and it configures and builds offline in
-   the sandbox, it is built once with ASan and UBSan as static libraries. The
+   the sandbox, it is built once with ASan and UBSan as static libraries. A
+   CMake build is configured with each `option` named after a macro the cited
+   files test in their `#if` lines, or ending in `_` and that name (curl's
+   `CURL_USE_GSASL` for `USE_GSASL`), so the cited code is compiled against the
+   library the image holds; where the configure fails with them it runs
+   without, and `build_options` records what was turned on. The
    harness compiles the cited file with its flags from the build
    (`compile_commands.json`, or the Makefile's command for its object) and
    links against the build. A target whose build fetches anything, such as one
@@ -1692,7 +1697,8 @@ owns the rest of the harness: it composes it, compiles it with
    from the target's own files only. Each lifted piece keeps its file and line
    (`#line`). Every function of the target past that limit is compiled with its
    own signature as a stub that prints `LYRIK-UNEXTRACTED` and aborts, as is a
-   function the link cannot find. A macro or type the target defines more than once
+   function the link cannot find. A system library the cited file includes
+   is linked where the image holds it, looked for inside the sandbox. A macro or type the target defines more than once
    under `#if` branches is taken from the first branch whose condition holds,
    with earlier branches of its chain not holding; a name counts as defined
    when the target defines it anywhere, so a configuration header the build

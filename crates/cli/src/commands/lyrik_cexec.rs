@@ -322,6 +322,10 @@ pub struct Executed {
     /// Each path tried before the one that ran, and why it fell through.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<String>,
+    /// The options the full build was configured with to turn the cited
+    /// code on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_options: Vec<String>,
 }
 
 impl Executed {
@@ -339,6 +343,7 @@ impl Executed {
             reason: None,
             replay: None,
             attempts: Vec::new(),
+            build_options: Vec::new(),
         }
     }
 
@@ -1964,6 +1969,57 @@ fn builder(target: &Path) -> Option<Builder> {
         .then_some(Builder::Configure)
 }
 
+/// The CMake options that turn on the code the cited `files` hold: an
+/// option named after a macro a file's `#if` lines test, or ending in
+/// `_` and that name (`CURL_USE_GSASL` for `USE_GSASL`).
+fn guard_options(target: &Path, files: &[String]) -> Vec<String> {
+    let mut guards: HashSet<String> = HashSet::new();
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(target.join(f)) else {
+            continue;
+        };
+        for l in mask(&text).lines() {
+            let t = l.trim_start();
+            let Some(rest) = t.strip_prefix('#') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            if !(rest.starts_with("if") || rest.starts_with("elif")) {
+                continue;
+            }
+            for (w, _, _) in identifiers(rest) {
+                if w.len() >= 4 && !matches!(w.as_str(), "ifdef" | "ifndef" | "elif" | "defined") {
+                    guards.insert(w);
+                }
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut cmake = files_named(target, "CMakeLists.txt", 2_000);
+    cmake.extend(files_named(target, ".cmake", 2_000));
+    for p in cmake {
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        for piece in text.split("option(").skip(1) {
+            let name: String = piece
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if guards
+                .iter()
+                .any(|g| name == *g || name.ends_with(&format!("_{g}")))
+            {
+                out.push(name);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// A full build of the target, relative to it.
 #[derive(Debug, Clone)]
 struct Build {
@@ -1972,6 +2028,8 @@ struct Build {
     /// The functions the built libraries export, and the function-like
     /// macros and inline functions of the target's public headers.
     api: HashSet<String>,
+    /// The options it was configured with to turn the cited code on.
+    options: Vec<String>,
 }
 
 /// The function-like macros and inline functions the headers under
@@ -2020,6 +2078,7 @@ async fn full_build(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     target: &Path,
     rel: &Path,
+    options: &[String],
     cache: &mut Option<Result<Build, String>>,
 ) -> Result<Build, String> {
     if let Some(c) = cache {
@@ -2044,14 +2103,20 @@ async fn full_build(
         Some(kind) => {
             let _ = std::fs::create_dir_all(target.join(&b));
             let command = match kind {
-                Builder::Cmake => format!(
-                    "{copy} && cd {w} && \
-                     cmake -S src -B out -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF \
-                     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-                     -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1' \
-                     > configure.log 2>&1 && cmake --build out -j4 > build.log 2>&1; echo built=$?; \
-                     {exports}; tail -c 300 {w}/configure.log; tail -c 300 {w}/build.log"
-                ),
+                Builder::Cmake => {
+                    // With the options that turn the cited code on, and
+                    // without them where the configure fails with them.
+                    let configure = "cmake -S src -B out -DCMAKE_BUILD_TYPE=Debug \
+                         -DBUILD_SHARED_LIBS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+                         -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1'";
+                    let on: String = options.iter().map(|o| format!(" -D{o}=ON")).collect();
+                    format!(
+                        "{copy} && cd {w} && {{ {configure}{on} > configure.log 2>&1 || \
+                         {{ echo options-dropped; rm -rf out; {configure} > configure.log 2>&1; }}; }} && \
+                         cmake --build out -j4 > build.log 2>&1; echo built=$?; \
+                         {exports}; tail -c 300 {w}/configure.log; tail -c 300 {w}/build.log"
+                    )
+                }
                 Builder::Configure => format!(
                     "{copy} && cd {w}/out && \
                      perl ../src/Configure no-shared no-tests no-asm enable-asan enable-ubsan -d \
@@ -2075,10 +2140,16 @@ async fn full_build(
                             .collect();
                     api.extend(header_api(&root.join("src/include")));
                     api.extend(header_api(&root.join("out/include")));
+                    let options = if o.contains("options-dropped") || kind != Builder::Cmake {
+                        Vec::new()
+                    } else {
+                        options.to_vec()
+                    };
                     Ok(Build {
                         dir: b,
                         builder: kind,
                         api,
+                        options,
                     })
                 }
                 Ok(o) => Err(format!(
@@ -2189,6 +2260,29 @@ async fn compile_flags(
             Some((flags_of(&words, &base), Vec::new()))
         }
     }
+}
+
+/// The link flags for `libraries`, decided in the sandbox: `-lname` for
+/// each the image holds, as a shared or a static library.
+fn sandbox_libraries(libraries: &[String]) -> String {
+    let names: Vec<&str> = libraries
+        .iter()
+        .map(String::as_str)
+        .filter(|l| {
+            !l.is_empty()
+                && l.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
+        })
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "$(for l in {}; do for d in /usr/lib/*-linux-gnu /usr/lib /usr/local/lib; do \
+         if [ -e $d/lib$l.so ] || [ -e $d/lib$l.a ]; then printf ' -l%s' $l; break; fi; \
+         done; done)",
+        names.join(" ")
+    )
 }
 
 /// Build `harness.c` in `dir` (relative to the target) and run it twice,
@@ -2406,7 +2500,10 @@ pub async fn run(
         .unwrap_or_else(|_| PathBuf::from(CEXEC_DIR));
     let mut build_cache: Option<Result<Build, String>> = None;
     let mut out = Vec::new();
-    for (n, case) in cases(&staging, walks).into_iter().enumerate() {
+    let cases = cases(&staging, walks);
+    let files: Vec<String> = cases.iter().map(|c| c.file.clone()).collect();
+    let options = guard_options(target, &files);
+    for (n, case) in cases.into_iter().enumerate() {
         let mut ex = Executed::new(&case.walk, &case.stable_id, &case.file, case.line);
         if let Some((f, _, _)) = cited_function(target, &case.file, case.line) {
             ex.function = Some(f);
@@ -2445,7 +2542,7 @@ pub async fn run(
         }
         // The full build, then the extraction.
         let mut attempt: Option<(&'static str, String, String, String)> = None;
-        match full_build(sandbox, target, &rel_dir, &mut build_cache).await {
+        match full_build(sandbox, target, &rel_dir, &options, &mut build_cache).await {
             Ok(build) => match check_api(&driver, &function, &build.api) {
                 Err(why) => ex.attempts.push(format!("full build: {why}")),
                 Ok(()) => {
@@ -2463,6 +2560,7 @@ pub async fn run(
                                 b.display(),
                                 libs.join(" ")
                             );
+                            ex.build_options.clone_from(&build.options);
                             attempt = Some(("full_build", src, flags, link));
                         }
                         None => ex.attempts.push(format!(
@@ -2491,21 +2589,7 @@ pub async fn run(
                 Ok(x) => {
                     let src = format!("{}{tail}", x.source);
                     let _ = std::fs::write(target.join(&dir).join("harness.c"), &src);
-                    let link = x
-                        .libraries
-                        .iter()
-                        .filter(|l| {
-                            [
-                                "/usr/lib/x86_64-linux-gnu",
-                                "/usr/lib/aarch64-linux-gnu",
-                                "/usr/lib",
-                            ]
-                            .iter()
-                            .any(|d| Path::new(d).join(format!("lib{l}.so")).exists())
-                        })
-                        .map(|l| format!("-l{l}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let link = sandbox_libraries(&x.libraries);
                     match build_and_run(sandbox, target, &dir, "", &format!("{link} -lm")).await {
                         Ok(r) => {
                             // The function the extraction lifted, as it
@@ -3474,5 +3558,39 @@ int resize(buffer_st *b, size_t n)
         assert!(api.contains("ossl_check_X509_type"));
         assert!(!api.contains("X509_VERSION"));
         assert!(!api.contains("not_inline"));
+    }
+
+    /// A CMake option that turns on the code a cited file is guarded by
+    /// is passed to the full build.
+    #[test]
+    fn the_full_build_turns_on_the_cited_file_s_option() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("lib/vauth")).unwrap();
+        std::fs::write(
+            tmp.path().join("CMakeLists.txt"),
+            "option(CURL_USE_GSASL \"Use libgsasl\" OFF)\noption(CURL_USE_LIBSSH \"x\" OFF)\n\
+             option(BUILD_TESTING \"x\" ON)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("lib/vauth/gsasl.c"),
+            "#include \"x.h\"\n#ifdef USE_GSASL\nint f(void) { return 0; }\n#endif\n",
+        )
+        .unwrap();
+        assert_eq!(
+            guard_options(tmp.path(), &["lib/vauth/gsasl.c".to_string()]),
+            vec!["CURL_USE_GSASL".to_string()]
+        );
+        assert!(guard_options(tmp.path(), &["lib/none.c".to_string()]).is_empty());
+    }
+
+    /// The libraries an extraction links are looked for in the image,
+    /// by a command the sandbox runs, never on the host.
+    #[test]
+    fn extraction_libraries_are_looked_for_in_the_sandbox() {
+        let l = sandbox_libraries(&["gsasl".to_string(), "bad;rm".to_string()]);
+        assert!(l.starts_with("$(for l in gsasl;"), "{l}");
+        assert!(!l.contains("bad"));
+        assert_eq!(sandbox_libraries(&[]), "");
     }
 }
