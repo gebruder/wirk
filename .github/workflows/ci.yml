@@ -399,6 +399,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable as of 2026-03-27
       - name: Install Cap'n Proto
         run: sudo apt-get install -y capnproto
+      # Semgrep 1.95.0 runs under Python 3.12 and fails at import under
+      # 3.14, the runner image's own. The virtualenv below is made from
+      # this one.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       # The Semgrep version the runner pins, every package checked
       # against its hash. In its own virtualenv, put on PATH for the
       # test, which fails rather than skips when LYRIK_REQUIRE_SEMGREP
