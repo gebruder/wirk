@@ -79,6 +79,67 @@ pub fn enabled(config: &Value) -> Result<bool> {
     }
 }
 
+/// The key, certificate, keystore and secret files a run of the class
+/// never reads, as file-name globs. The pqc Semgrep ruleset excludes
+/// the same list from every rule, `read_file` refuses them in every
+/// agent of a run that sets `pqc.enabled`, and a patch that touches
+/// one is rejected on its text.
+pub const KEY_AND_SECRET_GLOBS: &[&str] = &[
+    "*.pem",
+    "*.key",
+    "*.crt",
+    "*.cer",
+    "*.der",
+    "*.csr",
+    "*.p8",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.ppk",
+    "*.pub",
+    "*.asc",
+    "*.gpg",
+    "id_rsa*",
+    "id_dsa*",
+    "id_ecdsa*",
+    "id_ed25519*",
+    ".env",
+    ".env.*",
+    "*.env",
+];
+
+/// Whether the file `path` names matches one of
+/// [`KEY_AND_SECRET_GLOBS`], compared without case.
+pub fn is_key_or_secret_path(path: &str) -> bool {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    KEY_AND_SECRET_GLOBS.iter().any(|g| {
+        if let Some(suffix) = g.strip_prefix('*') {
+            name.ends_with(suffix) && name.len() > suffix.len()
+        } else if let Some(prefix) = g.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else {
+            name == *g
+        }
+    })
+}
+
+/// What a refused read says.
+pub const READ_REFUSED: &str = "this run assesses the pqc class and does not read key, \
+     certificate, keystore or secret files in the target; name the file by its path only";
+
+/// The refusal every agent of a run that sets `pqc.enabled` carries.
+pub fn read_refusal() -> wirken_agent::file_scope::ReadRefusal {
+    wirken_agent::file_scope::ReadRefusal::new(
+        READ_REFUSED,
+        std::sync::Arc::new(|p: &std::path::Path| is_key_or_secret_path(&p.to_string_lossy())),
+    )
+}
+
 /// Whether a finding is of the class.
 pub fn is_pqc(finding: &Value) -> bool {
     finding
@@ -535,7 +596,8 @@ pub fn class_section() -> String {
          project does not control. Record those in your summary, not as findings.\n\n\
          **Never read keys or secrets.** Do not open, print, copy or move private keys, \
          certificates, keystores, `.env` files or tokens in the target (`*.pem`, `*.key`, \
-         `*.p12`, `*.pfx`, `*.jks`, `id_rsa` and the like). Name such a file by its path \
+         `*.p12`, `*.pfx`, `*.jks`, `id_rsa` and the like), with `read_file` or with a \
+         command. `read_file` refuses them in this run. Name such a file by its path \
          only. A harness that needs a key generates a throwaway one in its own directory.\n\n\
          **The `pqc` object.** Every `pqc` finding carries an object `pqc` with:\n\
          - `algorithm`: the algorithm as the code uses it, for example `RSA-OAEP`, `ECDH`, \
@@ -700,6 +762,54 @@ mod tests {
         let mut f = finding(pqc, "CRITICAL");
         rank_finding(&mut f);
         (f["tier"].as_str().unwrap().to_string(), f["pqc"].clone())
+    }
+
+    #[test]
+    fn key_and_secret_paths_match_by_file_name() {
+        for yes in [
+            "certs/server.pem",
+            "a/b/TLS.KEY",
+            "deploy/id_ed25519",
+            "deploy/id_rsa.pub",
+            ".env",
+            "app/.env.production",
+            "prod.env",
+            "keystore.jks",
+        ] {
+            assert!(is_key_or_secret_path(yes), "{yes}");
+        }
+        for no in [
+            "src/keys.rs",
+            "src/key.rs",
+            "env.rs",
+            ".envrc",
+            "docs/pem.md",
+            "src/rsa.go",
+        ] {
+            assert!(!is_key_or_secret_path(no), "{no}");
+        }
+    }
+
+    /// The ruleset's exclude list and the list the file tools refuse
+    /// are the same list, so a file Semgrep never scans is one no agent
+    /// reads.
+    #[test]
+    fn the_ruleset_excludes_exactly_the_key_and_secret_globs() {
+        let yml = include_str!("lyrik_semgrep_pqc_rules.yml");
+        let block = yml
+            .split("paths: &nokeys")
+            .nth(1)
+            .expect("the shared exclude list")
+            .split("\n\n")
+            .next()
+            .unwrap();
+        let globs: Vec<&str> = block
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- \""))
+            .filter_map(|l| l.strip_suffix('"'))
+            .filter(|g| !g.ends_with('/') && !g.contains("test") && !g.contains("spec"))
+            .collect();
+        assert_eq!(globs, KEY_AND_SECRET_GLOBS);
     }
 
     #[test]

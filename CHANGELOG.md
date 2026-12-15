@@ -74,7 +74,9 @@ tagged.
   ruleset seeds the walks; CI runs its tests under the pinned Semgrep. A
   defender-mode migration is a candidate fix only when data written before
   the patch still decrypts or verifies after it, and is rejected when the
-  patched reader accepts an unknown algorithm identifier. Rules, migration
+  patched reader accepts an unknown algorithm identifier. Every agent of such
+  a run refuses `read_file` of key, certificate, keystore and secret files,
+  recorded as `skill_permission_denied` on `filesystem.read`. Rules, migration
   guidance and scanner patterns adapted from the MIT-licensed quantum-safe
   skill (Copyright (c) 2026 dr_cintas)
   ([lyrik.md](docs/lyrik.md#the-pqc-class), `lyrik_pqc_semgrep_rules.rs`).

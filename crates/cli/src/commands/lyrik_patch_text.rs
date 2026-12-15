@@ -145,32 +145,10 @@ const PROTOTYPE_PQ: &[&str] = &[
     "pqcrypto",
 ];
 
-/// Whether `path` names a key, certificate, keystore or secret file.
+/// Whether `path` names a key, certificate, keystore or secret file:
+/// the list the pqc class's ruleset and file tools use.
 pub fn is_secret_path(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    const EXT: &[&str] = &[
-        ".pem",
-        ".key",
-        ".crt",
-        ".cer",
-        ".der",
-        ".csr",
-        ".p8",
-        ".p12",
-        ".pfx",
-        ".jks",
-        ".keystore",
-        ".ppk",
-        ".asc",
-        ".gpg",
-    ];
-    EXT.iter().any(|e| name.ends_with(e))
-        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]
-            .iter()
-            .any(|k| name.starts_with(k))
-        || name == ".env"
-        || name.starts_with(".env.")
-        || name.ends_with(".env")
+    super::lyrik_pqc::is_key_or_secret_path(path)
 }
 
 #[derive(Default)]

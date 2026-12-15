@@ -2195,6 +2195,12 @@ async fn dispatch_via_agent_runtime(
     let run_skills = lyrik_run_skills(&lyrik_staged_dir, walks_staged_dir.as_deref())?;
     let skills_attached: Vec<String> = run_skills.iter().map(|s| s.name.clone()).collect();
     agent.set_leak_matcher(leak_matcher.clone());
+    // A run of the pqc class reads no key or secret file in the target,
+    // in any of its agents.
+    let read_refusal = super::lyrik_pqc::enabled(config)?.then(super::lyrik_pqc::read_refusal);
+    if let Some(refusal) = &read_refusal {
+        agent.set_read_refusal(refusal.clone());
+    }
     agent
         .attach_skills(run_skills)
         .context("attach run skills")?;
@@ -2323,6 +2329,7 @@ async fn dispatch_via_agent_runtime(
                 super::load_sandbox_config(&cfg.data_dir)?,
                 perms_arc.clone(),
                 leak_matcher.clone(),
+                read_refusal.clone(),
                 lyrik_staged_dir.clone(),
                 walks_staged_dir
                     .clone()
@@ -2380,6 +2387,7 @@ async fn dispatch_via_agent_runtime(
                     super::load_sandbox_config(&cfg.data_dir)?,
                     perms_arc.clone(),
                     leak_matcher.clone(),
+                    read_refusal.clone(),
                     lyrik_staged_dir.clone(),
                     walks_staged_dir
                         .clone()
@@ -2907,6 +2915,7 @@ async fn dispatch_via_agent_runtime(
             super::load_sandbox_config(&cfg.data_dir)?,
             perms_arc.clone(),
             leak_matcher.clone(),
+            read_refusal.clone(),
             lyrik_staged_dir.clone(),
             walks_staged_dir
                 .clone()
@@ -3677,6 +3686,7 @@ struct FixAgentCtx {
     sandbox: wirken_agent::sandbox::SandboxConfig,
     permissions: Arc<Mutex<PermissionStore>>,
     leak_matcher: Arc<wirken_gateway::leak::LeakMatcher>,
+    read_refusal: Option<wirken_agent::file_scope::ReadRefusal>,
     lyrik_staged_dir: PathBuf,
     walks_staged_dir: PathBuf,
     terminal:
@@ -3716,6 +3726,9 @@ fn fix_agent(ctx: &FixAgentCtx, asker: &str) -> std::result::Result<Agent, Strin
     attach_plan(&mut agent, &ctx.plan_source);
     agent.set_agent_id(ctx.agent_id.clone());
     agent.set_leak_matcher(ctx.leak_matcher.clone());
+    if let Some(refusal) = &ctx.read_refusal {
+        agent.set_read_refusal(refusal.clone());
+    }
     agent.set_max_tool_rounds(ctx.max_rounds);
     match ctx.terminal.clone() {
         Some(terminal) => agent.set_approval_gate(Arc::new(
@@ -3893,6 +3906,7 @@ async fn dispatch_fixes(
     sandbox: wirken_agent::sandbox::SandboxConfig,
     permissions: Arc<Mutex<PermissionStore>>,
     leak_matcher: Arc<wirken_gateway::leak::LeakMatcher>,
+    read_refusal: Option<wirken_agent::file_scope::ReadRefusal>,
     lyrik_staged_dir: PathBuf,
     walks_staged_dir: PathBuf,
     run_dir: &Path,
@@ -4003,6 +4017,7 @@ async fn dispatch_fixes(
         sandbox: sandbox.clone(),
         permissions,
         leak_matcher,
+        read_refusal,
         lyrik_staged_dir,
         walks_staged_dir,
         terminal,
@@ -4736,6 +4751,7 @@ async fn dispatch_replays(
     sandbox: wirken_agent::sandbox::SandboxConfig,
     permissions: Arc<Mutex<PermissionStore>>,
     leak_matcher: Arc<wirken_gateway::leak::LeakMatcher>,
+    read_refusal: Option<wirken_agent::file_scope::ReadRefusal>,
     lyrik_staged_dir: PathBuf,
     walks_staged_dir: PathBuf,
     run_dir: &Path,
@@ -4821,6 +4837,7 @@ async fn dispatch_replays(
         traced_inputs.push((record.stable_id.clone(), record.command.clone()));
         let permissions_t = permissions.clone();
         let leak_t = leak_matcher.clone();
+        let read_refusal_t = read_refusal.clone();
         let terminal_t = terminal.clone();
         let signoff_t = signoff.clone();
         let lyrik_staged_dir_t = lyrik_staged_dir.clone();
@@ -4846,6 +4863,9 @@ async fn dispatch_replays(
             agent.set_agent_id(agent_id_t);
             agent.set_call_step(REPLAY_STEP);
             agent.set_leak_matcher(leak_t);
+            if let Some(refusal) = read_refusal_t {
+                agent.set_read_refusal(refusal);
+            }
             agent.set_file_scope(file_scope_t);
             attach_envelope_gate(&mut agent, "replay", terminal_t, signoff_t);
             let attached = lyrik_run_skills(&lyrik_staged_dir_t, Some(&walks_staged_dir_t))
@@ -5544,6 +5564,7 @@ async fn dispatch_walks_concurrent(
     sandbox: wirken_agent::sandbox::SandboxConfig,
     permissions: Arc<Mutex<PermissionStore>>,
     leak_matcher: Arc<wirken_gateway::leak::LeakMatcher>,
+    read_refusal: Option<wirken_agent::file_scope::ReadRefusal>,
     lyrik_staged_dir: PathBuf,
     walks_staged_dir: PathBuf,
     // `walk_seed_suffix`: per-walk seed/decline protocol text appended
@@ -5660,6 +5681,7 @@ async fn dispatch_walks_concurrent(
         let file_scope_t = envelope.files;
         let permissions_t = permissions.clone();
         let leak_t = leak_matcher.clone();
+        let read_refusal_t = read_refusal.clone();
         let terminal_t = terminal.clone();
         let signoff_t = signoff.clone();
         let lyrik_staged_dir_t = lyrik_staged_dir.clone();
@@ -5737,6 +5759,9 @@ async fn dispatch_walks_concurrent(
             // The walk's name, on every model call it makes.
             local_agent.set_call_step(walk_name.clone());
             local_agent.set_leak_matcher(leak_t);
+            if let Some(refusal) = read_refusal_t {
+                local_agent.set_read_refusal(refusal);
+            }
             local_agent.set_transport_retries(transport_retries);
             local_agent.set_max_tool_rounds(walk_tool_rounds);
             local_agent.set_file_scope(file_scope_t);

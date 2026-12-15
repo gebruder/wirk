@@ -1900,13 +1900,24 @@ hybrid). A hybrid stays secure as long as either half holds. A finding that
 declares itself inside a hybrid is ranked `INFO` with that reason. A
 dependency that is declared and never called is not a finding.
 
-**Keys and secrets.** The class text tells walks and fix agents not to open,
-print, copy, rotate or delete private keys, certificates, keystores, `.env`
-files or tokens in the target, and to name such a file by its path only; a
-harness that needs a key generates a throwaway one. The pqc ruleset excludes
-those paths from every rule, and a patch that touches one is rejected on its
-text. The file tools do not refuse a read of such a file: the rule is the
-text's, and the run's session log shows any read that broke it.
+**Keys and secrets.** A run that sets `pqc.enabled` reads no key,
+certificate, keystore or secret file in its target. Every agent of the run
+(the single-call agent, each walk, each replay and the three fix agents)
+refuses `read_file` of a file whose name matches `*.pem`, `*.key`, `*.crt`,
+`*.cer`, `*.der`, `*.csr`, `*.p8`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`,
+`*.ppk`, `*.pub`, `*.asc`, `*.gpg`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`,
+`id_ed25519*`, `.env`, `.env.*` or `*.env`, compared without case, whether
+the path names it or a symlink with another name leads to it. The refusal is
+made before the file is opened: the call's result is unsuccessful and says
+the run does not read such files, and the session chain carries a
+`skill_permission_denied` row with `axis` `filesystem.read` and the path as
+`requested`. `list_files` still lists such a file by name, and the class text
+tells the agents to name it by its path only; a harness that needs a key
+generates a throwaway one. The same list is what the pqc ruleset excludes
+from every rule (`the_ruleset_excludes_exactly_the_key_and_secret_globs`)
+and what rejects a patch on its text. A command run through `exec` is not
+held to it: the sandbox mounts the target, and a command can read any file
+in it.
 
 ### The `pqc` object and the ranking
 
