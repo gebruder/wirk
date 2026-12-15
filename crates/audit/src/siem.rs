@@ -978,7 +978,8 @@ fn extract_identity_for_sentinel(
         | SessionEvent::McpServerRestart { agent_id, .. }
         | SessionEvent::McpServerRestartAbandoned { agent_id, .. }
         | SessionEvent::McpCredentialInjected { agent_id, .. }
-        | SessionEvent::McpInjectRefused { agent_id, .. } => (None, None, Some(agent_id.clone())),
+        | SessionEvent::McpInjectRefused { agent_id, .. }
+        | SessionEvent::McpCallRefused { agent_id, .. } => (None, None, Some(agent_id.clone())),
         // The principal behind a proxied call is the token it came
         // with. There is no adapter and no agent.
         SessionEvent::ProxyRequest { token_id, .. }
@@ -1548,6 +1549,19 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
         } => format!(
             "mcp_credential_injected server={server_name} credential={credential} host={host} \
              method={method} path={path}{}",
+            call_suffix(call_id.as_deref(), session_id.as_deref())
+        ),
+        SessionEvent::McpCallRefused {
+            server_name,
+            tool,
+            reason,
+            waited_ms,
+            call_id,
+            session_id,
+            ..
+        } => format!(
+            "mcp_call_refused server={server_name} tool={tool} reason={} waited_ms={waited_ms}{}",
+            reason.as_str(),
             call_suffix(call_id.as_deref(), session_id.as_deref())
         ),
         SessionEvent::McpInjectRefused {
@@ -3555,6 +3569,28 @@ mod mcp_call_summary_tests {
             typed_summary(&row(None)),
             "mcp_inject_refused server=github host=api.github.com method=DELETE path=/user \
              reason=method_not_allowed"
+        );
+        let refused = crate::session_log::SessionEvent::McpCallRefused {
+            server_name: "github".into(),
+            agent_id: "agent-1".into(),
+            tool: "mcp_github_get_me".into(),
+            reason: crate::session_log::McpCallRefusal::ServerBusy,
+            waited_ms: 20_000,
+            call_id: Some("call-8".into()),
+            session_id: Some("telegram:42".into()),
+        };
+        assert_eq!(
+            typed_summary(&refused),
+            "mcp_call_refused server=github tool=mcp_github_get_me reason=server_busy \
+             waited_ms=20000 call_id=call-8 session_id=telegram:42"
+        );
+        assert_eq!(
+            extract_identity_for_sentinel(&refused),
+            (None, None, Some("agent-1".to_string()))
+        );
+        assert_eq!(
+            crate::siem_typed::variant_kind_for(&refused),
+            "mcp_call_refused"
         );
     }
 }

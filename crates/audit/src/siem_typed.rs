@@ -102,6 +102,8 @@ pub fn resolve_poll_interval(config: &SiemConfig) -> Duration {
 ///   downstream audience. The audience and the expiry, never a token.
 /// - `ProxyRunStarted`, `ProxyRunEnded`: a client `wirken proxy run`
 ///   started in a container, what it was given, and how it ended.
+/// - `McpCallRefused`: a tool call at an MCP server not made because the
+///   server was held by another call past the wait the call may make.
 /// - `McpCredentialInjected`, `McpInjectRefused`: each request on a
 ///   contained server's injected route, made with the credential or
 ///   refused, with the `call_id` and `session_id` of the tool call
@@ -197,6 +199,7 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         SessionEvent::McpCredentialRefetched { .. } => true,
         SessionEvent::McpCredentialInjected { .. } => true,
         SessionEvent::McpInjectRefused { .. } => true,
+        SessionEvent::McpCallRefused { .. } => true,
         // Inference a client outside Wirken made through it.
         SessionEvent::ProxyRequest { .. } => true,
         SessionEvent::ProxyResponse { .. } => true,
@@ -449,6 +452,7 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::McpCredentialRefetched { .. } => "mcp_credential_refetched",
         SessionEvent::McpCredentialInjected { .. } => "mcp_credential_injected",
         SessionEvent::McpInjectRefused { .. } => "mcp_inject_refused",
+        SessionEvent::McpCallRefused { .. } => "mcp_call_refused",
         SessionEvent::ProxyRequest { .. } => "proxy_request",
         SessionEvent::ProxyResponse { .. } => "proxy_response",
         SessionEvent::ProxyRefused { .. } => "proxy_refused",

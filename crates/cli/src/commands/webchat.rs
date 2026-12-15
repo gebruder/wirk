@@ -6994,6 +6994,7 @@ pub fn session_events(
             // gateway's own lane, not a conversation's.
             SessionEvent::McpCredentialInjected { .. } => None,
             SessionEvent::McpInjectRefused { .. } => None,
+            SessionEvent::McpCallRefused { .. } => None,
             // Calls another client made through the proxy listener;
             // not part of a webchat conversation.
             SessionEvent::ProxyRequest { .. } => None,

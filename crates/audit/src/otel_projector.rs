@@ -622,12 +622,18 @@ impl OtelProjector {
                 call_id: Some(call_id),
                 session_id: Some(lane),
                 ..
+            }
+            | SessionEvent::McpCallRefused {
+                call_id: Some(call_id),
+                session_id: Some(lane),
+                ..
             } => {
                 self.attach_to_call(lane, call_id, timestamp, event);
                 Vec::new()
             }
             SessionEvent::McpCredentialInjected { .. } => Vec::new(),
             SessionEvent::McpInjectRefused { .. } => Vec::new(),
+            SessionEvent::McpCallRefused { .. } => Vec::new(),
             // A client's own inference through the proxy; no agent
             // run to attach a span to.
             SessionEvent::ProxyRequest { .. } => Vec::new(),
@@ -1449,6 +1455,21 @@ fn mcp_span_event(row: &SessionEvent, time_unix_nano: u128) -> Option<SpanEvent>
                 pair("http.request.method", method),
                 pair("url.path", path),
                 pair("wirken.mcp.refusal", reason.as_str()),
+            ],
+        ),
+        SessionEvent::McpCallRefused {
+            server_name,
+            tool,
+            reason,
+            waited_ms,
+            ..
+        } => (
+            "wirken.mcp.call_refused",
+            vec![
+                pair("wirken.mcp.server", server_name),
+                pair("gen_ai.tool.name", tool),
+                pair("wirken.mcp.refusal", reason.as_str()),
+                pair("wirken.mcp.waited_ms", &waited_ms.to_string()),
             ],
         ),
         SessionEvent::SandboxEgressVerdict {

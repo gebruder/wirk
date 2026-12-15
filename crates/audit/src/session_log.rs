@@ -2677,6 +2677,25 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    /// A tool call at an MCP server was not made, and no request reached
+    /// the server: it waited `waited_ms` for the server, which another
+    /// call held, and gave up. On the `gateway-mcp` sentinel session.
+    /// `tool` is the name the agent called, `mcp_{server}_{tool}`.
+    McpCallRefused {
+        server_name: String,
+        agent_id: String,
+        tool: String,
+        reason: McpCallRefusal,
+        waited_ms: u64,
+        /// The id of the tool call refused, as the agent's
+        /// `assistant_tool_calls` and `tool_result` rows carry it.
+        /// Absent when the gateway sent none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        /// The session the call came from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
     /// A client's request arrived on the proxy listener, passed every
     /// check, and is about to be forwarded to `provider`. Written
     /// before the request is sent, on the token's own lane. `token_id`
@@ -3499,6 +3518,25 @@ pub enum McpInjectRefusal {
     /// The credential is bound to a model provider, which an `exec`
     /// route is never given.
     ProviderCredential,
+}
+
+/// Why a tool call at an MCP server was not made. A closed set, as
+/// [`McpInjectRefusal`] is.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpCallRefusal {
+    /// The server was taken by another call for longer than the call
+    /// may wait for it.
+    ServerBusy,
+}
+
+impl McpCallRefusal {
+    /// The value the row carries.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerBusy => "server_busy",
+        }
+    }
 }
 
 impl McpInjectRefusal {

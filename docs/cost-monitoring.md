@@ -73,6 +73,7 @@ Cost is metered per `agent_id` and per `credential_id`, so spend attributes to a
         "mcp_credential_refetched",
         "mcp_credential_injected",
         "mcp_inject_refused",
+        "mcp_call_refused",
         "proxy_request",
         "proxy_response",
         "proxy_refused",

@@ -4606,6 +4606,15 @@ fn every_session_event() -> Vec<SessionEvent> {
             path: String::new(),
             reason: crate::McpInjectRefusal::Malformed,
         },
+        SessionEvent::McpCallRefused {
+            server_name: String::new(),
+            agent_id: String::new(),
+            tool: String::new(),
+            reason: crate::McpCallRefusal::ServerBusy,
+            waited_ms: 0,
+            call_id: None,
+            session_id: None,
+        },
     ]
 }
 
@@ -4721,6 +4730,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
         SessionEvent::McpCredentialRefetched { .. } => "McpCredentialRefetched",
         SessionEvent::McpCredentialInjected { .. } => "McpCredentialInjected",
         SessionEvent::McpInjectRefused { .. } => "McpInjectRefused",
+        SessionEvent::McpCallRefused { .. } => "McpCallRefused",
         SessionEvent::ProxyRequest { .. } => "ProxyRequest",
         SessionEvent::ProxyResponse { .. } => "ProxyResponse",
         SessionEvent::ProxyRefused { .. } => "ProxyRefused",
@@ -4738,7 +4748,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
 }
 
 /// Raised in the same edit that adds a variant.
-const SESSION_EVENT_VARIANTS: usize = 115;
+const SESSION_EVENT_VARIANTS: usize = 116;
 
 /// The list covers the enum.
 #[test]
