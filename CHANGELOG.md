@@ -10,6 +10,8 @@ tagged.
 
 ## [Unreleased]
 
+## [3.6.8] - 2026-12-15
+
 ### Operator notes
 
 - A `wirken lyrik run` gives its agents `exec` only under sandbox `mode:
@@ -165,6 +167,22 @@ tagged.
   address to dial, and is checked for one once created. A daemon that gives
   the host an address anyway has the network removed and the sandbox refused
   ([egress.md](docs/egress.md#topology)).
+
+### Deferred
+
+- Dependabot alerts #29 and #30, against rsa 0.9.10 (RUSTSEC-2023-0071),
+  stay open. The fix is rsa 0.10.0, which no release of sev or tinfoil takes;
+  only public-key verification is reachable here, as `deny.toml` records.
+- Dependabot alerts #31 to #36, against protobuf 4.25.9, setuptools 79.0.1,
+  opentelemetry-api 1.25.0 and wcmatch 8.5.2, and their bump #335, stay open.
+  They are in `.github/semgrep-requirements.txt`, the Semgrep 1.95.0
+  environment CI runs the pqc rule tests in; nothing in it ships. Semgrep
+  1.95.0 does not start with the patched set, since setuptools 84 drops the
+  `pkg_resources` its OpenTelemetry instrumentation imports. The fix is a
+  Semgrep pin that takes the patched versions.
+- rustls-platform-verifier stays at 0.6.2 until the Google Chat, iMessage,
+  Matrix, Teams and WhatsApp adapters have each passed a live round-trip on
+  0.7.1.
 
 ## [3.6.7] - 2026-12-12
 
