@@ -194,6 +194,7 @@ jobs:
           cargo test -p wirken-mcp-proxy -- --nocapture 2>&1 | tee "$RUNNER_TEMP/gvisor-mcp.log"
           grep -q 'a_gvisor_server_starts_on_the_runsc_kernel \.\.\. ok' "$RUNNER_TEMP/gvisor-mcp.log"
           grep -q 'a_gvisor_injected_server_holds_a_placeholder_and_its_request_carries_the_credential \.\.\. ok' "$RUNNER_TEMP/gvisor-mcp.log"
+          grep -q 'a_gvisor_server_called_by_two_lanes_names_each_call_on_its_rows \.\.\. ok' "$RUNNER_TEMP/gvisor-mcp.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/gvisor-mcp.log"
       # The CLI's tests that start a container.
       - name: CLI tests that start a container

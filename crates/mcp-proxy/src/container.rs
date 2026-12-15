@@ -2666,6 +2666,278 @@ read rest"#;
         assert!(!exists(docker, &id).await, "container outlived shutdown");
     }
 
+    /// A real stdio MCP server in a container, with its credential
+    /// injected and its egress through a sidecar, called by two lanes of
+    /// one agent at once through the registry. The calls are made one
+    /// at a time, the second waiting for the first, and every injection
+    /// and egress verdict row the server's requests make names the call
+    /// it made them for.
+    async fn two_lanes_round_trip(docker: &Docker, runtime: Option<&str>) {
+        let Some(binary) = sidecar_binary() else {
+            assert!(
+                std::env::var(REQUIRE_RUNSC_ENV).as_deref() != Ok("1"),
+                "{REQUIRE_RUNSC_ENV}=1 and there is no static sidecar binary"
+            );
+            eprintln!(
+                "skipping: no static sidecar binary; set WIRKEN_SIDECAR_BINARY or build \
+                 `cargo build -p wirken-cli --bin wirken --target x86_64-unknown-linux-musl`"
+            );
+            return;
+        };
+        let data = tempfile::tempdir().unwrap();
+        let mut host = host(docker, data.path());
+        host.sidecar_binary = Some(binary);
+        host.runtime = runtime.map(str::to_string);
+        host.probe().await;
+        if let Some(why) = host.facts.and_then(|f| f.egress_unsupported()) {
+            eprintln!("skipping: {why}");
+            return;
+        }
+        if let Some(name) = runtime
+            && docker
+                .info()
+                .await
+                .ok()
+                .and_then(|i| i.runtimes)
+                .and_then(|r| r.get(name).cloned())
+                .and_then(|r| r.runtime_args)
+                .is_some_and(|args| args.iter().any(|a| a == "--network=none"))
+        {
+            assert!(
+                std::env::var(REQUIRE_RUNSC_ENV).as_deref() != Ok("1"),
+                "{REQUIRE_RUNSC_ENV}=1 and {name} is registered with --network=none"
+            );
+            eprintln!("skipping: {name} is registered with --network=none on this host");
+            return;
+        }
+
+        // An MCP server in bash: for each call, a request on its
+        // injected route and a connection through its sidecar to a host
+        // it may not reach, both named after the call's marker, then a
+        // second's work.
+        let script = r#"while IFS= read -r line; do
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+case "$line" in
+*'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"t","version":"1"}}}\n' "$id" ;;
+*'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"probe","description":"d","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+*'"tools/call"'*)
+m=$(printf '%s' "$line" | sed -n 's/.*"marker":"\([a-z0-9-]*\)".*/\1/p')
+b=${GITHUB_HOST#http://}; h=${b%:*}; p=${b##*:}
+exec 3<>/dev/tcp/$h/$p
+printf 'GET /api/v3/%s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n' "$m" "$b" "$GITHUB_PERSONAL_ACCESS_TOKEN" >&3
+read -r s <&3; s=${s%$'\r'}; cat <&3 >/dev/null; exec 3>&-
+px=${HTTPS_PROXY#http://}; ph=${px%:*}; pp=${px##*:}
+exec 4<>/dev/tcp/$ph/$pp; printf 'CONNECT %s.example.com:443 HTTP/1.1\r\n\r\n' "$m" >&4; read -r d <&4; exec 4>&-; d=${d%$'\r'}
+sleep 1
+printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s %s %s"}]}}\n' "$id" "$m" "${s:9:3}" "${d:9:3}" ;;
+esac
+done"#;
+        let plan = ContainerPlan::new(
+            &host,
+            "agent-1",
+            "github",
+            "bash",
+            &["-c".to_string(), script.to_string()],
+            &HashMap::from([(
+                "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+                "vault:github-token".to_string(),
+            )]),
+            &ContainerSandbox {
+                image: Some(IMAGE.into()),
+                inject: Some(Box::new(crate::mcp_config::SandboxInject {
+                    credential_env: "GITHUB_PERSONAL_ACCESS_TOKEN".into(),
+                    host: "api.github.com".into(),
+                    header: "Authorization".into(),
+                    scheme: Some("Bearer".into()),
+                    base_url_env: "GITHUB_HOST".into(),
+                    paths: vec![crate::mcp_config::InjectPath {
+                        from: "/api/v3/".into(),
+                        to: "/".into(),
+                        methods: Vec::new(),
+                    }],
+                    basic: false,
+                    query: None,
+                    rate: None,
+                    sigv4: None,
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.runtime.as_deref(), runtime);
+
+        let (origin, got) =
+            crate::inject::stub::upstream(|_, _| crate::inject::stub::ok("from-upstream")).await;
+        let log: Arc<dyn SessionLog> =
+            Arc::new(wirken_audit::SqliteSessionLog::open_in_memory().unwrap());
+        let credentials = Arc::new(crate::credentials::ProxyCredentials::new(
+            HashMap::from([(
+                "github-token".to_string(),
+                wirken_vault::VaultSecret::new(INJECTED_SECRET.into()),
+            )]),
+            None,
+        ));
+        let injector: Arc<dyn wirken_sandbox::egress::InjectRoute> =
+            Arc::new(crate::inject::Injector {
+                source: Arc::new(crate::inject::McpSource {
+                    agent_id: plan.agent_id.clone(),
+                    server: plan.server.clone(),
+                    pin: crate::credentials::ServerPin {
+                        server: "github".into(),
+                        entry: "sha256:aa".into(),
+                    },
+                    credential: plan.inject.as_ref().unwrap().credential.clone(),
+                    credentials: credentials.clone(),
+                    audit: Some(log.clone()),
+                }),
+                plan: plan.inject.clone().unwrap(),
+                upstream: crate::inject::Upstream::at(origin),
+                rate: crate::inject::RateGate::new(None),
+            });
+        let route = start_route(
+            docker,
+            &host,
+            &plan,
+            Some(log.clone()),
+            Some((injector, crate::inject::new_placeholder())),
+            Some(credentials.calls()),
+        )
+        .await
+        .unwrap();
+        let transport =
+            StdioTransport::spawn_container(docker, &plan, &HashMap::new(), Some(route))
+                .await
+                .unwrap();
+        let id = transport.container_id().unwrap().to_string();
+        let mut client = crate::mcp_client::McpClient::new(
+            "github".into(),
+            crate::mcp_transport::Transport::Stdio(Box::new(transport)),
+        );
+        crate::mcp_registry::init_and_list(&mut client, "agent-1")
+            .await
+            .unwrap();
+        let mut registry = crate::mcp_registry::ProxyRegistry::new();
+        registry.install("agent-1", "github", client, Some(credentials.calls()));
+        let registry = Arc::new(tokio::sync::Mutex::new(registry));
+
+        let call = |marker: &'static str, lane: &'static str| {
+            let registry = registry.clone();
+            async move {
+                let routed = registry
+                    .lock()
+                    .await
+                    .route("agent-1", "mcp_github_probe", false)
+                    .unwrap();
+                routed
+                    .run(
+                        "agent-1",
+                        &serde_json::json!({ "marker": marker }).to_string(),
+                        None,
+                        &crate::credentials::CallRef {
+                            call_id: Some(marker.into()),
+                            session_id: Some(lane.into()),
+                        },
+                    )
+                    .await
+            }
+        };
+        let started = std::time::Instant::now();
+        let (a, b) = tokio::join!(
+            call("call-a", "telegram:alice"),
+            call("call-b", "proxy-client:bob")
+        );
+        let took = started.elapsed();
+        for (marker, made) in [("call-a", &a), ("call-b", &b)] {
+            let made = made.as_ref().unwrap_or_else(|e| panic!("{marker}: {e}"));
+            assert!(made.success, "{marker}: {}", made.output);
+            assert_eq!(made.output, format!("{marker} 200 403"), "{marker}");
+        }
+        assert!(
+            took >= std::time::Duration::from_secs(2),
+            "the calls overlapped at one server: {took:?}"
+        );
+        eprintln!("two lanes at one server: runtime={runtime:?} took={took:?}");
+        let targets: Vec<String> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|g| g.target.clone())
+            .collect();
+        assert_eq!(targets.len(), 2, "{targets:?}");
+
+        let lanes = HashMap::from([("call-a", "telegram:alice"), ("call-b", "proxy-client:bob")]);
+        let handle = log.handle_for(wirken_audit::SessionId::new(
+            crate::mcp_registry::MCP_SENTINEL_SESSION,
+        ));
+        let mut named = Vec::new();
+        for row in log.get_since(&handle, 0).unwrap() {
+            let (kind, marker, call_id, session_id) = match row.event {
+                wirken_audit::SessionEvent::McpCredentialInjected {
+                    path,
+                    call_id,
+                    session_id,
+                    ..
+                } => (
+                    "injected",
+                    path.trim_start_matches('/').to_string(),
+                    call_id,
+                    session_id,
+                ),
+                wirken_audit::SessionEvent::SandboxEgressVerdict {
+                    host,
+                    call_id,
+                    session_id,
+                    ..
+                } => (
+                    "verdict",
+                    host.trim_end_matches(".example.com").to_string(),
+                    call_id,
+                    session_id,
+                ),
+                _ => continue,
+            };
+            assert_eq!(
+                (call_id.as_deref(), session_id.as_deref()),
+                (Some(marker.as_str()), lanes.get(marker.as_str()).copied()),
+                "the {kind} row for {marker} names another call"
+            );
+            named.push((kind, marker));
+        }
+        named.sort();
+        assert_eq!(
+            named,
+            [
+                ("injected", "call-a".to_string()),
+                ("injected", "call-b".to_string()),
+                ("verdict", "call-a".to_string()),
+                ("verdict", "call-b".to_string()),
+            ]
+        );
+
+        let slot = registry.lock().await.take("agent-1", "github").unwrap();
+        slot.take_client().await.unwrap().shutdown().await;
+        assert!(!exists(docker, &id).await, "container outlived shutdown");
+    }
+
+    #[cfg_attr(miri, ignore = "talks to the container runtime; miri has no I/O")]
+    #[tokio::test]
+    async fn two_lanes_at_a_contained_server_each_get_their_call_on_its_rows() {
+        let Some(docker) = docker().await else {
+            return;
+        };
+        two_lanes_round_trip(&docker, None).await;
+    }
+
+    /// The same under `runsc`.
+    #[cfg_attr(miri, ignore = "talks to the container runtime; miri has no I/O")]
+    #[tokio::test]
+    async fn a_gvisor_server_called_by_two_lanes_names_each_call_on_its_rows() {
+        let Some(docker) = gvisor_docker().await else {
+            return;
+        };
+        two_lanes_round_trip(&docker, Some("runsc")).await;
+    }
+
     #[cfg_attr(miri, ignore = "talks to the container runtime; miri has no I/O")]
     #[tokio::test]
     async fn an_injected_server_holds_a_placeholder_and_its_request_carries_the_credential() {
