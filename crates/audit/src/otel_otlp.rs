@@ -101,6 +101,26 @@ fn serialize_span(span: &Span) -> Value {
         .map(|(k, v)| attribute(k, v))
         .collect();
     object.insert("attributes".to_string(), Value::Array(attributes));
+    // Events only where a span has some, so every other span is the
+    // envelope it was before.
+    if !span.events.is_empty() {
+        let events: Vec<Value> = span
+            .events
+            .iter()
+            .map(|e| {
+                json!({
+                    "timeUnixNano": e.time_unix_nano.to_string(),
+                    "name": e.name,
+                    "attributes": e
+                        .attributes
+                        .iter()
+                        .map(|(k, v)| attribute(k, v))
+                        .collect::<Vec<Value>>(),
+                })
+            })
+            .collect();
+        object.insert("events".to_string(), Value::Array(events));
+    }
     object.insert(
         "status".to_string(),
         serialize_status(span.status as i32, span.status_message.as_deref()),
@@ -147,6 +167,7 @@ mod tests {
                 ),
                 ("gen_ai.usage.input_tokens".to_string(), "42".to_string()),
             ],
+            events: Vec::new(),
         }
     }
 
@@ -346,5 +367,29 @@ mod tests {
         assert!(!bytes.is_empty());
         // Round-trip back to Value to confirm structural validity.
         let _: Value = serde_json::from_slice(&bytes).expect("round-trip parse must succeed");
+    }
+
+    /// A span with events carries them, each with its time, name and
+    /// string attributes; a span without carries no `events` key, as
+    /// before.
+    #[test]
+    fn a_span_s_events_are_serialized_only_when_it_has_some() {
+        let plain = serialize_span(&sample_span());
+        assert!(plain.get("events").is_none(), "{plain}");
+        let mut span = sample_span();
+        span.events.push(crate::otel_projector::SpanEvent {
+            time_unix_nano: 1_700_000_001_000_000_000,
+            name: "wirken.mcp.credential_injected".into(),
+            attributes: vec![("url.path".into(), "/user".into())],
+        });
+        let with = serialize_span(&span);
+        assert_eq!(
+            with["events"],
+            serde_json::json!([{
+                "timeUnixNano": "1700000001000000000",
+                "name": "wirken.mcp.credential_injected",
+                "attributes": [{"key": "url.path", "value": {"stringValue": "/user"}}],
+            }])
+        );
     }
 }

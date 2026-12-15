@@ -32,7 +32,9 @@ tagged.
   call's id and its lane with each call, and the proxy writes them on the
   row. Two lanes of one agent calling the same server are told apart. Rows
   written with no call under way, and start, restart and load rows, are as
-  before ([mcp.md](docs/mcp.md#signing-mcp-entries)). **For wirken-siem:**
+  before ([mcp.md](docs/mcp.md#signing-mcp-entries)). The OTel exporter puts
+  them on the call's `execute_tool` span as events
+  ([siem-forwarder.md](docs/siem-forwarder.md)). **For wirken-siem:**
   `mcp_credential_injected`, `mcp_inject_refused` and
   `sandbox_egress_verdict` gain optional `call_id` and `session_id`.
 - A per-walk Lyrik run reproduces each C finding of a memory-safety class

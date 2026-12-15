@@ -728,6 +728,7 @@ mod tests {
             status: crate::otel_projector::SpanStatus::Ok,
             status_message: None,
             attributes: Vec::new(),
+            events: Vec::new(),
         };
         OtelForwarder::split_into_queue(vec![span], &mut queue);
         assert!(
@@ -750,6 +751,7 @@ mod tests {
             status: crate::otel_projector::SpanStatus::Ok,
             status_message: None,
             attributes: Vec::new(),
+            events: Vec::new(),
         };
         OtelForwarder::split_into_queue(vec![mk(), mk(), mk(), mk()], &mut queue);
         assert_eq!(queue.len(), 2);

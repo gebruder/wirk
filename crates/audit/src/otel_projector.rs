@@ -33,7 +33,10 @@
 //! `request_id`. `execute_tool` children pair `AssistantToolCalls`
 //! and `ToolResult` rows by `call_id`, with `gen_ai.tool.type`
 //! resolved through the gateway's name-prefix dispatch contract
-//! (see [`Self::tool_type_for`]). The `output_messages` child
+//! (see [`Self::tool_type_for`]). The rows the MCP proxy writes on
+//! `gateway-mcp` for a call (an injected or refused request, an egress
+//! verdict) are events on that call's `execute_tool` span, found by
+//! the rows' `call_id` and `session_id`. The `output_messages` child
 //! carries `gen_ai.output.messages` from the closing
 //! `AssistantMessage` additively to the root's own copy. A
 //! spawned subagent's `invoke_agent` root carries the
@@ -170,6 +173,19 @@ pub struct Span {
     pub status: SpanStatus,
     pub status_message: Option<String>,
     pub attributes: Vec<(String, String)>,
+    /// Timed events on the span: on an `execute_tool` span, each row the
+    /// MCP proxy wrote for the call while it was under way. Empty on
+    /// every other span.
+    pub events: Vec<SpanEvent>,
+}
+
+/// One OTLP span event: a moment inside a span, with string attributes
+/// as the span's are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanEvent {
+    pub time_unix_nano: u128,
+    pub name: String,
+    pub attributes: Vec<(String, String)>,
 }
 
 /// Per-session in-flight run state held by the projector between
@@ -259,6 +275,8 @@ struct PendingExecuteTool {
     started_at_nanos: u128,
     tool_name: String,
     tool_arguments: String,
+    /// Rows the MCP proxy wrote for the call so far.
+    events: Vec<SpanEvent>,
 }
 
 /// One completed `AssistantToolCalls` and `ToolResult` pair,
@@ -273,6 +291,7 @@ struct ExecuteToolCall {
     tool_call_id: String,
     tool_result: String,
     success: bool,
+    events: Vec<SpanEvent>,
 }
 
 /// Snapshot of the spawning agent's identity at the moment of a
@@ -591,8 +610,22 @@ impl OtelProjector {
             SessionEvent::McpServerRestartAbandoned { .. } => Vec::new(),
             // A credential handed to the proxy; no span to attach it to.
             SessionEvent::McpCredentialRefetched { .. } => Vec::new(),
-            // One request on a server's injected route; no span to
-            // attach it to.
+            // One request on a server's injected route, an event on
+            // the span of the call it was made for. One made with no
+            // call under way has no span to attach it to.
+            SessionEvent::McpCredentialInjected {
+                call_id: Some(call_id),
+                session_id: Some(lane),
+                ..
+            }
+            | SessionEvent::McpInjectRefused {
+                call_id: Some(call_id),
+                session_id: Some(lane),
+                ..
+            } => {
+                self.attach_to_call(lane, call_id, timestamp, event);
+                Vec::new()
+            }
             SessionEvent::McpCredentialInjected { .. } => Vec::new(),
             SessionEvent::McpInjectRefused { .. } => Vec::new(),
             // A client's own inference through the proxy; no agent
@@ -635,6 +668,16 @@ impl OtelProjector {
             SessionEvent::ImportCompleted { .. } => Vec::new(),
             // A trust-zone crossing inside the tool call that read.
             SessionEvent::CrossChannelMemoryRead { .. } => Vec::new(),
+            // An MCP server's egress decision taken while a call was
+            // under way at it: an event on that call's span.
+            SessionEvent::SandboxEgressVerdict {
+                call_id: Some(call_id),
+                session_id: Some(lane),
+                ..
+            } => {
+                self.attach_to_call(lane, call_id, timestamp, event);
+                Vec::new()
+            }
             // An egress decision inside the tool call it gated.
             SessionEvent::SandboxEgressVerdict { .. } => Vec::new(),
             // A mode note, with no call to time.
@@ -872,6 +915,7 @@ impl OtelProjector {
                 started_at_nanos,
                 tool_name: call.name.clone(),
                 tool_arguments: call.arguments.clone(),
+                events: Vec::new(),
             };
             if buf
                 .pending_execute_tools
@@ -884,6 +928,45 @@ impl OtelProjector {
                     "OtelProjector saw a duplicate tool call_id in AssistantToolCalls; previous pending entry replaced",
                 );
             }
+        }
+    }
+
+    /// Put a row the MCP proxy wrote for a call on the call's
+    /// `execute_tool` span: the call `call_id` of the run open on
+    /// session `lane`, while it waits for its result or after. A row
+    /// whose call is in no open run is dropped with a warning.
+    fn attach_to_call(
+        &mut self,
+        lane: &str,
+        call_id: &str,
+        timestamp: Timestamp,
+        row: &SessionEvent,
+    ) {
+        let Some(event) = mcp_span_event(row, datetime_to_unix_nanos(timestamp)) else {
+            return;
+        };
+        let Some(buf) = self.runs.get_mut(&SessionId::new(lane.to_string())) else {
+            tracing::warn!(
+                session_id = lane,
+                call_id,
+                "OtelProjector saw an MCP proxy row for a call in no open run; dropped",
+            );
+            return;
+        };
+        if let Some(pending) = buf.pending_execute_tools.get_mut(call_id) {
+            pending.events.push(event);
+        } else if let Some(done) = buf
+            .execute_tool_calls
+            .iter_mut()
+            .find(|c| c.tool_call_id == call_id)
+        {
+            done.events.push(event);
+        } else {
+            tracing::warn!(
+                session_id = lane,
+                call_id,
+                "OtelProjector saw an MCP proxy row for a call its run does not hold; dropped",
+            );
         }
     }
 
@@ -922,6 +1005,7 @@ impl OtelProjector {
             tool_call_id: call_id.to_string(),
             tool_result: output.to_string(),
             success,
+            events: pending.events,
         });
     }
 
@@ -1153,6 +1237,7 @@ impl OtelProjector {
             status: SpanStatus::Ok,
             status_message: None,
             attributes,
+            events: Vec::new(),
         }
     }
 
@@ -1195,6 +1280,7 @@ impl OtelProjector {
             status: SpanStatus::Ok,
             status_message: None,
             attributes,
+            events: Vec::new(),
         }
     }
 
@@ -1258,6 +1344,7 @@ impl OtelProjector {
             status,
             status_message,
             attributes,
+            events: call.events.clone(),
         }
     }
 
@@ -1296,6 +1383,7 @@ impl OtelProjector {
             status: SpanStatus::Ok,
             status_message: None,
             attributes,
+            events: Vec::new(),
         }
     }
 
@@ -1317,6 +1405,92 @@ impl OtelProjector {
             None => "internal".to_string(),
         }
     }
+}
+
+/// The span event for a row the MCP proxy wrote for a call: what was
+/// requested of whom, and what came of it. Names and values, never a
+/// credential's value.
+fn mcp_span_event(row: &SessionEvent, time_unix_nano: u128) -> Option<SpanEvent> {
+    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    let (name, attributes) = match row {
+        SessionEvent::McpCredentialInjected {
+            server_name,
+            credential,
+            host,
+            method,
+            path,
+            exchanged_for,
+            ..
+        } => {
+            let mut attributes = vec![
+                pair("wirken.mcp.server", server_name),
+                pair("wirken.mcp.credential", credential),
+                pair("server.address", host),
+                pair("http.request.method", method),
+                pair("url.path", path),
+            ];
+            if let Some(audience) = exchanged_for {
+                attributes.push(pair("wirken.mcp.exchanged_for", audience));
+            }
+            ("wirken.mcp.credential_injected", attributes)
+        }
+        SessionEvent::McpInjectRefused {
+            server_name,
+            host,
+            method,
+            path,
+            reason,
+            ..
+        } => (
+            "wirken.mcp.inject_refused",
+            vec![
+                pair("wirken.mcp.server", server_name),
+                pair("server.address", host),
+                pair("http.request.method", method),
+                pair("url.path", path),
+                pair("wirken.mcp.refusal", reason.as_str()),
+            ],
+        ),
+        SessionEvent::SandboxEgressVerdict {
+            host,
+            port,
+            method,
+            allowed,
+            reason,
+            mcp_server,
+            ..
+        } => {
+            let mut attributes = vec![
+                pair("server.address", host),
+                pair("server.port", &port.to_string()),
+                pair("wirken.egress.allowed", &allowed.to_string()),
+            ];
+            if let Some(server) = mcp_server {
+                attributes.insert(0, pair("wirken.mcp.server", server));
+            }
+            if let Some(method) = method {
+                attributes.push(pair("http.request.method", method));
+            }
+            if let Some(reason) = reason {
+                attributes.push(pair("wirken.egress.reason", &wire_label(reason)));
+            }
+            ("wirken.sandbox.egress_verdict", attributes)
+        }
+        _ => return None,
+    };
+    Some(SpanEvent {
+        time_unix_nano,
+        name: name.to_string(),
+        attributes,
+    })
+}
+
+/// A closed label's wire name, as its rows carry it.
+fn wire_label<T: serde::Serialize>(label: &T) -> String {
+    serde_json::to_value(label)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 fn datetime_to_unix_nanos(ts: Timestamp) -> u128 {
@@ -2118,6 +2292,162 @@ mod tests {
         // the invoke_agent root still emit unconditionally.
         assert!(chat_spans(&spans).is_empty());
         assert_eq!(spans.len(), 2);
+    }
+
+    fn mcp_injected(call: Option<(&str, &str)>, path: &str) -> SessionEvent {
+        SessionEvent::McpCredentialInjected {
+            server_name: "github".into(),
+            agent_id: "default".into(),
+            credential: "github-token".into(),
+            host: "api.github.com".into(),
+            method: "GET".into(),
+            path: path.into(),
+            exchanged_for: None,
+            call_id: call.map(|c| c.0.to_string()),
+            session_id: call.map(|c| c.1.to_string()),
+        }
+    }
+
+    /// The rows the MCP proxy writes on its own lane for a call are
+    /// events on that call's `execute_tool` span, found by the call's
+    /// id and lane: each lane's span gets its own call's rows and none
+    /// of the other's, a row written after the result still lands, and
+    /// a row with no call under way lands nowhere.
+    #[test]
+    fn mcp_proxy_rows_are_events_on_the_execute_tool_span_of_their_call() {
+        let mut p = projector();
+        let mcp = SessionId::new("gateway-mcp");
+        let (a, b) = (
+            SessionId::new("telegram:alice"),
+            SessionId::new("proxy-client:bob"),
+        );
+        for (lane, call) in [(&a, "call-1"), (&b, "call-1")] {
+            p.project(&user_message("q", None), lane, at(0), &[]);
+            p.project(
+                &assistant_tool_calls(&[(call, "mcp_github_get_me", "{}")]),
+                lane,
+                at(1),
+                &[],
+            );
+        }
+        // Both lanes' calls share an id; the lane tells them apart.
+        p.project(
+            &mcp_injected(Some(("call-1", "telegram:alice")), "/a"),
+            &mcp,
+            at(2),
+            &[],
+        );
+        p.project(
+            &mcp_injected(Some(("call-1", "proxy-client:bob")), "/b"),
+            &mcp,
+            at(2),
+            &[],
+        );
+        p.project(
+            &SessionEvent::McpInjectRefused {
+                server_name: "github".into(),
+                agent_id: "default".into(),
+                host: "api.github.com".into(),
+                method: "DELETE".into(),
+                path: "/a".into(),
+                reason: crate::McpInjectRefusal::MethodNotAllowed,
+                call_id: Some("call-1".into()),
+                session_id: Some("telegram:alice".into()),
+            },
+            &mcp,
+            at(3),
+            &[],
+        );
+        p.project(&mcp_injected(None, "/between-calls"), &mcp, at(3), &[]);
+        p.project(
+            &tool_result("call-1", "mcp_github_get_me", "ok", true),
+            &a,
+            at(4),
+            &[],
+        );
+        p.project(
+            &SessionEvent::SandboxEgressVerdict {
+                host: "api.github.com".into(),
+                port: 443,
+                method: Some("CONNECT".into()),
+                allowed: false,
+                reason: Some(crate::SandboxEgressDenyReason::NotAllowed),
+                mode: crate::SandboxEgressModeLabel::Allowlist,
+                sensitivity_basis: Vec::new(),
+                escalated: false,
+                agent_id: "default".into(),
+                channel: None,
+                adapter_id: None,
+                sender_id: None,
+                mcp_server: Some("github".into()),
+                call_id: Some("call-1".into()),
+                session_id: Some("telegram:alice".into()),
+            },
+            &mcp,
+            at(5),
+            &[],
+        );
+        // A call in no open run: dropped, not put on another run.
+        p.project(
+            &mcp_injected(Some(("call-9", "nowhere")), "/x"),
+            &mcp,
+            at(5),
+            &[],
+        );
+        let spans_a = p.project(&assistant_message("done"), &a, at(6), &[]);
+        p.project(
+            &tool_result("call-1", "mcp_github_get_me", "ok", true),
+            &b,
+            at(4),
+            &[],
+        );
+        let spans_b = p.project(&assistant_message("done"), &b, at(6), &[]);
+
+        let events = |spans: &[Span]| -> Vec<(String, String)> {
+            let tool = execute_tool_spans(spans);
+            assert_eq!(tool.len(), 1);
+            tool[0]
+                .events
+                .iter()
+                .map(|e| {
+                    let path = e
+                        .attributes
+                        .iter()
+                        .find(|(k, _)| k == "url.path" || k == "wirken.egress.reason")
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default();
+                    (e.name.clone(), path)
+                })
+                .collect()
+        };
+        assert_eq!(
+            events(&spans_a),
+            [
+                ("wirken.mcp.credential_injected".into(), "/a".into()),
+                ("wirken.mcp.inject_refused".into(), "/a".into()),
+                ("wirken.sandbox.egress_verdict".into(), "not_allowed".into()),
+            ]
+        );
+        assert_eq!(
+            events(&spans_b),
+            [(
+                "wirken.mcp.credential_injected".to_string(),
+                "/b".to_string()
+            )]
+        );
+        let tool_a = execute_tool_spans(&spans_a)[0];
+        assert_eq!(
+            tool_a.events[0].time_unix_nano,
+            datetime_to_unix_nanos(at(2))
+        );
+        // No other span carries an event.
+        assert!(
+            spans_a
+                .iter()
+                .chain(&spans_b)
+                .filter(|s| s.name != "execute_tool")
+                .all(|s| s.events.is_empty())
+        );
     }
 
     #[test]

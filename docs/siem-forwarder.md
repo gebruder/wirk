@@ -369,6 +369,15 @@ Tool spans add `gen_ai.tool.name`, `gen_ai.tool.type`, `gen_ai.tool.call.id`,
 `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. Chat spans add
 `gen_ai.request.model` and `gen_ai.provider.name`. Root spans add `user.id`.
 
+An `execute_tool` span for an MCP call carries, as span events, the rows the
+MCP proxy wrote while the call was under way at its server, matched by the
+rows' `call_id` and `session_id`: `wirken.mcp.credential_injected`,
+`wirken.mcp.inject_refused` and `wirken.sandbox.egress_verdict`, each at the
+row's time, with `wirken.mcp.server`, `server.address`, `http.request.method`
+and `url.path` or `server.port`, and the credential's name, the refusal or the
+verdict, never a value. A row written with no call under way is on no span.
+A span with no events carries no `events` key.
+
 ### Microsoft Agent 365
 
 Wirken is not affiliated with or endorsed by Microsoft Corporation. The names
