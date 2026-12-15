@@ -141,7 +141,7 @@ pub struct Group {
 
 /// `text` with comments, string and character literals blanked to
 /// spaces, newlines kept, so a line's number and columns hold.
-fn mask(text: &str) -> String {
+pub(super) fn mask(text: &str) -> String {
     #[derive(PartialEq)]
     enum S {
         Code,
@@ -207,11 +207,11 @@ fn mask(text: &str) -> String {
 /// A function definition: its name, the first line of its header, the
 /// line of its opening brace and its last line, 1-based.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Function {
-    name: String,
-    start: usize,
-    body: usize,
-    end: usize,
+pub(super) struct Function {
+    pub(super) name: String,
+    pub(super) start: usize,
+    pub(super) body: usize,
+    pub(super) end: usize,
 }
 
 /// Each function definition in masked text. A definition is a `{` at
@@ -220,7 +220,7 @@ struct Function {
 /// the first (or the `#else` of an `#if 0`): two branches that each open
 /// a brace, as `#ifdef A` `else {` `#else` `else if(b) {` `#endif` does,
 /// would otherwise leave the depth one too high for the rest of the file.
-fn functions(masked: &str) -> Vec<Function> {
+pub(super) fn functions(masked: &str) -> Vec<Function> {
     /// One open conditional: the depth at its `#if`, the depth its live
     /// branch ended at, and whether the branch being read is live.
     struct Cond {
@@ -403,7 +403,7 @@ fn header_name(header: &str) -> Option<String> {
 
 /// Each call on a masked line: the callee, whether it is called through
 /// `->` or `.`, and the text before the callee.
-fn calls(line: &str) -> Vec<(String, bool, String)> {
+pub(super) fn calls(line: &str) -> Vec<(String, bool, String)> {
     let b = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1482,7 +1482,7 @@ struct CallGraph {
 
 /// The target's files whose name ends in `suffix`, dot directories
 /// skipped, sorted.
-fn files_named(root: &Path, suffix: &str, cap: usize) -> Vec<std::path::PathBuf> {
+pub(super) fn files_named(root: &Path, suffix: &str, cap: usize) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {

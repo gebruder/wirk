@@ -1,0 +1,2302 @@
+//! Executed reproductions for C memory-safety findings.
+//!
+//! A walk that stages a finding in a C file under a memory-safety class
+//! also stages a driver: the body of `main`, any file-scope C it needs,
+//! and the input bytes. The runner builds the code the finding cites and
+//! runs the driver against it under AddressSanitizer and
+//! UndefinedBehaviorSanitizer, in the exec sandbox:
+//!
+//! - a full build first, where the target builds offline (a CMake
+//!   project): the driver includes the cited file, compiled with that
+//!   file's own flags, and links the built libraries;
+//! - otherwise an extraction: the cited file preprocessed with the
+//!   target's own headers only, where that works, else the cited
+//!   function lifted from the source with what it reaches (functions,
+//!   macros, types pruned to the fields used, globals), each function
+//!   under a `#line` marker so a sanitizer frame names the target's own
+//!   file and line.
+//!
+//! A reproduction counts only when a sanitizer report has the cited
+//! function in its stack. Anything that cannot be extracted, built or
+//! run is recorded as not reproduced, with the reason. The replay runs
+//! the same binary again in a fresh container.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use super::lyrik_lifetime::{files_named, functions, mask};
+
+/// The classes whose C findings get an executed reproduction.
+pub const MEMORY_SAFETY_CLASSES: &[&str] = &[
+    "use_after_free",
+    "double_free",
+    "heap_overflow",
+    "buffer_overflow",
+    "stack_overflow",
+    "out_of_bounds",
+    "out_of_bounds_read",
+    "out_of_bounds_write",
+    "memory_safety",
+    "memory_corruption",
+    "dangling_reference",
+    "integer_overflow",
+    "integer_underflow",
+    "null_dereference",
+    "null_pointer_dereference",
+    "uninitialized_memory",
+    "type_confusion",
+];
+
+/// Where a walk stages its drivers, under its staging directory.
+pub const DRIVERS_DIR: &str = "drivers";
+
+/// The runner's record of every executed reproduction, under the run's
+/// staging directory.
+pub const EXECUTED_FILE: &str = "executed.json";
+
+/// The runner's own working directory under the run's staging: the full
+/// build and each harness.
+const CEXEC_DIR: &str = "cexec";
+
+/// The most functions, and source lines, one extraction takes.
+const MAX_FUNCTIONS: usize = 80;
+const MAX_LINES: usize = 8000;
+
+/// The marker an abort stub prints: the path reached a function that was
+/// neither extracted nor linked.
+const UNEXTRACTED: &str = "LYRIK-UNEXTRACTED";
+
+/// How long one harness may run, in seconds.
+const RUN_SECONDS: u32 = 120;
+
+/// C keywords and the names the standard headers provide, which an
+/// extraction never looks up in the target. A target macro by one of the
+/// allocator names is skipped too: lifted without its `#if`, it would
+/// take the libc call over.
+const NOT_TARGET: &[&str] = &[
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "_Bool",
+    "bool",
+    "true",
+    "false",
+    "NULL",
+    "size_t",
+    "ssize_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "uintptr_t",
+    "intptr_t",
+    "ptrdiff_t",
+    "off_t",
+    "FILE",
+    "va_list",
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "strdup",
+    "strndup",
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "strlen",
+    "strcmp",
+    "strncmp",
+    "strcpy",
+    "strncpy",
+    "printf",
+    "fprintf",
+    "snprintf",
+    "sprintf",
+    "abort",
+    "exit",
+    "__attribute__",
+    "__typeof__",
+    "typeof",
+];
+
+/// The standard headers every harness includes.
+const STD_HEADERS: &[&str] = &[
+    "stdint.h",
+    "stddef.h",
+    "stdbool.h",
+    "stdarg.h",
+    "stdio.h",
+    "stdlib.h",
+    "string.h",
+    "limits.h",
+    "errno.h",
+    "sys/types.h",
+    "unistd.h",
+    "time.h",
+    "assert.h",
+    "ctype.h",
+];
+
+/// What a walk stages for one finding: the body of `main`, file-scope C
+/// the body needs, and input bytes as hex, which the body reads with
+/// `lyrik_input(i, &len)`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Driver {
+    pub finding: String,
+    pub body: String,
+    #[serde(default)]
+    pub file_scope: String,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+}
+
+/// The executed reproduction of one finding.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Executed {
+    pub walk: String,
+    pub stable_id: String,
+    pub file: String,
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    /// `reproduced` or `not_reproduced`.
+    pub status: String,
+    /// `full_build` or `extraction`, when a harness was built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The sanitizer's report kind, such as `heap-buffer-overflow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Where the report puts it: the cited function's frame, `file:line`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Why it is not reproduced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What the replay in a fresh container showed: `agreed`,
+    /// `disagreed: ...` or why it did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<String>,
+    /// Each path tried before the one that ran, and why it fell through.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<String>,
+}
+
+impl Executed {
+    fn new(walk: &str, stable_id: &str, file: &str, line: usize) -> Self {
+        Executed {
+            walk: walk.to_string(),
+            stable_id: stable_id.to_string(),
+            file: file.to_string(),
+            line,
+            function: None,
+            status: "not_reproduced".into(),
+            path: None,
+            kind: None,
+            location: None,
+            reason: None,
+            replay: None,
+            attempts: Vec::new(),
+        }
+    }
+
+    fn not_reproduced(mut self, reason: impl Into<String>) -> Self {
+        self.status = "not_reproduced".into();
+        self.reason = Some(reason.into());
+        self
+    }
+
+    pub fn reproduced(&self) -> bool {
+        self.status == "reproduced"
+    }
+}
+
+/// Whether a staged finding is a C finding of a memory-safety class.
+pub fn is_c_memory_safety(finding: &serde_json::Value) -> bool {
+    let c_file = finding
+        .pointer("/location/file")
+        .and_then(|f| f.as_str())
+        .is_some_and(|f| f.ends_with(".c") || f.ends_with(".h"));
+    let framing: Vec<&str> = match finding.get("framing") {
+        Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect(),
+        Some(serde_json::Value::String(s)) => vec![s.as_str()],
+        _ => Vec::new(),
+    };
+    c_file && framing.iter().any(|c| MEMORY_SAFETY_CLASSES.contains(c))
+}
+
+// ---------------------------------------------------------------------------
+// Sanitizer reports
+// ---------------------------------------------------------------------------
+
+/// One frame of a sanitizer stack: the function and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub function: String,
+    pub file: String,
+    pub line: usize,
+}
+
+/// What a sanitizer reported: its kind and the frames of the first stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub kind: String,
+    pub frames: Vec<Frame>,
+    /// UBSan's own `file:line` of the error, when it gave one.
+    pub at: Option<(String, usize)>,
+}
+
+/// `file:line` from a frame's location, `path/file.c:12:3` or
+/// `path/file.c:12`.
+fn file_line(loc: &str) -> Option<(String, usize)> {
+    let mut parts: Vec<&str> = loc.rsplitn(3, ':').collect();
+    parts.reverse();
+    match parts.as_slice() {
+        [f, l, c] if c.chars().all(|x| x.is_ascii_digit()) => {
+            Some((f.to_string(), l.parse().ok()?))
+        }
+        [f, l] | [_, f, l] => Some((f.to_string(), l.parse().ok()?)),
+        _ => None,
+    }
+}
+
+/// The first sanitizer report in a run's output, if there is one: an
+/// AddressSanitizer `ERROR:` line, or a UBSan `runtime error:`.
+pub fn parse_report(output: &str) -> Option<Report> {
+    let lines: Vec<&str> = output.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.contains("ERROR: AddressSanitizer:") || l.contains(": runtime error: "))?;
+    let head = lines.get(start)?;
+    let (kind, at) = if let Some(rest) = head.split("ERROR: AddressSanitizer: ").nth(1) {
+        let kind = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("unknown")
+            .to_string();
+        // "attempting double-free" names its kind in the next word.
+        let kind = if kind == "attempting" {
+            rest.split_whitespace()
+                .nth(1)
+                .unwrap_or("unknown")
+                .to_string()
+        } else {
+            kind
+        };
+        (kind, None)
+    } else {
+        let (loc, msg) = head.split_once(": runtime error: ")?;
+        let words: Vec<&str> = msg.split_whitespace().take(3).collect();
+        (format!("ubsan: {}", words.join(" ")), file_line(loc.trim()))
+    };
+    let mut frames = Vec::new();
+    let mut in_stack = false;
+    for l in lines.iter().skip(start + 1) {
+        let t = l.trim_start();
+        if t.starts_with('#') {
+            in_stack = true;
+            // "#1 0x55 in merge_handshake_packet lib/buffers.c:1035:4"
+            if let Some(rest) = t.split(" in ").nth(1) {
+                let mut it = rest.split_whitespace();
+                let function = it.next().unwrap_or_default().to_string();
+                if let Some((file, line)) = it.next().and_then(file_line) {
+                    frames.push(Frame {
+                        function,
+                        file,
+                        line,
+                    });
+                }
+            }
+        } else if in_stack {
+            break;
+        }
+    }
+    Some(Report { kind, frames, at })
+}
+
+/// Whether `report` lands in the cited function: a frame of its stack is
+/// that function, or UBSan's location lies in its span `[start, end]`
+/// of `file`.
+pub fn lands_in(report: &Report, function: &str, file: &str, span: (usize, usize)) -> bool {
+    let in_span = |f: &str, l: usize| f.ends_with(file) && span.0 <= l && l <= span.1;
+    report.frames.iter().any(|f| f.function == function)
+        || report.at.as_ref().is_some_and(|(f, l)| in_span(f, *l))
+}
+
+/// Abort stubs for the functions a link left undefined, from the linker's
+/// `undefined reference to `name'` lines. Reaching one prints the marker
+/// and aborts: the path ran into code that was not built.
+pub fn stubs_for(link_errors: &str) -> String {
+    let mut names: Vec<String> = link_errors
+        .lines()
+        .filter_map(|l| l.split("undefined reference to `").nth(1))
+        .filter_map(|r| r.split('\'').next())
+        .map(str::to_string)
+        .filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    names.sort();
+    names.dedup();
+    let mut out = String::from("#include <stdio.h>\n#include <stdlib.h>\n");
+    for n in names {
+        out.push_str(&format!(
+            "void {n}(void) {{ fprintf(stderr, \"{UNEXTRACTED} {n}\\n\"); abort(); }}\n"
+        ));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Extraction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemKind {
+    Function,
+    Macro,
+    Type,
+    Global,
+}
+
+/// A definition in the target: its text as written and where.
+#[derive(Debug, Clone)]
+struct Item {
+    kind: ItemKind,
+    file: String,
+    line: usize,
+    text: String,
+    /// For a function: the name, and the text up to its body.
+    name: String,
+    header: String,
+}
+
+/// Every definition in the target's C sources and headers, by name.
+#[derive(Debug, Default)]
+struct Index {
+    items: Vec<Item>,
+    funcs: HashMap<String, Vec<usize>>,
+    macros: HashMap<String, usize>,
+    /// Typedef names, `struct tag`, `union tag`, `enum tag` and enum
+    /// constants.
+    types: HashMap<String, usize>,
+    globals: HashMap<String, usize>,
+}
+
+/// The identifiers a masked text uses, each with whether it follows `.`
+/// or `->` (a member) or `struct`/`union`/`enum` (a tag).
+fn identifiers(masked: &str) -> Vec<(String, bool, Option<&'static str>)> {
+    let b: Vec<char> = masked.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut prev_word: Option<String> = None;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_alphabetic() || c == '_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == '_') {
+                i += 1;
+            }
+            let word: String = b[s..i].iter().collect();
+            let mut k = s;
+            while k > 0 && b[k - 1].is_whitespace() {
+                k -= 1;
+            }
+            let member =
+                (k >= 1 && b[k - 1] == '.') || (k >= 2 && b[k - 1] == '>' && b[k - 2] == '-');
+            let tag = match prev_word.as_deref() {
+                Some("struct") => Some("struct"),
+                Some("union") => Some("union"),
+                Some("enum") => Some("enum"),
+                _ => None,
+            };
+            out.push((word.clone(), member, tag));
+            prev_word = Some(word);
+            continue;
+        }
+        if !c.is_whitespace() {
+            prev_word = None;
+        }
+        i += 1;
+        // `struct {` has no tag: the brace ends the keyword's reach.
+    }
+    out
+}
+
+/// The masked text with each preprocessor line, and the lines it
+/// continues, blanked.
+fn without_directives(masked: &str) -> String {
+    let mut out = Vec::new();
+    let mut cont = false;
+    for l in masked.split('\n') {
+        let directive = cont || l.trim_start().starts_with('#');
+        cont = directive && l.trim_end().ends_with('\\');
+        out.push(if directive {
+            " ".repeat(l.len())
+        } else {
+            l.to_string()
+        });
+    }
+    out.join("\n")
+}
+
+/// The raw lines `from..=to` (1-based) of `raw`.
+fn raw_lines(raw: &[&str], from: usize, to: usize) -> String {
+    raw.get(from.saturating_sub(1)..to.min(raw.len()))
+        .unwrap_or_default()
+        .join("\n")
+}
+
+/// The enum constants an `enum { ... }` body declares.
+fn enum_constants(body: &str) -> Vec<String> {
+    body.split(',')
+        .filter_map(|p| {
+            let w: String = p
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            (!w.is_empty()).then_some(w)
+        })
+        .collect()
+}
+
+impl Index {
+    fn add(&mut self, item: Item) -> usize {
+        self.items.push(item);
+        self.items.len() - 1
+    }
+
+    /// Index one file of the target, `rel` being its path in it.
+    fn file(&mut self, rel: &str, raw_text: &str) {
+        let raw: Vec<&str> = raw_text.lines().collect();
+        let masked = mask(raw_text);
+        // Functions.
+        for f in functions(&masked) {
+            let text = raw_lines(&raw, f.start, f.end);
+            let header = raw_lines(&raw, f.start, f.body);
+            let header = header
+                .get(..header.rfind('{').unwrap_or(header.len()))
+                .unwrap_or_default()
+                .trim_end()
+                .to_string();
+            let id = self.add(Item {
+                kind: ItemKind::Function,
+                file: rel.into(),
+                line: f.start,
+                text,
+                name: f.name.clone(),
+                header,
+            });
+            self.funcs.entry(f.name).or_default().push(id);
+        }
+        // Macros, object-like and function-like.
+        let mlines: Vec<&str> = masked.lines().collect();
+        let mut i = 0;
+        while i < mlines.len() {
+            let start = i;
+            while mlines.get(i).is_some_and(|l| l.trim_end().ends_with('\\'))
+                && i + 1 < mlines.len()
+            {
+                i += 1;
+            }
+            let end = i;
+            i += 1;
+            let first = mlines.get(start).copied().unwrap_or_default().trim_start();
+            let Some(rest) = first.strip_prefix('#') else {
+                continue;
+            };
+            let Some(rest) = rest.trim_start().strip_prefix("define") else {
+                continue;
+            };
+            let name: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.is_empty()
+                || NOT_TARGET.contains(&name.as_str())
+                || self.macros.contains_key(&name)
+            {
+                continue;
+            }
+            let text = raw_lines(&raw, start + 1, end + 1);
+            let id = self.add(Item {
+                kind: ItemKind::Macro,
+                file: rel.into(),
+                line: start + 1,
+                text,
+                name: name.clone(),
+                header: String::new(),
+            });
+            self.macros.insert(name, id);
+        }
+        // Declarations at file scope: types, enums, globals. The lines of
+        // every function are blanked first: a function's braces split
+        // across `#if` branches would throw the depth off.
+        let spans: Vec<(usize, usize)> = functions(&masked)
+            .iter()
+            .map(|f| (f.start, f.end))
+            .collect();
+        let code: String = without_directives(&masked)
+            .split('\n')
+            .enumerate()
+            .map(|(k, l)| {
+                if spans.iter().any(|(a, b)| *a <= k + 1 && k < *b) {
+                    " ".repeat(l.len())
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let chars: Vec<char> = code.chars().collect();
+        let mut line = 1usize;
+        let mut piece_start = 0usize;
+        let mut piece_line = 1usize;
+        let mut depth = 0i32;
+        let mut k = 0usize;
+        while k < chars.len() {
+            let c = chars[k];
+            match c {
+                // `extern "C" {` (the string masked) opens no scope.
+                '{' if depth == 0 && {
+                    let piece: String = chars[piece_start..k].iter().collect();
+                    piece.trim() == "extern"
+                } =>
+                {
+                    piece_start = k + 1;
+                    piece_line = line;
+                }
+                '{' => depth += 1,
+                '}' if depth == 0 => {
+                    piece_start = k + 1;
+                    piece_line = line;
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        // A function's body ends its piece without a `;`.
+                        let piece: String = chars[piece_start..k].iter().collect();
+                        let head = piece
+                            .get(..piece.find('{').unwrap_or(piece.len()))
+                            .unwrap_or_default();
+                        if head.trim_end().ends_with(')') {
+                            piece_start = k + 1;
+                            piece_line = line;
+                        }
+                    }
+                }
+                ';' if depth == 0 => {
+                    let masked_piece: String = chars[piece_start..k].iter().collect();
+                    let lead = masked_piece.len() - masked_piece.trim_start().len();
+                    let first_line = piece_line
+                        + masked_piece
+                            .get(..lead)
+                            .unwrap_or_default()
+                            .matches('\n')
+                            .count();
+                    let last_line = line;
+                    self.declaration(rel, &raw, masked_piece.trim(), first_line, last_line);
+                    piece_start = k + 1;
+                    piece_line = line;
+                }
+                '\n' => line += 1,
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+
+    /// Index one file-scope declaration, masked, spanning the raw lines
+    /// `first..=last`.
+    fn declaration(&mut self, rel: &str, raw: &[&str], masked: &str, first: usize, last: usize) {
+        if masked.is_empty() {
+            return;
+        }
+        let text = format!(
+            "{};",
+            raw_lines(raw, first, last).trim_end().trim_end_matches(';')
+        );
+        let words: Vec<(String, bool, Option<&str>)> = identifiers(masked);
+        let first_word = words.first().map(|w| w.0.as_str()).unwrap_or_default();
+        let body = masked
+            .find('{')
+            .zip(masked.rfind('}'))
+            .and_then(|(o, c)| masked.get(o + 1..c));
+        let mut keys: Vec<String> = Vec::new();
+        // The tag a definition with a body carries.
+        if let Some(pos) = masked.find('{') {
+            let before = masked.get(..pos).unwrap_or_default();
+            let bw = identifiers(before);
+            for (j, (w, _, _)) in bw.iter().enumerate() {
+                if matches!(w.as_str(), "struct" | "union" | "enum")
+                    && let Some((tag, _, _)) = bw.get(j + 1)
+                {
+                    keys.push(format!("{w} {tag}"));
+                }
+            }
+            if masked.get(..pos).unwrap_or_default().contains("enum") {
+                keys.extend(enum_constants(body.unwrap_or_default()));
+            }
+        }
+        if first_word == "typedef" {
+            let name = if let Some(p) = masked.find("(*") {
+                masked
+                    .get(p + 2..)
+                    .unwrap_or_default()
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect::<String>()
+            } else {
+                let tail = masked
+                    .get(masked.rfind('}').map_or(0, |c| c + 1)..)
+                    .unwrap_or_default();
+                let tail = tail
+                    .get(..tail.find('[').unwrap_or(tail.len()))
+                    .unwrap_or_default();
+                identifiers(tail)
+                    .last()
+                    .map(|w| w.0.clone())
+                    .unwrap_or_default()
+            };
+            if !name.is_empty() {
+                keys.push(name);
+            }
+            let id = self.add(Item {
+                kind: ItemKind::Type,
+                file: rel.into(),
+                line: first,
+                text,
+                name: keys.first().cloned().unwrap_or_default(),
+                header: String::new(),
+            });
+            for k in keys {
+                self.types.entry(k).or_insert(id);
+            }
+            return;
+        }
+        if first_word == "extern" {
+            return;
+        }
+        if !keys.is_empty() && body.is_some() && masked.trim_end().ends_with('}') {
+            // `struct tag { ... }`, `enum { ... }` with no declarator.
+            let id = self.add(Item {
+                kind: ItemKind::Type,
+                file: rel.into(),
+                line: first,
+                text,
+                name: keys.first().cloned().unwrap_or_default(),
+                header: String::new(),
+            });
+            for k in keys {
+                self.types.entry(k).or_insert(id);
+            }
+            return;
+        }
+        // A global: the name before `=` or `[`, or the last word.
+        let head = masked
+            .get(..masked.find('=').unwrap_or(masked.len()))
+            .unwrap_or_default();
+        if head.contains('(') {
+            return;
+        }
+        let head = head
+            .get(..head.find('[').unwrap_or(head.len()))
+            .unwrap_or_default();
+        let Some((name, _, _)) = identifiers(head).last().cloned() else {
+            return;
+        };
+        if identifiers(head).len() < 2 {
+            return;
+        }
+        let id = self.add(Item {
+            kind: ItemKind::Global,
+            file: rel.into(),
+            line: first,
+            text,
+            name: name.clone(),
+            header: String::new(),
+        });
+        for k in keys {
+            self.types.entry(k).or_insert(id);
+        }
+        self.globals.entry(name).or_insert(id);
+    }
+
+    /// The definitions `name` may refer to, the cited file's own first.
+    fn lookup(&self, name: &str, tag: Option<&str>, cited_file: &str) -> Vec<usize> {
+        if let Some(t) = tag {
+            return self
+                .types
+                .get(&format!("{t} {name}"))
+                .copied()
+                .into_iter()
+                .collect();
+        }
+        let mut out = Vec::new();
+        if let Some(fs) = self.funcs.get(name) {
+            let pick = fs
+                .iter()
+                .copied()
+                .find(|&i| self.items[i].file == cited_file)
+                .or_else(|| {
+                    fs.iter()
+                        .copied()
+                        .find(|&i| self.items[i].file.ends_with(".h"))
+                })
+                .or_else(|| fs.first().copied());
+            out.extend(pick);
+        }
+        out.extend(self.macros.get(name).copied());
+        out.extend(self.types.get(name).copied());
+        out.extend(self.globals.get(name).copied());
+        out
+    }
+}
+
+/// The names a function declares, its parameters and its locals: a
+/// declaration is a piece of the masked text that starts with a type (a
+/// C type word, `struct x`, or a name the target defines as a type) and
+/// names a variable after it.
+fn local_names(func_masked: &str, idx: &Index) -> HashSet<String> {
+    const C_TYPES: &[&str] = &[
+        "char", "short", "int", "long", "unsigned", "signed", "float", "double", "void", "_Bool",
+        "bool", "size_t", "ssize_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t",
+        "int16_t", "int32_t", "int64_t", "const", "static", "volatile", "register", "struct",
+        "union", "enum",
+    ];
+    let mut out = HashSet::new();
+    let code = without_directives(func_masked);
+    let pieces = code.split([';', '{', '}', '(', ')']);
+    for piece in pieces {
+        for decl in piece.split(',') {
+            let decl = decl
+                .get(..decl.find('=').unwrap_or(decl.len()))
+                .unwrap_or_default();
+            let decl = decl
+                .get(..decl.find('[').unwrap_or(decl.len()))
+                .unwrap_or_default();
+            let words = identifiers(decl);
+            if words.len() < 2 {
+                // A later declarator of a list, `*b` or `c`.
+                if words.len() == 1 && decl.trim_start().starts_with('*') {
+                    out.insert(words[0].0.clone());
+                }
+                continue;
+            }
+            let first = words[0].0.as_str();
+            let typed = C_TYPES.contains(&first) || idx.types.contains_key(first);
+            if typed && let Some((name, false, None)) = words.last().cloned() {
+                out.insert(name);
+            }
+        }
+    }
+    out
+}
+
+/// Index every C source and header of the target.
+fn index_target(target: &Path) -> Index {
+    let mut idx = Index::default();
+    for suffix in [".h", ".h.in", ".c"] {
+        for p in files_named(target, suffix, 20_000) {
+            if std::fs::metadata(&p).map_or(true, |m| m.len() > 4 << 20) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let rel = p
+                .strip_prefix(target)
+                .map(|r| r.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if rel.starts_with(".lyrik") {
+                continue;
+            }
+            idx.file(&rel, &text);
+        }
+    }
+    idx
+}
+
+/// `text` (a struct or union definition) with the fields of its body
+/// that no extracted code names left out. Preprocessor lines inside the
+/// body are dropped; a body left with no field keeps a placeholder.
+fn prune_struct(text: &str, used: &HashSet<String>) -> String {
+    let masked = mask(text);
+    let (Some(open), Some(close)) = (masked.find('{'), masked.rfind('}')) else {
+        return text.to_string();
+    };
+    let head = masked.get(..open).unwrap_or_default();
+    if !(head.contains("struct") || head.contains("union")) || head.contains("enum") {
+        return text.to_string();
+    }
+    let body_m = masked.get(open + 1..close).unwrap_or_default();
+    let body_r = text.get(open + 1..close).unwrap_or_default();
+    // Split the body at `;` outside nested braces, in step on both texts.
+    let mut fields = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in body_m.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ';' if depth == 0 => {
+                fields.push((
+                    body_m.get(start..i).unwrap_or_default().to_string(),
+                    body_r.get(start..i).unwrap_or_default().to_string(),
+                ));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let mut kept = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (m, r) in fields {
+        let m_clean = without_directives(&m);
+        if m_clean.trim().is_empty() {
+            continue;
+        }
+        let names: Vec<String> = if let Some(p) = m_clean.find("(*") {
+            vec![
+                m_clean
+                    .get(p + 2..)
+                    .unwrap_or_default()
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect(),
+            ]
+        } else if m_clean.contains('{') {
+            // A nested struct or union: its own fields, and its name.
+            identifiers(&m_clean).into_iter().map(|w| w.0).collect()
+        } else {
+            m_clean
+                .split(',')
+                .filter_map(|d| {
+                    let d = d
+                        .get(..d.find(['[', ':']).unwrap_or(d.len()))
+                        .unwrap_or_default();
+                    identifiers(d).last().map(|w| w.0.clone())
+                })
+                .collect()
+        };
+        if names.iter().any(|n| used.contains(n)) && names.iter().all(|n| !seen.contains(n)) {
+            seen.extend(names);
+            // The raw field without its preprocessor lines.
+            let r_clean: Vec<&str> = r
+                .lines()
+                .filter(|l| !l.trim_start().starts_with('#'))
+                .collect();
+            kept.push(r_clean.join("\n").trim().to_string());
+        }
+    }
+    if kept.is_empty() {
+        kept.push("char lyrik_unused".to_string());
+    }
+    format!(
+        "{}{{\n\t{};\n}}{}",
+        text.get(..open).unwrap_or_default(),
+        kept.join(";\n\t"),
+        text.get(close + 1..).unwrap_or_default()
+    )
+}
+
+/// What an extraction lifted: the composed C, ahead of the driver, and
+/// the cited function's name and span.
+#[derive(Debug, Clone)]
+pub struct Extraction {
+    pub source: String,
+    pub function: String,
+    pub span: (usize, usize),
+    /// System libraries the cited file's includes name, to link.
+    pub libraries: Vec<String>,
+}
+
+/// The function in `file` whose span holds `line`.
+pub fn cited_function(target: &Path, file: &str, line: usize) -> Option<(String, usize, usize)> {
+    let text = std::fs::read_to_string(target.join(file)).ok()?;
+    functions(&mask(&text))
+        .into_iter()
+        .find(|f| f.start <= line && line <= f.end)
+        .map(|f| (f.name, f.start, f.end))
+}
+
+/// The cited function of `file` at `line`, lifted from the target with
+/// what it reaches, in an order a compiler takes. `driver` is the C the
+/// walk's driver adds: the target's names it uses are lifted too.
+pub fn extract(target: &Path, file: &str, line: usize, driver: &str) -> Result<Extraction, String> {
+    let (name, start, end) = cited_function(target, file, line)
+        .ok_or_else(|| format!("no function at {file}:{line}"))?;
+    let idx = index_target(target);
+    let root = idx
+        .funcs
+        .get(&name)
+        .and_then(|v| v.iter().copied().find(|&i| idx.items[i].file == file))
+        .ok_or_else(|| format!("`{name}` is not indexed in {file}"))?;
+    let mut selected: Vec<usize> = vec![root];
+    let mut chosen: HashSet<usize> = HashSet::from([root]);
+    for (w, member, tag) in identifiers(&mask(driver)) {
+        if member || NOT_TARGET.contains(&w.as_str()) {
+            continue;
+        }
+        for j in idx.lookup(&w, tag, file) {
+            if chosen.insert(j) {
+                selected.push(j);
+            }
+        }
+    }
+    let mut used: HashSet<String> = HashSet::new();
+    let mut scanned: HashMap<usize, String> = HashMap::new();
+    // To a fixpoint: scan what is selected (a struct as pruned to the
+    // fields named so far), select what it names.
+    for _ in 0..16 {
+        let mut grew = false;
+        for &i in &selected {
+            let it = &idx.items[i];
+            if it.kind != ItemKind::Type {
+                for (w, member, _) in identifiers(&mask(&it.text)) {
+                    if member {
+                        grew |= used.insert(w);
+                    }
+                }
+            }
+        }
+        let mut next = Vec::new();
+        for &i in &selected {
+            let it = &idx.items[i];
+            let text = if it.kind == ItemKind::Type {
+                prune_struct(&it.text, &used)
+            } else {
+                it.text.clone()
+            };
+            if scanned.get(&i) == Some(&text) {
+                continue;
+            }
+            let locals = if it.kind == ItemKind::Function {
+                local_names(&mask(&text), &idx)
+            } else {
+                HashSet::new()
+            };
+            for (w, member, tag) in identifiers(&mask(&text)) {
+                if member
+                    || NOT_TARGET.contains(&w.as_str())
+                    || w == it.name
+                    || (tag.is_none() && locals.contains(&w))
+                {
+                    continue;
+                }
+                for j in idx.lookup(&w, tag, file) {
+                    if chosen.insert(j) {
+                        next.push(j);
+                        grew = true;
+                    }
+                }
+            }
+            scanned.insert(i, text);
+        }
+        selected.extend(next);
+        let funcs = selected
+            .iter()
+            .filter(|&&i| idx.items[i].kind == ItemKind::Function)
+            .count();
+        let lines: usize = selected
+            .iter()
+            .map(|&i| idx.items[i].text.lines().count())
+            .sum();
+        if funcs > MAX_FUNCTIONS || lines > MAX_LINES {
+            return Err(format!(
+                "the extraction reaches more than {MAX_FUNCTIONS} functions or {MAX_LINES} lines"
+            ));
+        }
+        if !grew {
+            break;
+        }
+    }
+    Ok(compose(
+        target,
+        &idx,
+        &selected,
+        &used,
+        file,
+        name,
+        (start, end),
+    ))
+}
+
+/// The composed C of an extraction: standard and system headers, macros,
+/// forward declarations, types in dependency order, globals, prototypes,
+/// then each function under a `#line` marker.
+fn compose(
+    target: &Path,
+    idx: &Index,
+    selected: &[usize],
+    used: &HashSet<String>,
+    file: &str,
+    function: String,
+    span: (usize, usize),
+) -> Extraction {
+    let mut out = String::from("/* Composed by the Lyrik runner from the target's source. */\n");
+    for h in STD_HEADERS {
+        out.push_str(&format!("#include <{h}>\n"));
+    }
+    // The system headers the cited file includes that the target does
+    // not hold, and the libraries they name.
+    let mut libraries = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(target.join(file)) {
+        for l in text.lines() {
+            let t = l.trim_start();
+            let Some(inc) = t
+                .strip_prefix('#')
+                .map(str::trim_start)
+                .and_then(|r| r.strip_prefix("include"))
+                .map(str::trim)
+                .and_then(|r| r.strip_prefix('<'))
+                .and_then(|r| r.split('>').next())
+            else {
+                continue;
+            };
+            let owned = target.join(inc).is_file()
+                || target.join("include").join(inc).is_file()
+                || inc
+                    .split_once('/')
+                    .is_some_and(|(top, _)| target.join("include").join(top).is_dir());
+            if owned || STD_HEADERS.contains(&inc) {
+                continue;
+            }
+            out.push_str(&format!("#include <{inc}>\n"));
+            let stem = Path::new(inc)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !stem.is_empty() {
+                libraries.push(stem);
+            }
+        }
+    }
+    let of = |k: ItemKind| {
+        selected
+            .iter()
+            .copied()
+            .filter(move |&i| idx.items[i].kind == k)
+    };
+    out.push_str("\n/* macros */\n");
+    for i in of(ItemKind::Macro) {
+        out.push_str(&idx.items[i].text);
+        out.push('\n');
+    }
+    // Every tag declared ahead, so a pointer to one needs no order.
+    out.push_str("\n/* types */\n");
+    let types: Vec<usize> = of(ItemKind::Type).collect();
+    let pruned: HashMap<usize, String> = types
+        .iter()
+        .map(|&i| (i, prune_struct(&idx.items[i].text, used)))
+        .collect();
+    let mut tags: Vec<String> = Vec::new();
+    for t in pruned.values() {
+        for (name, _, tag) in identifiers(&mask(t)) {
+            if let Some(kw @ ("struct" | "union")) = tag
+                && !NOT_TARGET.contains(&name.as_str())
+            {
+                tags.push(format!("{kw} {name};"));
+            }
+        }
+    }
+    tags.sort();
+    tags.dedup();
+    for t in &tags {
+        out.push_str(t);
+        out.push('\n');
+    }
+    // Types in dependency order: one that names another comes after it.
+    let names: HashMap<usize, HashSet<String>> = types
+        .iter()
+        .map(|&i| {
+            let it = &idx.items[i];
+            let keys: HashSet<String> = idx
+                .types
+                .iter()
+                .filter(|(_, v)| **v == i)
+                .map(|(k, _)| k.clone())
+                .chain(std::iter::once(it.name.clone()))
+                .collect();
+            (i, keys)
+        })
+        .collect();
+    let mut emitted: HashSet<usize> = HashSet::new();
+    fn emit(
+        i: usize,
+        types: &[usize],
+        pruned: &HashMap<usize, String>,
+        names: &HashMap<usize, HashSet<String>>,
+        emitted: &mut HashSet<usize>,
+        visiting: &mut HashSet<usize>,
+        out: &mut String,
+    ) {
+        if emitted.contains(&i) || !visiting.insert(i) {
+            return;
+        }
+        let words: HashSet<String> = identifiers(&mask(&pruned[&i]))
+            .into_iter()
+            .filter(|w| !w.1)
+            .map(|w| match w.2 {
+                Some(t) => format!("{t} {}", w.0),
+                None => w.0,
+            })
+            .collect();
+        for &j in types {
+            if j != i && names[&j].iter().any(|n| words.contains(n)) {
+                emit(j, types, pruned, names, emitted, visiting, out);
+            }
+        }
+        if emitted.insert(i) {
+            out.push_str(&pruned[&i]);
+            out.push('\n');
+        }
+    }
+    for &i in &types {
+        emit(
+            i,
+            &types,
+            &pruned,
+            &names,
+            &mut emitted,
+            &mut HashSet::new(),
+            &mut out,
+        );
+    }
+    out.push_str("\n/* globals */\n");
+    for i in of(ItemKind::Global) {
+        out.push_str(&idx.items[i].text);
+        out.push('\n');
+    }
+    out.push_str("\n/* prototypes */\n");
+    for i in of(ItemKind::Function) {
+        out.push_str(&idx.items[i].header);
+        out.push_str(";\n");
+    }
+    out.push_str("\n/* functions */\n");
+    for i in of(ItemKind::Function) {
+        let it = &idx.items[i];
+        out.push_str(&format!("#line {} \"{}\"\n", it.line, it.file));
+        out.push_str(&it.text);
+        out.push('\n');
+    }
+    libraries.sort();
+    libraries.dedup();
+    Extraction {
+        source: out,
+        function,
+        span,
+        libraries,
+    }
+}
+
+/// The driver's part of a harness: its inputs as arrays, `lyrik_input`,
+/// its file-scope C and its `main`.
+pub fn driver_source(d: &Driver) -> Result<String, String> {
+    let mut out = String::from("\n/* driver */\n#line 1 \"lyrik-driver.c\"\n");
+    let mut lens = Vec::new();
+    for (i, hex) in d.inputs.iter().enumerate() {
+        let clean: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
+        if !clean.len().is_multiple_of(2) || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("input {i} is not hex"));
+        }
+        let bytes: Vec<String> = clean
+            .as_bytes()
+            .chunks(2)
+            .map(|p| format!("0x{}", String::from_utf8_lossy(p)))
+            .collect();
+        out.push_str(&format!(
+            "static const unsigned char lyrik_in_{i}[] = {{ {} }};\n",
+            if bytes.is_empty() {
+                "0".to_string()
+            } else {
+                bytes.join(", ")
+            }
+        ));
+        lens.push(bytes.len());
+    }
+    let n = d.inputs.len();
+    out.push_str(&format!(
+        "static const unsigned char *const lyrik_ins[{}] = {{ {} }};\n\
+         static const size_t lyrik_lens[{}] = {{ {} }};\n\
+         static const unsigned char *lyrik_input(int i, size_t *len) {{\n\
+         \tif (i < 0 || i >= {n}) {{ *len = 0; return 0; }}\n\
+         \t*len = lyrik_lens[i];\n\treturn lyrik_ins[i];\n}}\n",
+        n.max(1),
+        if n == 0 {
+            "0".into()
+        } else {
+            (0..n)
+                .map(|i| format!("lyrik_in_{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+        n.max(1),
+        if n == 0 {
+            "0".into()
+        } else {
+            lens.iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    ));
+    out.push_str(&d.file_scope);
+    out.push_str("\nint main(void)\n{\n");
+    out.push_str(&d.body);
+    out.push_str("\n\treturn 0;\n}\n");
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// The runner step
+// ---------------------------------------------------------------------------
+
+/// A staged C memory-safety finding and the driver its walk staged.
+struct Case {
+    walk: String,
+    stable_id: String,
+    file: String,
+    line: usize,
+    driver: Option<Driver>,
+    driver_error: Option<String>,
+}
+
+/// Every C memory-safety finding the walks staged, with its driver.
+fn cases(staging: &Path, walks: &[String]) -> Vec<Case> {
+    let mut out = Vec::new();
+    for walk in walks {
+        let dir = staging.join(walk);
+        let mut drivers: HashMap<String, Result<Driver, String>> = HashMap::new();
+        let mut dfiles: Vec<PathBuf> = std::fs::read_dir(dir.join(DRIVERS_DIR))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        dfiles.sort();
+        for p in dfiles {
+            match super::lyrik_walks::read_staged_json(&p) {
+                Ok(v) => match serde_json::from_value::<Driver>(v.clone()) {
+                    Ok(d) => {
+                        drivers.insert(d.finding.clone(), Ok(d));
+                    }
+                    Err(e) => {
+                        if let Some(f) = v.get("finding").and_then(|f| f.as_str()) {
+                            drivers.insert(
+                                f.to_string(),
+                                Err(format!("the driver does not parse: {e}")),
+                            );
+                        }
+                    }
+                },
+                Err(_) => continue,
+            }
+        }
+        let mut ffiles: Vec<PathBuf> = std::fs::read_dir(dir.join("findings"))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        ffiles.sort();
+        for p in ffiles {
+            let Ok(f) = super::lyrik_walks::read_staged_json(&p) else {
+                continue;
+            };
+            if !is_c_memory_safety(&f) {
+                continue;
+            }
+            let id = f
+                .get("stable_id")
+                .or_else(|| f.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let file = f
+                .pointer("/location/file")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let line = f
+                .pointer("/location/line_start")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let (driver, driver_error) = match drivers.remove(&id) {
+                Some(Ok(d)) => (Some(d), None),
+                Some(Err(e)) => (None, Some(e)),
+                None => (None, None),
+            };
+            out.push(Case {
+                walk: walk.clone(),
+                stable_id: id,
+                file: file.to_string(),
+                line,
+                driver,
+                driver_error,
+            });
+        }
+    }
+    out
+}
+
+/// One command in a fresh container of the exec sandbox, with `writable`
+/// (relative to the target) the one directory it may write.
+async fn exec(
+    sandbox: &wirken_agent::sandbox::SandboxConfig,
+    target: &Path,
+    writable: &Path,
+    command: &str,
+) -> Result<String, String> {
+    let config = wirken_agent::sandbox::SandboxConfig {
+        workspace_scope: Some(wirken_agent::sandbox::WorkspaceScope {
+            writable: vec![writable.to_path_buf()],
+            masked: Vec::new(),
+        }),
+        ..sandbox.clone()
+    };
+    let docker = wirken_agent::sandbox::DockerSandbox::new(config).map_err(|e| e.to_string())?;
+    docker
+        .exec(command, target, None)
+        .await
+        .map(|r| r.output)
+        .map_err(|e| e.to_string())
+}
+
+/// The full build: once per run, a CMake build of the target with ASan
+/// and UBSan into the runner's directory. The directory of the build, or
+/// why there is none.
+async fn full_build(
+    sandbox: &wirken_agent::sandbox::SandboxConfig,
+    target: &Path,
+    rel: &Path,
+    cache: &mut Option<Result<PathBuf, String>>,
+) -> Result<PathBuf, String> {
+    if let Some(c) = cache {
+        return c.clone();
+    }
+    let result = if !target.join("CMakeLists.txt").is_file() {
+        Err("the target has no CMake build to build offline".to_string())
+    } else {
+        let b = rel.join("build");
+        let _ = std::fs::create_dir_all(target.join(&b));
+        let w = format!("/workspace/{}", b.display());
+        let command = format!(
+            "set -u; mkdir -p {w}/src && cd /workspace && tar --exclude=./.lyrik --exclude=./.git -cf - . \
+             | (cd {w}/src && tar xf -) && cd {w} && \
+             cmake -S src -B out -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF \
+             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+             -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1' \
+             > cmake.log 2>&1 && cmake --build out -j4 > build.log 2>&1; echo built=$?; \
+             tail -c 300 {w}/cmake.log; tail -c 300 {w}/build.log"
+        );
+        match exec(sandbox, target, rel, &command).await {
+            Ok(o)
+                if o.contains("built=0")
+                    && target.join(&b).join("out/compile_commands.json").is_file() =>
+            {
+                Ok(b)
+            }
+            Ok(o) => Err(format!(
+                "the full build did not complete: {}",
+                o.lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty() && !l.starts_with("built="))
+                    .unwrap_or("no output")
+            )),
+            Err(e) => Err(format!("the full build could not run: {e}")),
+        }
+    };
+    *cache = Some(result.clone());
+    result
+}
+
+/// The cited file's compile flags in the full build (`-I`, `-D`,
+/// `-isystem`, `-include`, `-std`), and the libraries the build found.
+fn build_flags(target: &Path, build: &Path, file: &str) -> Option<(String, Vec<String>)> {
+    let cc: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(target.join(build).join("out/compile_commands.json")).ok()?,
+    )
+    .ok()?;
+    let entry = cc.as_array()?.iter().find(|e| {
+        e["file"]
+            .as_str()
+            .is_some_and(|f| f.ends_with(&format!("/src/{file}")))
+    })?;
+    let words: Vec<String> = match entry.get("arguments").and_then(|a| a.as_array()) {
+        Some(a) => a
+            .iter()
+            .filter_map(|w| w.as_str().map(str::to_string))
+            .collect(),
+        None => entry["command"]
+            .as_str()?
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
+    };
+    let mut flags = Vec::new();
+    let mut it = words.iter().peekable();
+    while let Some(w) = it.next() {
+        if w.starts_with("-I") || w.starts_with("-D") || w.starts_with("-std=") {
+            flags.push(w.clone());
+        } else if (w == "-isystem" || w == "-include" || w == "-I" || w == "-D")
+            && let Some(v) = it.next()
+        {
+            flags.push(format!("{w} {v}"));
+        }
+    }
+    let libs: Vec<String> = std::fs::read_to_string(target.join(build).join("out/CMakeCache.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once(":FILEPATH=").map(|(_, v)| v.to_string()))
+        .filter(|v| v.ends_with(".so") || v.ends_with(".a"))
+        .filter(|v| v.starts_with('/'))
+        .collect();
+    Some((flags.join(" "), libs))
+}
+
+/// Build `harness.c` in `dir` (relative to the target) and run it twice,
+/// the second time in a fresh container. A link that leaves functions
+/// undefined is retried with abort stubs for them.
+async fn build_and_run(
+    sandbox: &wirken_agent::sandbox::SandboxConfig,
+    target: &Path,
+    dir: &Path,
+    compile: &str,
+    link: &str,
+) -> Result<(String, String), String> {
+    let w = format!("/workspace/{}", dir.display());
+    let san = "-fsanitize=address,undefined -fno-omit-frame-pointer -g";
+    let build = |extra: &str| {
+        format!(
+            "cd {w} && cc {san} -O0 -w {compile} -c harness.c -o harness.o > compile.err 2>&1 && \
+             cc {san} harness.o {extra} {link} -o harness >> compile.err 2>&1; echo compiled=$?"
+        )
+    };
+    let out = exec(sandbox, target, dir, &build("")).await?;
+    if !out.contains("compiled=0") {
+        let errors =
+            std::fs::read_to_string(target.join(dir).join("compile.err")).unwrap_or_default();
+        if errors.contains("undefined reference to `") {
+            std::fs::write(target.join(dir).join("stubs.c"), stubs_for(&errors))
+                .map_err(|e| e.to_string())?;
+            let stubbed = format!(
+                "cd {w} && cc -c stubs.c -o stubs.o > /dev/null 2>&1; true; {}",
+                build("stubs.o -Wl,--allow-multiple-definition")
+            );
+            let out = exec(sandbox, target, dir, &stubbed).await?;
+            if !out.contains("compiled=0") {
+                return Err(first_errors(target, dir));
+            }
+        } else {
+            return Err(first_errors(target, dir));
+        }
+    }
+    let run = format!(
+        "cd {w} && ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:allocator_may_return_null=1 \
+         UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 timeout {RUN_SECONDS} ./harness 2>&1; \
+         echo lyrik-exit=$?"
+    );
+    let first = exec(sandbox, target, dir, &run).await?;
+    let replay = exec(sandbox, target, dir, &run)
+        .await
+        .unwrap_or_else(|e| format!("replay: {e}"));
+    Ok((first, replay))
+}
+
+/// The first lines of a failed compile, for the reason.
+fn first_errors(target: &Path, dir: &Path) -> String {
+    let errors = std::fs::read_to_string(target.join(dir).join("compile.err")).unwrap_or_default();
+    let lines: Vec<&str> = errors
+        .lines()
+        .filter(|l| l.contains("error") || l.contains("undefined reference"))
+        .take(3)
+        .collect();
+    format!(
+        "the harness did not compile: {}",
+        if lines.is_empty() {
+            "no compiler output".to_string()
+        } else {
+            lines.join(" | ")
+        }
+    )
+}
+
+/// What one run's output shows for the cited function.
+fn judge_run(
+    output: &str,
+    function: &str,
+    file: &str,
+    span: (usize, usize),
+) -> Result<(String, String), String> {
+    if let Some(l) = output.lines().find(|l| l.contains(UNEXTRACTED)) {
+        let name = l.split_whitespace().nth(1).unwrap_or("a function");
+        return Err(format!(
+            "the path reached `{name}`, which was neither extracted nor built"
+        ));
+    }
+    match parse_report(output) {
+        Some(r) if lands_in(&r, function, file, span) => {
+            let frame = r
+                .frames
+                .iter()
+                .find(|f| f.function == function)
+                .map(|f| format!("{}:{}", f.file, f.line))
+                .or_else(|| r.at.as_ref().map(|(f, l)| format!("{f}:{l}")))
+                .unwrap_or_default();
+            Ok((r.kind, frame))
+        }
+        Some(r) => Err(format!(
+            "a {} report, not in `{function}`: {}",
+            r.kind,
+            r.frames
+                .iter()
+                .take(3)
+                .map(|f| format!("{} {}:{}", f.function, f.file, f.line))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        None if output.contains("lyrik-exit=124") => {
+            Err("the harness timed out with no sanitizer report".into())
+        }
+        None => Err("the harness ran with no sanitizer report".into()),
+    }
+}
+
+/// A built harness's record from its two runs: reproduced only when
+/// the first run's report lands in the cited function and the replay
+/// in a fresh container shows the same kind at the same place.
+fn settle(
+    mut ex: Executed,
+    first: &str,
+    replay: &str,
+    function: &str,
+    span: (usize, usize),
+) -> Executed {
+    let file = ex.file.clone();
+    match judge_run(first, function, &file, span) {
+        Ok((kind, location)) => {
+            ex.kind = Some(kind.clone());
+            ex.location = Some(location.clone());
+            let why = match judge_run(replay, function, &file, span) {
+                Ok((k2, l2)) if k2 == kind && l2 == location => {
+                    ex.status = "reproduced".into();
+                    ex.replay = Some("agreed".into());
+                    return ex;
+                }
+                Ok((k2, l2)) => format!("the replay disagreed: {k2} at {l2}"),
+                Err(why) => format!("the replay disagreed: {why}"),
+            };
+            ex.replay = Some(why.clone());
+            ex.not_reproduced(why)
+        }
+        Err(why) => ex.not_reproduced(why),
+    }
+}
+
+/// Run every C memory-safety finding's driver and write the results to
+/// `staging/executed.json`. `exec_reason` is why exec cannot run, when it
+/// cannot: every case is then not reproduced with it.
+pub async fn run(
+    sandbox: &wirken_agent::sandbox::SandboxConfig,
+    target: &Path,
+    run_dir: &Path,
+    walks: &[String],
+    exec_reason: Option<&str>,
+) -> Vec<Executed> {
+    let staging = run_dir.join("staging");
+    let rel_dir = run_dir
+        .strip_prefix(target)
+        .map(|r| r.join("staging").join(CEXEC_DIR))
+        .unwrap_or_else(|_| PathBuf::from(CEXEC_DIR));
+    let mut build_cache: Option<Result<PathBuf, String>> = None;
+    let mut out = Vec::new();
+    for (n, case) in cases(&staging, walks).into_iter().enumerate() {
+        let mut ex = Executed::new(&case.walk, &case.stable_id, &case.file, case.line);
+        if let Some((f, _, _)) = cited_function(target, &case.file, case.line) {
+            ex.function = Some(f);
+        }
+        let driver = match (&case.driver, exec_reason) {
+            (_, Some(why)) => {
+                out.push(ex.not_reproduced(format!("exec cannot run: {why}")));
+                continue;
+            }
+            (None, _) => {
+                let why = case
+                    .driver_error
+                    .clone()
+                    .unwrap_or_else(|| "the walk staged no driver for it".into());
+                out.push(ex.not_reproduced(why));
+                continue;
+            }
+            (Some(d), None) => d.clone(),
+        };
+        let Some((mut function, mut s, mut e)) = cited_function(target, &case.file, case.line)
+        else {
+            out.push(ex.not_reproduced(format!("no function holds {}:{}", case.file, case.line)));
+            continue;
+        };
+        let tail = match driver_source(&driver) {
+            Ok(t) => t,
+            Err(why) => {
+                out.push(ex.not_reproduced(why));
+                continue;
+            }
+        };
+        let dir = rel_dir.join(format!("case-{n:03}"));
+        if std::fs::create_dir_all(target.join(&dir)).is_err() {
+            out.push(ex.not_reproduced("the runner could not make its directory"));
+            continue;
+        }
+        // The full build, then the extraction.
+        let mut attempt: Option<(&'static str, String, String, String)> = None;
+        match full_build(sandbox, target, &rel_dir, &mut build_cache).await {
+            Ok(b) => match build_flags(target, &b, &case.file) {
+                Some((flags, libs)) => {
+                    let src = format!(
+                        "#include \"/workspace/{}/src/{}\"\n{tail}",
+                        b.display(),
+                        case.file
+                    );
+                    let link = format!(
+                        "-Wl,--allow-multiple-definition -Wl,--start-group $(find /workspace/{}/out -name '*.a') \
+                         -Wl,--end-group {} -lz -lpthread -ldl -lm",
+                        b.display(),
+                        libs.join(" ")
+                    );
+                    attempt = Some(("full_build", src, flags, link));
+                }
+                None => ex.attempts.push(format!(
+                    "full build: no compile command for {} in the build",
+                    case.file
+                )),
+            },
+            Err(why) => ex.attempts.push(format!("full build: {why}")),
+        }
+        let mut result = None;
+        if let Some((path, src, flags, link)) = attempt.take() {
+            let _ = std::fs::write(target.join(&dir).join("harness.c"), &src);
+            match build_and_run(sandbox, target, &dir, &flags, &link).await {
+                Ok(r) => result = Some((path, r)),
+                Err(why) => ex.attempts.push(format!("full build: {why}")),
+            }
+        }
+        if result.is_none() {
+            match extract(
+                target,
+                &case.file,
+                case.line,
+                &format!("{}\n{}", driver.file_scope, driver.body),
+            ) {
+                Ok(x) => {
+                    let src = format!("{}{tail}", x.source);
+                    let _ = std::fs::write(target.join(&dir).join("harness.c"), &src);
+                    let link = x
+                        .libraries
+                        .iter()
+                        .filter(|l| {
+                            [
+                                "/usr/lib/x86_64-linux-gnu",
+                                "/usr/lib/aarch64-linux-gnu",
+                                "/usr/lib",
+                            ]
+                            .iter()
+                            .any(|d| Path::new(d).join(format!("lib{l}.so")).exists())
+                        })
+                        .map(|l| format!("-l{l}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    match build_and_run(sandbox, target, &dir, "", &format!("{link} -lm")).await {
+                        Ok(r) => {
+                            // The function the extraction lifted, as it
+                            // found it.
+                            (function, (s, e)) = (x.function, x.span);
+                            result = Some(("extraction", r));
+                        }
+                        Err(why) => ex.attempts.push(format!("extraction: {why}")),
+                    }
+                }
+                Err(why) => ex.attempts.push(format!("extraction: {why}")),
+            }
+        }
+        let Some((path, (first, replay))) = result else {
+            let why = ex
+                .attempts
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "no harness was built".into());
+            out.push(ex.not_reproduced(why));
+            continue;
+        };
+        ex.path = Some(path.to_string());
+        out.push(settle(ex, &first, &replay, &function, (s, e)));
+    }
+    let _ = std::fs::write(
+        staging.join(EXECUTED_FILE),
+        serde_json::to_string_pretty(&out).unwrap_or_default(),
+    );
+    out
+}
+
+/// The executed reproductions in a run's staging, read back.
+pub fn read_executed(run_dir: &Path) -> Vec<Executed> {
+    std::fs::read_to_string(run_dir.join("staging").join(EXECUTED_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// The walk's instructions for a driver.
+pub fn driver_section(walk_name: &str) -> String {
+    format!(
+        "- A C finding of a memory-safety class (`{classes}`) is reproduced by the runner, \
+         not by you. For each one, also write \
+         `.lyrik/state/runs/<run-id>/staging/{walk_name}/{DRIVERS_DIR}/driver-NNN.json` with \
+         `{{\"finding\": \"<stable_id>\", \"body\": \"<C statements>\", \"file_scope\": \
+         \"<C declarations>\", \"inputs\": [\"<hex bytes>\"]}}`. `body` is the body of \
+         `main`: the cited function's caller's steps that bring it to the cited line, as \
+         calls to the target's own functions. `file_scope` holds any helper the body \
+         needs. `inputs` are raw input bytes in hex; `const unsigned char *lyrik_input(int i, \
+         size_t *len)` returns the i-th. The runner builds the target with ASan and UBSan \
+         where it builds offline, and otherwise lifts the cited function and what it uses \
+         from the source; it runs the driver in the exec sandbox, then again in a fresh \
+         container. The finding is reproduced only when a sanitizer report lands in the \
+         cited function or a function it calls; a model, a copy of the function or your \
+         own run does not count.\n",
+        classes = MEMORY_SAFETY_CLASSES.join("`, `")
+    )
+}
+
+/// One line for the run's output.
+pub fn summary_line(e: &Executed) -> String {
+    let at = format!("{} {}:{}", e.walk, e.file, e.line);
+    if e.reproduced() {
+        format!(
+            "executed reproduction: {at}: reproduced, {} at {} ({})",
+            e.kind.as_deref().unwrap_or("report"),
+            e.location.as_deref().unwrap_or("?"),
+            e.path
+                .as_deref()
+                .map(|p| p.replace('_', " "))
+                .unwrap_or_default()
+        )
+    } else {
+        format!(
+            "executed reproduction: {at}: not reproduced: {}",
+            e.reason.as_deref().unwrap_or("no reason recorded")
+        )
+    }
+}
+
+/// Stamp a C memory-safety finding with its executed reproduction.
+/// Its evidence is `observed` only when the runner's harness reproduced
+/// it and the replay in a fresh container agreed; otherwise `reasoned`,
+/// whatever the walks' own reproductions said. A finding merged from
+/// several takes the first reproduced record of any member, else the
+/// first record. Other findings are left as they are.
+pub fn stamp_executed(finding: &mut serde_json::Value, executed: &[Executed]) {
+    if !is_c_memory_safety(finding) {
+        return;
+    }
+    let members: Vec<(Option<String>, String)> =
+        match finding.get("merged_from").and_then(|m| m.as_array()) {
+            Some(m) => m
+                .iter()
+                .filter_map(|m| {
+                    Some((
+                        m.get("walk").and_then(|w| w.as_str()).map(String::from),
+                        m.get("stable_id")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect(),
+            None => finding
+                .get("stable_id")
+                .and_then(|v| v.as_str())
+                .map(|id| vec![(None, id.to_string())])
+                .unwrap_or_default(),
+        };
+    let of_member = |e: &&Executed| {
+        members
+            .iter()
+            .any(|(w, id)| *id == e.stable_id && w.as_ref().is_none_or(|w| *w == e.walk))
+    };
+    let record = executed
+        .iter()
+        .filter(of_member)
+        .find(|e| e.reproduced())
+        .or_else(|| executed.iter().find(of_member))
+        .cloned()
+        .unwrap_or_else(|| {
+            let file = finding
+                .pointer("/location/file")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let line = finding
+                .pointer("/location/line_start")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            Executed::new(
+                "",
+                members.first().map(|m| m.1.as_str()).unwrap_or_default(),
+                file,
+                line as usize,
+            )
+            .not_reproduced("the executed-reproduction step did not run")
+        });
+    let Some(obj) = finding.as_object_mut() else {
+        return;
+    };
+    if record.reproduced() {
+        obj.insert(
+            "evidence".into(),
+            serde_json::json!(super::lyrik_trace::OBSERVED),
+        );
+        obj.insert(
+            "evidence_source".into(),
+            serde_json::json!({ "executed": record }),
+        );
+    } else {
+        obj.insert(
+            "evidence".into(),
+            serde_json::json!(super::lyrik_trace::REASONED),
+        );
+        obj.remove("evidence_source");
+    }
+    obj.insert(
+        "executed_reproduction".into(),
+        serde_json::to_value(&record).unwrap_or_default(),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ASAN: &str = "\
+fragment A
+=================================================================
+==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60b000000154 at pc 0x7ef5
+WRITE of size 20000 at 0x60b000000154 thread T0
+    #0 0x7ef5a5648060 in __interceptor_memcpy ../sanitizer_common_interceptors.inc:827
+    #1 0x5560218a2806 in merge_handshake_packet lib/buffers.c:1035
+    #2 0x5560218a2d6f in main lyrik-driver.c:12
+
+0x60b000000154 is located 0 bytes to the right of 100-byte region
+    #0 0x7ef5a56b78d5 in __interceptor_realloc asan_malloc_linux.cpp:85
+lyrik-exit=1
+";
+
+    /// An AddressSanitizer report names its kind and the frames of its
+    /// first stack; it counts when the cited function is among them.
+    #[test]
+    fn a_report_counts_only_when_the_cited_function_is_in_its_stack() {
+        let r = parse_report(ASAN).unwrap();
+        assert_eq!(r.kind, "heap-buffer-overflow");
+        assert_eq!(r.frames.len(), 3);
+        assert_eq!(r.frames[1].function, "merge_handshake_packet");
+        assert_eq!(
+            (r.frames[1].file.as_str(), r.frames[1].line),
+            ("lib/buffers.c", 1035)
+        );
+        assert!(lands_in(
+            &r,
+            "merge_handshake_packet",
+            "lib/buffers.c",
+            (959, 1060)
+        ));
+        assert!(!lands_in(
+            &r,
+            "parse_handshake_header",
+            "lib/buffers.c",
+            (850, 958)
+        ));
+        assert_eq!(
+            judge_run(ASAN, "merge_handshake_packet", "lib/buffers.c", (959, 1060)),
+            Ok(("heap-buffer-overflow".into(), "lib/buffers.c:1035".into()))
+        );
+        assert!(
+            judge_run(ASAN, "other", "lib/buffers.c", (1, 2))
+                .unwrap_err()
+                .contains("not in `other`")
+        );
+        let double = "==3==ERROR: AddressSanitizer: attempting double-free on 0x1 in thread T0:\n    #0 0x1 in free x.c:1\n    #1 0x2 in done lib/a.c:58\n";
+        assert_eq!(parse_report(double).unwrap().kind, "double-free");
+        let ub = "lib/a.c:40:9: runtime error: signed integer overflow: 1 + 2147483647\n    #0 0x1 in add lib/a.c:40\n";
+        let r = parse_report(ub).unwrap();
+        assert_eq!(r.kind, "ubsan: signed integer overflow:");
+        assert!(lands_in(&r, "zzz", "lib/a.c", (35, 45)));
+        // Reaching an abort stub is not a reproduction.
+        assert!(
+            judge_run(
+                "LYRIK-UNEXTRACTED gnutls_free\nlyrik-exit=134",
+                "f",
+                "a.c",
+                (1, 9)
+            )
+            .unwrap_err()
+            .contains("`gnutls_free`")
+        );
+        assert!(
+            judge_run("lyrik-exit=0", "f", "a.c", (1, 9))
+                .unwrap_err()
+                .contains("no sanitizer report")
+        );
+    }
+
+    #[test]
+    fn undefined_references_get_abort_stubs() {
+        let s = stubs_for(
+            "harness.o: in function `merge':\nharness.c:(.text+0x1): undefined reference to `gnutls_free'\n\
+             harness.c:(.text+0x2): undefined reference to `gnutls_free'\n",
+        );
+        assert_eq!(s.matches("void gnutls_free(void)").count(), 1, "{s}");
+        assert!(s.contains("LYRIK-UNEXTRACTED gnutls_free"));
+    }
+
+    #[test]
+    fn a_driver_s_inputs_become_arrays_lyrik_input_reads() {
+        let d = Driver {
+            finding: "x".into(),
+            body: "size_t n; const unsigned char *p = lyrik_input(0, &n); (void)p;".into(),
+            file_scope: "static int helper(void) { return 1; }".into(),
+            inputs: vec!["0b 00 64".into(), "".into()],
+        };
+        let s = driver_source(&d).unwrap();
+        assert!(s.contains("lyrik_in_0[] = { 0x0b, 0x00, 0x64 }"), "{s}");
+        assert!(s.contains("lyrik_lens[2] = { 3, 0 }"), "{s}");
+        assert!(s.contains("static int helper(void)"));
+        assert!(s.contains("int main(void)"));
+        let bad = Driver {
+            inputs: vec!["zz".into()],
+            ..d
+        };
+        assert!(driver_source(&bad).is_err());
+    }
+
+    const HDR: &str = "\
+#define MAX_MSGS 6
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+typedef struct {
+\tunsigned char *data;
+\tsize_t length;
+\tsize_t max_length;
+} buffer_st;
+typedef struct {
+\tint htype;
+\tunsigned length;
+#ifdef DEBUG
+\tint debug_only;
+#endif
+\tbuffer_st data;
+\tint unused_field;
+} hsk_st;
+struct internals_st {
+\thsk_st recv[MAX_MSGS];
+\tint recv_size;
+\tchar *never_used;
+};
+int resize(buffer_st *b, size_t n);
+";
+
+    const SRC: &str = "\
+#include \"hdr.h\"
+#include <zlib.h>
+
+static int helper(hsk_st *h)
+{
+\treturn h->htype;
+}
+
+int unrelated(void)
+{
+\treturn 7;
+}
+
+int merge(struct internals_st *s, hsk_st *h)
+{
+\tint i;
+\tfor (i = 0; i < s->recv_size; i++)
+\t\tif (helper(&s->recv[i]) == h->htype)
+\t\t\tbreak;
+\tresize(&s->recv[i].data, MIN(h->length, 10));
+\tmemcpy(s->recv[i].data.data, h->data.data, h->data.length);
+\treturn 0;
+}
+";
+
+    const OTHER: &str = "\
+#include \"hdr.h\"
+int resize(buffer_st *b, size_t n)
+{
+\tb->data = realloc(b->data, n);
+\tb->max_length = n;
+\treturn 0;
+}
+";
+
+    /// The cited function is lifted with its static helper, the function
+    /// it calls in another file, the macros and types it uses, and each
+    /// struct pruned to the fields the code names; nothing it does not
+    /// reach comes along.
+    #[test]
+    fn extraction_lifts_what_the_cited_function_reaches() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("lib")).unwrap();
+        std::fs::write(tmp.path().join("lib/hdr.h"), HDR).unwrap();
+        std::fs::write(tmp.path().join("lib/a.c"), SRC).unwrap();
+        std::fs::write(tmp.path().join("lib/b.c"), OTHER).unwrap();
+        let x = extract(tmp.path(), "lib/a.c", 20, "").unwrap();
+        let s = &x.source;
+        assert_eq!(x.function, "merge");
+        assert_eq!(x.span, (14, 23));
+        for want in [
+            "#line 14 \"lib/a.c\"",
+            "#line 4 \"lib/a.c\"",
+            "#line 2 \"lib/b.c\"",
+            "#define MAX_MSGS 6",
+            "#define MIN(a, b)",
+            "struct internals_st;",
+            "recv_size",
+            "max_length",
+            "#include <zlib.h>",
+            "static int helper(hsk_st *h);",
+        ] {
+            assert!(s.contains(want), "{want} missing:\n{s}");
+        }
+        for absent in ["unrelated", "never_used", "unused_field", "debug_only"] {
+            assert!(!s.contains(absent), "{absent} present:\n{s}");
+        }
+        // buffer_st is defined before hsk_st, which holds it by value.
+        assert!(
+            s.find("} buffer_st;").unwrap() < s.find("} hsk_st;").unwrap(),
+            "{s}"
+        );
+        assert_eq!(x.libraries, vec!["zlib"]);
+    }
+
+    #[test]
+    fn only_c_findings_of_a_memory_safety_class_are_taken() {
+        let f = |file: &str, class: &str| serde_json::json!({"framing": [class], "location": {"file": file, "line_start": 3}});
+        assert!(is_c_memory_safety(&f("lib/a.c", "use_after_free")));
+        assert!(is_c_memory_safety(&f("lib/a.h", "heap_overflow")));
+        assert!(!is_c_memory_safety(&f("lib/a.py", "use_after_free")));
+        assert!(!is_c_memory_safety(&f("lib/a.c", "injection")));
+    }
+
+    /// With exec unavailable, or no driver staged, a finding is recorded
+    /// as not reproduced with why, and nothing is run.
+    #[tokio::test]
+    async fn without_exec_or_a_driver_a_finding_is_not_reproduced_with_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join(".lyrik/state/runs/r1");
+        let fdir = run_dir.join("staging/sink-walk/findings");
+        std::fs::create_dir_all(&fdir).unwrap();
+        std::fs::create_dir_all(tmp.path().join("lib")).unwrap();
+        std::fs::write(tmp.path().join("lib/a.c"), SRC).unwrap();
+        std::fs::write(
+            fdir.join("finding-001.json"),
+            serde_json::json!({"stable_id": "heap_overflow::lib/a.c:21", "framing": ["heap_overflow"],
+                               "location": {"file": "lib/a.c", "line_start": 21}})
+            .to_string(),
+        )
+        .unwrap();
+        let sandbox = wirken_agent::sandbox::SandboxConfig::default();
+        let walks = vec!["sink-walk".to_string()];
+        let out = run(
+            &sandbox,
+            tmp.path(),
+            &run_dir,
+            &walks,
+            Some("sandbox mode exec-only"),
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, "not_reproduced");
+        assert!(
+            out[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("exec cannot run")
+        );
+        let out = run(&sandbox, tmp.path(), &run_dir, &walks, None).await;
+        assert_eq!(
+            out[0].reason.as_deref(),
+            Some("the walk staged no driver for it")
+        );
+        assert_eq!(out[0].function.as_deref(), Some("merge"));
+        assert_eq!(read_executed(&run_dir), out);
+    }
+
+    /// A harness counts as a reproduction only when its first run and
+    /// the replay in a fresh container both put the same report in the
+    /// cited function.
+    #[test]
+    fn a_reproduction_counts_only_when_the_replay_repeats_it() {
+        let ex = || {
+            Executed::new(
+                "sink-walk",
+                "heap_overflow::lib/buffers.c:1035",
+                "lib/buffers.c",
+                1035,
+            )
+        };
+        let span = (959, 1060);
+        let r = settle(ex(), ASAN, ASAN, "merge_handshake_packet", span);
+        assert!(r.reproduced());
+        assert_eq!(r.kind.as_deref(), Some("heap-buffer-overflow"));
+        assert_eq!(r.location.as_deref(), Some("lib/buffers.c:1035"));
+        assert_eq!(r.replay.as_deref(), Some("agreed"));
+
+        let r = settle(ex(), ASAN, "lyrik-exit=0\n", "merge_handshake_packet", span);
+        assert!(!r.reproduced());
+        assert!(r.reason.unwrap().starts_with("the replay disagreed"));
+
+        let r = settle(ex(), "lyrik-exit=0\n", ASAN, "merge_handshake_packet", span);
+        assert_eq!(
+            r.reason.as_deref(),
+            Some("the harness ran with no sanitizer report")
+        );
+
+        let r = settle(ex(), ASAN, ASAN, "parse_handshake_header", (850, 958));
+        assert!(
+            r.reason
+                .unwrap()
+                .contains("not in `parse_handshake_header`")
+        );
+
+        let unextracted = format!("{UNEXTRACTED} _gnutls_record_buffer_get reached\n{ASAN}");
+        let r = settle(
+            ex(),
+            &unextracted,
+            &unextracted,
+            "merge_handshake_packet",
+            span,
+        );
+        assert!(r.reason.unwrap().contains("neither extracted nor built"));
+    }
+
+    /// A C memory-safety finding's evidence is the runner's executed
+    /// reproduction, whatever a walk's own reproduction said; other
+    /// findings keep theirs.
+    #[test]
+    fn a_c_memory_safety_finding_is_observed_only_on_an_executed_reproduction() {
+        let finding = || {
+            serde_json::json!({
+                "stable_id": "heap_overflow::lib/buffers.c:1035",
+                "framing": ["heap_overflow"],
+                "location": {"file": "lib/buffers.c", "line_start": 1035},
+                "merged_from": [
+                    {"walk": "chain-walk", "stable_id": "memory_safety::lib/buffers.c:1030"},
+                    {"walk": "sink-walk", "stable_id": "heap_overflow::lib/buffers.c:1035"}
+                ],
+                "evidence": "observed",
+                "evidence_source": {"walk": "sink-walk", "reproduction": "repro-001.json"}
+            })
+        };
+        let mut done = Executed::new(
+            "sink-walk",
+            "heap_overflow::lib/buffers.c:1035",
+            "lib/buffers.c",
+            1035,
+        );
+        done.status = "reproduced".into();
+        done.path = Some("extraction".into());
+        done.kind = Some("heap-buffer-overflow".into());
+        done.location = Some("lib/buffers.c:1035".into());
+        done.replay = Some("agreed".into());
+        let not = Executed::new(
+            "chain-walk",
+            "memory_safety::lib/buffers.c:1030",
+            "lib/buffers.c",
+            1030,
+        )
+        .not_reproduced("the walk staged no driver for it");
+        let other_walk = Executed::new(
+            "doc-walk",
+            "heap_overflow::lib/buffers.c:1035",
+            "lib/buffers.c",
+            1035,
+        );
+
+        let mut f = finding();
+        stamp_executed(&mut f, &[not.clone(), other_walk.clone(), done.clone()]);
+        assert_eq!(f["evidence"], "observed");
+        assert_eq!(f["evidence_source"]["executed"]["path"], "extraction");
+        assert_eq!(f["executed_reproduction"]["kind"], "heap-buffer-overflow");
+
+        let mut f = finding();
+        stamp_executed(&mut f, &[other_walk, not]);
+        assert_eq!(f["evidence"], "reasoned");
+        assert!(f.get("evidence_source").is_none());
+        assert_eq!(
+            f["executed_reproduction"]["reason"],
+            "the walk staged no driver for it"
+        );
+
+        let mut f = finding();
+        stamp_executed(&mut f, &[]);
+        assert_eq!(f["evidence"], "reasoned");
+        assert_eq!(f["executed_reproduction"]["status"], "not_reproduced");
+        assert_eq!(
+            f["executed_reproduction"]["reason"],
+            "the executed-reproduction step did not run"
+        );
+
+        let mut rust = finding();
+        rust["location"]["file"] = "src/lib.rs".into();
+        stamp_executed(&mut rust, &[]);
+        assert_eq!(rust["evidence"], "observed");
+        assert!(rust.get("executed_reproduction").is_none());
+    }
+
+    /// Every walk is told where its drivers go and what counts.
+    #[test]
+    fn the_walks_are_told_how_to_stage_a_driver() {
+        let text = super::super::lyrik_walks::wrap_with_wirken_frontmatter(
+            "sink-walk",
+            "r1",
+            None,
+            true,
+            "---\nname: sink-walk\n---\nbody\n",
+        );
+        assert!(text.contains("staging/sink-walk/drivers/driver-NNN.json"));
+        assert!(text.contains("lyrik_input(int i"));
+        assert!(text.contains("a model, a copy of the function or your own run does not count"));
+        assert!(
+            summary_line(&Executed::new("w", "x", "a.c", 3).not_reproduced("why"))
+                .ends_with("w a.c:3: not reproduced: why")
+        );
+    }
+}

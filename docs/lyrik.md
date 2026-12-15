@@ -1647,6 +1647,56 @@ in place of writing one, records `patch_source` `supplied`, and runs the same
 arms. Matching a known-good fix earns nothing: the arms still have to pass on
 the runs.
 
+### Executed reproductions for C memory-safety findings
+
+A per-walk run reproduces each C finding (a cited `.c` or `.h` file) whose
+`framing` names a memory-safety class (`heap_overflow`, `buffer_overflow`,
+`out_of_bounds_read`, `use_after_free`, `double_free`, `integer_overflow`,
+`null_dereference` and the like) itself, after the walks and their replays. A
+walk's own reproduction of such a finding does not count.
+
+For each one the walk stages a driver beside its finding,
+`staging/<walk>/drivers/driver-NNN.json`:
+
+```json
+{ "finding": "<stable_id>", "body": "<C statements>", "file_scope": "<C declarations>", "inputs": ["<hex>"] }
+```
+
+`body` becomes `main`: the caller's steps that bring the cited function to the
+cited line. `inputs` are raw bytes, read in the driver with
+`lyrik_input(i, &len)`. The runner composes the harness, compiles it with
+`-fsanitize=address,undefined` and runs it in the exec sandbox:
+
+1. **Full build.** Where the target has a CMake build that configures and
+   builds offline in the sandbox, it is built once with ASan and UBSan, and the
+   driver is compiled with the cited file's flags and linked against the
+   build's static libraries.
+2. **Extraction.** Otherwise the runner lifts the cited function from the
+   source, with the function finder the lifetime review uses: the target's
+   functions it and the driver call, and the types, macros, enum constants and
+   globals they use, read from the target's own files only (at most 80
+   functions and 8,000 lines). Each lifted piece
+   keeps its file and line (`#line`). A function the target does not define and
+   the link cannot find becomes a stub that aborts with `LYRIK-UNEXTRACTED`.
+
+The harness runs twice, the second time in a fresh container. It counts as
+reproduced only when a sanitizer report has the cited function in its stack
+(the cited function, or a function it calls), and the replay shows the same
+kind at the same place. A run that reaches a stub, a report elsewhere, a
+timeout, no report, a harness that does not compile, a missing driver, or a
+run without `exec` (any mode but `gvisor` or `kata`) is not reproduced, with
+the reason.
+
+Each such finding in `findings.json` carries `executed_reproduction`: `status`
+(`reproduced` or `not_reproduced`), `path` (`full_build` or `extraction`),
+`kind` (the sanitizer's, such as `heap-buffer-overflow`), `location` (the cited
+function's frame, `file:line`), `replay`, `reason` and `attempts` (each path
+that fell through, and why). Its `evidence` is `observed` only when reproduced,
+with the record under `evidence_source.executed`; otherwise it is `reasoned`.
+The run's top level carries every record under `executed_reproductions`, the
+log one `lyrik.reproduction.executed` row each, and the run prints a line each
+(`crates/cli/src/commands/lyrik_cexec.rs`).
+
 ### How-to: supply a reproduction
 
 When you already have a script that shows a defect, give it to the run. Put it

@@ -948,7 +948,8 @@ fn staging_section(walk_name: &str) -> String {
          place, register again as a new claim file with two more fields, \
          `\"differs_from\": \"<record id>\"` and `\"how\": \"<one sentence on how it \
          differs>\"`; that is accepted and recorded. A finding staged at a refused \
-         place without that is refused again when the run's results are put together.\n"
+         place without that is refused again when the run's results are put together.\n{}",
+        super::lyrik_cexec::driver_section(walk_name)
     )
 }
 

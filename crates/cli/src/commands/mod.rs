@@ -23,6 +23,7 @@ pub mod live_reload;
 pub mod lyrik;
 pub mod lyrik_agent_config;
 pub mod lyrik_brocards;
+pub mod lyrik_cexec;
 pub mod lyrik_citation;
 pub mod lyrik_cost;
 pub mod lyrik_coverage;

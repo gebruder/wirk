@@ -2547,6 +2547,26 @@ async fn dispatch_via_agent_runtime(
             ledger_refused.extend(refused);
         }
     }
+    // Each C finding of a memory-safety class is reproduced by the
+    // runner: its walk's driver around the cited function, built with
+    // ASan and UBSan and run in the exec sandbox, then run again in a
+    // fresh container. Only a sanitizer report in the cited function
+    // counts; the aggregator stamps each finding with its record.
+    let mut executed: Vec<super::lyrik_cexec::Executed> = Vec::new();
+    if let Some(wc) = walks_cfg.as_ref() {
+        executed = super::lyrik_cexec::run(
+            &super::load_sandbox_config(&cfg.data_dir)?,
+            target,
+            &run_dir,
+            &wc.walks,
+            exec_refusal,
+        )
+        .await;
+        for e in &executed {
+            audit.emit("lyrik.reproduction.executed", serde_json::to_value(e)?)?;
+            println!("{}", super::lyrik_cexec::summary_line(e));
+        }
+    }
     // Per walk: what it staged, how often it was cut off, and what the
     // ledger refused.
     let walk_summary: Vec<serde_json::Value> = walk_outcomes
@@ -2680,6 +2700,12 @@ async fn dispatch_via_agent_runtime(
         extras.insert(
             "ledger_refused".into(),
             serde_json::to_value(&ledger_refused)?,
+        );
+    }
+    if !executed.is_empty() {
+        extras.insert(
+            "executed_reproductions".into(),
+            serde_json::to_value(&executed)?,
         );
     }
     let extras = &extras;
@@ -6233,8 +6259,17 @@ fn aggregate_findings_multi(
     // any of its reproductions earned, or that it was reasoned. A
     // merged finding's reproductions are those of every finding folded
     // into it, under the ids the walks gave them.
+    // A C finding of a memory-safety class is held to the runner's
+    // executed reproduction instead: observed only when a sanitizer
+    // report landed in the cited function, on the first run and the
+    // replay.
+    let executed_records = dest
+        .parent()
+        .map(super::lyrik_cexec::read_executed)
+        .unwrap_or_default();
     for f in &mut findings {
         stamp_evidence(f, &reproductions);
+        super::lyrik_cexec::stamp_executed(f, &executed_records);
     }
     let funnel = Funnel {
         merged: MergedFunnel {
