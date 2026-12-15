@@ -2331,6 +2331,18 @@ fn sandbox_libraries(libraries: &[String]) -> String {
     )
 }
 
+/// The command that runs a built harness in `w`, its working directory
+/// in the sandbox. ASan unwinds allocation and free stacks the slow way
+/// (`fast_unwind_on_malloc=0`), so a `freed by` stack is whole through a
+/// library built without frame pointers.
+fn run_command(w: &str) -> String {
+    format!(
+        "cd {w} && ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:allocator_may_return_null=1:fast_unwind_on_malloc=0 \
+         UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 timeout {RUN_SECONDS} ./harness 2>&1; \
+         echo lyrik-exit=$?"
+    )
+}
+
 /// Build `harness.c` in `dir` (relative to the target) and run it twice,
 /// the second time in a fresh container. A link that leaves functions
 /// undefined is retried with abort stubs for them.
@@ -2368,11 +2380,7 @@ async fn build_and_run(
             return Err(first_errors(target, dir));
         }
     }
-    let run = format!(
-        "cd {w} && ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:allocator_may_return_null=1 \
-         UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 timeout {RUN_SECONDS} ./harness 2>&1; \
-         echo lyrik-exit=$?"
-    );
+    let run = run_command(&w);
     let first = exec(sandbox, target, dir, &run).await?;
     let replay = exec(sandbox, target, dir, &run)
         .await
@@ -3763,5 +3771,15 @@ int resize(buffer_st *b, size_t n)
         let mut f = staged.clone();
         stamp_executed(&mut f, &[r]);
         assert_eq!(f["evidence"], "observed");
+    }
+
+    /// A harness runs with ASan's full unwinder for its allocation and
+    /// free stacks, and halts at the first report.
+    #[test]
+    fn a_harness_runs_with_whole_free_stacks() {
+        let c = run_command("/workspace/x");
+        assert!(c.contains("fast_unwind_on_malloc=0"), "{c}");
+        assert!(c.contains("halt_on_error=1"));
+        assert!(c.starts_with("cd /workspace/x && "));
     }
 }

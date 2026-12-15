@@ -1720,7 +1720,8 @@ owns the rest of the harness: it composes it, compiles it with
 The harness runs twice, the second time in a fresh container. It counts as
 reproduced only when a sanitizer report has the cited function in its stack
 (the cited function, or a function it calls), or, for a use after free or a
-double free, in the stack that freed the memory, the report's kind shows a defect
+double free, in the stack that freed the memory, which ASan unwinds in full
+(`fast_unwind_on_malloc=0`) through a library built without frame pointers, the report's kind shows a defect
 of the finding's class, and the replay shows the same kind at the same place.
 An out-of-bounds access shows an overflow or out-of-bounds class, a
 use-after-free or double free shows a use-after-free, dangling-reference or
