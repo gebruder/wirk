@@ -699,6 +699,8 @@ impl EgressDecider for RunEgress {
                 adapter_id: None,
                 sender_id: Some(self.sender.clone()),
                 mcp_server: None,
+                call_id: None,
+                session_id: None,
             },
         )
         .map(|_| ())

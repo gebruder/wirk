@@ -1048,6 +1048,19 @@ fn debug_summary(event: &crate::session_log::SessionEvent) -> String {
     format!("{:?}", event).chars().take(80).collect()
 }
 
+/// ` call_id=... session_id=...` for a row written for a tool call, the
+/// parts present; empty for one written with no call under way.
+fn call_suffix(call_id: Option<&str>, session_id: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(call) = call_id {
+        out.push_str(&format!(" call_id={call}"));
+    }
+    if let Some(session) = session_id {
+        out.push_str(&format!(" session_id={session}"));
+    }
+    out
+}
+
 fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
     use crate::session_log::SessionEvent;
     match event {
@@ -1101,6 +1114,8 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
             reason,
             escalated,
             mcp_server,
+            call_id,
+            session_id,
             ..
         } => {
             let mut line = format!(
@@ -1110,6 +1125,7 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
             if let Some(server) = mcp_server {
                 line.push_str(&format!(" mcp_server={server}"));
             }
+            line.push_str(&call_suffix(call_id.as_deref(), session_id.as_deref()));
             line
         }
         SessionEvent::SandboxEgressUnsupported { mode, .. } => {
@@ -1526,10 +1542,13 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
             host,
             method,
             path,
+            call_id,
+            session_id,
             ..
         } => format!(
             "mcp_credential_injected server={server_name} credential={credential} host={host} \
-             method={method} path={path}"
+             method={method} path={path}{}",
+            call_suffix(call_id.as_deref(), session_id.as_deref())
         ),
         SessionEvent::McpInjectRefused {
             server_name,
@@ -1537,11 +1556,14 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
             method,
             path,
             reason,
+            call_id,
+            session_id,
             ..
         } => format!(
             "mcp_inject_refused server={server_name} host={host} method={method} path={path} \
-             reason={}",
-            reason.as_str()
+             reason={}{}",
+            reason.as_str(),
+            call_suffix(call_id.as_deref(), session_id.as_deref())
         ),
         SessionEvent::ProxyRequest {
             token_id,
@@ -2917,6 +2939,8 @@ mod identity_tests {
                     adapter_id: adapter(),
                     sender_id: sender(),
                     mcp_server: None,
+                    call_id: None,
+                    session_id: None,
                 },
                 Some("slack"),
                 Some("U123"),
@@ -3010,6 +3034,8 @@ mod identity_tests {
                     method: "GET".into(),
                     path: "/user".into(),
                     exchanged_for: None,
+                    call_id: None,
+                    session_id: None,
                 },
                 None,
                 None,
@@ -3023,6 +3049,8 @@ mod identity_tests {
                     method: "GET".into(),
                     path: "/raw/o/r".into(),
                     reason: crate::McpInjectRefusal::UnmappedPath,
+                    call_id: None,
+                    session_id: None,
                 },
                 None,
                 None,
@@ -3496,6 +3524,37 @@ mod model_summary_row_tests {
         assert_eq!(
             extract_identity_for_sentinel(&summary),
             (None, None, Some("default".into()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod mcp_call_summary_tests {
+    use super::*;
+
+    /// A `gateway-mcp` row written for a call names it in its summary
+    /// line; one written with no call under way reads as before.
+    #[test]
+    fn an_mcp_row_s_summary_names_its_call() {
+        let row = |call: Option<&str>| crate::session_log::SessionEvent::McpInjectRefused {
+            server_name: "github".into(),
+            agent_id: "agent-1".into(),
+            host: "api.github.com".into(),
+            method: "DELETE".into(),
+            path: "/user".into(),
+            reason: crate::session_log::McpInjectRefusal::MethodNotAllowed,
+            call_id: call.map(str::to_string),
+            session_id: call.map(|_| "telegram:42".to_string()),
+        };
+        assert_eq!(
+            typed_summary(&row(Some("call-7"))),
+            "mcp_inject_refused server=github host=api.github.com method=DELETE path=/user \
+             reason=method_not_allowed call_id=call-7 session_id=telegram:42"
+        );
+        assert_eq!(
+            typed_summary(&row(None)),
+            "mcp_inject_refused server=github host=api.github.com method=DELETE path=/user \
+             reason=method_not_allowed"
         );
     }
 }

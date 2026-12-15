@@ -4158,6 +4158,8 @@ fn every_session_event() -> Vec<SessionEvent> {
             adapter_id: None,
             sender_id: None,
             mcp_server: None,
+            call_id: None,
+            session_id: None,
         },
         SessionEvent::SandboxEgressUnsupported {
             mode: SandboxEgressModeLabel::None,
@@ -4250,6 +4252,8 @@ fn every_session_event() -> Vec<SessionEvent> {
             method: String::new(),
             path: String::new(),
             exchanged_for: None,
+            call_id: None,
+            session_id: None,
         },
         SessionEvent::McpInjectRefused {
             server_name: String::new(),
@@ -4258,6 +4262,8 @@ fn every_session_event() -> Vec<SessionEvent> {
             method: String::new(),
             path: String::new(),
             reason: crate::session_log::McpInjectRefusal::UnmappedPath,
+            call_id: None,
+            session_id: None,
         },
         SessionEvent::ProxyRequest {
             request_id: String::new(),
@@ -5507,5 +5513,163 @@ fn a_proxy_row_carries_an_identity_only_where_a_jwt_was_presented() {
         crate::ProxyRefusal::JwtAmbiguousGrant,
     ] {
         assert_eq!(serde_json::to_value(reason).unwrap(), reason.as_str());
+    }
+}
+
+/// The call fields on `gateway-mcp` rows are additive: a row written
+/// before they existed reads and verifies as it was written, and a row
+/// with no call under way is written exactly as it was before.
+mod mcp_call_fields {
+    use std::sync::Arc;
+
+    use crate::log::AuditLog;
+    use crate::session_log::{
+        McpInjectRefusal, SessionEvent, SessionId, SessionLog, SessionVerifyResult, TrustLevel,
+    };
+    use crate::signing::AuditSigningKey;
+
+    /// Rows as a build before the call fields wrote them on the
+    /// `gateway-mcp` lane, byte for byte.
+    const BEFORE: [&str; 3] = [
+        r#"{"kind":"mcp_credential_injected","server_name":"github","agent_id":"agent-1","credential":"github-token","host":"api.github.com","method":"GET","path":"/user"}"#,
+        r#"{"kind":"mcp_inject_refused","server_name":"github","agent_id":"agent-1","host":"api.github.com","method":"DELETE","path":"/user","reason":"method_not_allowed"}"#,
+        r#"{"kind":"sandbox_egress_verdict","host":"evil.example.com","port":443,"method":"CONNECT","allowed":false,"reason":"not_allowed","mode":"allowlist","escalated":false,"agent_id":"agent-1","mcp_server":"github"}"#,
+    ];
+
+    fn injected(call: Option<(&str, &str)>) -> SessionEvent {
+        SessionEvent::McpCredentialInjected {
+            server_name: "github".into(),
+            agent_id: "agent-1".into(),
+            credential: "github-token".into(),
+            host: "api.github.com".into(),
+            method: "GET".into(),
+            path: "/user".into(),
+            exchanged_for: None,
+            call_id: call.map(|c| c.0.to_string()),
+            session_id: call.map(|c| c.1.to_string()),
+        }
+    }
+
+    /// With no call under way, each of the three rows serializes to
+    /// the bytes a build before the fields wrote.
+    #[test]
+    fn a_row_with_no_call_is_written_as_before_the_fields() {
+        let refused = SessionEvent::McpInjectRefused {
+            server_name: "github".into(),
+            agent_id: "agent-1".into(),
+            host: "api.github.com".into(),
+            method: "DELETE".into(),
+            path: "/user".into(),
+            reason: McpInjectRefusal::MethodNotAllowed,
+            call_id: None,
+            session_id: None,
+        };
+        let verdict = SessionEvent::SandboxEgressVerdict {
+            host: "evil.example.com".into(),
+            port: 443,
+            method: Some("CONNECT".into()),
+            allowed: false,
+            reason: Some(crate::SandboxEgressDenyReason::NotAllowed),
+            mode: crate::SandboxEgressModeLabel::Allowlist,
+            sensitivity_basis: Vec::new(),
+            escalated: false,
+            agent_id: "agent-1".into(),
+            channel: None,
+            adapter_id: None,
+            sender_id: None,
+            mcp_server: Some("github".into()),
+            call_id: None,
+            session_id: None,
+        };
+        let now = [injected(None), refused, verdict].map(|e| serde_json::to_string(&e).unwrap());
+        assert_eq!(now, BEFORE);
+    }
+
+    /// A `gateway-mcp` chain written before the fields existed still
+    /// verifies, its rows read with no call, and a row written after
+    /// carries its call on the same chain, which verifies whole.
+    #[test]
+    fn a_chain_written_before_the_call_fields_still_verifies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let signer = Arc::new(AuditSigningKey::generate());
+        let audit = AuditLog::open_with_signer(&tmp.path().join("audit.db"), signer).unwrap();
+        let log = audit.session_log();
+        let h = log.handle_for(SessionId::new("gateway-mcp"));
+        // The rows as the earlier build stored them: its payload bytes
+        // and the hashes over them.
+        log.with_conn(|conn| {
+            let mut prev = String::new();
+            for (seq, payload) in BEFORE.iter().enumerate() {
+                let leaf = crate::session_log::sha256_hex_for_test(payload.as_bytes());
+                let hash = crate::session_log::chain_hex_for_test(&prev, &leaf);
+                conn.execute(
+                    "INSERT INTO session_events
+                         (session_id, seq, ts, trust, payload, leaf_hash, prev_hash, hash)
+                     VALUES (?1, ?2, ?3, 'system', ?4, ?5, ?6, ?7)",
+                    rusqlite::params![
+                        h.id().as_str(),
+                        seq as i64,
+                        wirken_time::TimestampExt::to_rfc3339(&wirken_time::now()),
+                        payload,
+                        leaf,
+                        prev,
+                        hash
+                    ],
+                )?;
+                prev = hash;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+        assert_eq!(
+            log.verify(&h).unwrap(),
+            SessionVerifyResult::Ok { rows_verified: 3 }
+        );
+
+        log.append(
+            &h,
+            TrustLevel::System,
+            injected(Some(("call-7", "telegram:42"))),
+        )
+        .unwrap();
+        assert!(matches!(
+            log.verify(&h).unwrap(),
+            SessionVerifyResult::Ok { rows_verified } if rows_verified >= 4
+        ));
+        let sig = log.verify_signatures(&h).unwrap();
+        assert!(sig.first_invalid.is_none(), "{:?}", sig.first_invalid);
+
+        let calls: Vec<(Option<String>, Option<String>)> = log
+            .get_range(&h, 0..100)
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| match row.event {
+                SessionEvent::McpCredentialInjected {
+                    call_id,
+                    session_id,
+                    ..
+                }
+                | SessionEvent::McpInjectRefused {
+                    call_id,
+                    session_id,
+                    ..
+                }
+                | SessionEvent::SandboxEgressVerdict {
+                    call_id,
+                    session_id,
+                    ..
+                } => Some((call_id, session_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (None, None),
+                (None, None),
+                (None, None),
+                (Some("call-7".into()), Some("telegram:42".into())),
+            ]
+        );
     }
 }

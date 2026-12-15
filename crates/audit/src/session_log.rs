@@ -2644,6 +2644,16 @@ pub enum SessionEvent {
         /// `credential` itself was set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exchanged_for: Option<String>,
+        /// The id of the tool call the row was written for, as the
+        /// agent's `assistant_tool_calls` and `tool_result` rows carry
+        /// it. Absent for a row written with no call under way, and on
+        /// rows written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        /// The session the call came from: the lane of the agent's own
+        /// `assistant_tool_calls` row. Absent where `call_id` is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// A request a contained server sent to its injected route was
     /// refused, and no credential was set on it. `path` is the path
@@ -2656,6 +2666,16 @@ pub enum SessionEvent {
         method: String,
         path: String,
         reason: McpInjectRefusal,
+        /// The id of the tool call the row was written for, as the
+        /// agent's `assistant_tool_calls` and `tool_result` rows carry
+        /// it. Absent for a row written with no call under way, and on
+        /// rows written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        /// The session the call came from: the lane of the agent's own
+        /// `assistant_tool_calls` row. Absent where `call_id` is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// A client's request arrived on the proxy listener, passed every
     /// check, and is about to be forwarded to `provider`. Written
@@ -3310,6 +3330,17 @@ pub enum SessionEvent {
         /// for `exec`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mcp_server: Option<String>,
+        /// For a contained MCP server's request, the id of the tool call
+        /// under way at that server, as the
+        /// agent's `assistant_tool_calls` and `tool_result` rows carry
+        /// it. Absent for a row written with no call under way, and on
+        /// rows written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        /// The session the call came from: the lane of the agent's own
+        /// `assistant_tool_calls` row. Absent where `call_id` is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// The requests a sandbox's sidecar turned away before asking the
     /// broker, which write no `SandboxEgressVerdict`, counted by reason

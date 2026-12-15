@@ -332,6 +332,8 @@ impl SandboxEgressContext {
             adapter_id: self.attribution.adapter_id.clone(),
             sender_id: self.attribution.sender_id.clone(),
             mcp_server: None,
+            call_id: None,
+            session_id: None,
         };
         audit
             .log

@@ -143,6 +143,8 @@ impl EgressDecider for McpEgressPolicy {
             adapter_id: None,
             sender_id: None,
             mcp_server: Some(self.server.clone()),
+            call_id: None,
+            session_id: None,
         };
         log.append(&handle, TrustLevel::System, event)
             .map(|_| ())
@@ -331,6 +333,8 @@ mod tests {
                 adapter_id: None,
                 sender_id: None,
                 mcp_server: Some("github".into()),
+                call_id: None,
+                session_id: None,
             }]
         );
     }

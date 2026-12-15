@@ -9667,6 +9667,8 @@ mod tests {
                     adapter_id: Some("webchat".into()),
                     sender_id: None,
                     mcp_server: None,
+                    call_id: None,
+                    session_id: None,
                 },
             ),
             (

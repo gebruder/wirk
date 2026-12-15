@@ -723,6 +723,8 @@ impl InjectSource for McpSource {
             method: method.to_string(),
             path: path.to_string(),
             exchanged_for,
+            call_id: None,
+            session_id: None,
         })
     }
 
@@ -740,6 +742,8 @@ impl InjectSource for McpSource {
             method: method.to_string(),
             path: path.to_string(),
             reason,
+            call_id: None,
+            session_id: None,
         })
     }
 }
@@ -1780,6 +1784,7 @@ mod tests {
                         method,
                         path,
                         exchanged_for,
+                        ..
                     } => {
                         assert_eq!(exchanged_for, None);
                         assert_eq!(

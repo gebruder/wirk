@@ -104,7 +104,8 @@ pub fn resolve_poll_interval(config: &SiemConfig) -> Duration {
 ///   started in a container, what it was given, and how it ended.
 /// - `McpCredentialInjected`, `McpInjectRefused`: each request on a
 ///   contained server's injected route, made with the credential or
-///   refused.
+///   refused, with the `call_id` and `session_id` of the tool call
+///   under way at the server when there is one.
 /// - `LeakRefused`: content carrying a stored secret, refused. Names
 ///   the credential, never the value.
 /// - `EgressHookDispatched`, `ToolOutputRedacted`: post-execution
