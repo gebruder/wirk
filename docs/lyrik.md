@@ -106,7 +106,14 @@ scorers into a consensus, and does not send findings to any delivery channel.
   `lyrik.scanner.dispatched` with the binary version and ruleset sha; a run
   that sets `pqc.enabled` also passes the `pqc` class's ruleset and records
   its sha. A
-  missing binary or version mismatch degrades to LLM-only.
+  missing binary, another version, a `semgrep` that fails to start (as 1.95.0
+  does under a Python it cannot import on), or output that does not parse
+  degrades to LLM-only, and the run says so: a line in its output,
+  `semgrep prescreen did not run: <why>; the run goes on without seeds`, and
+  `scanner_unavailable` in `findings.json` with `tool`, `reason`
+  (`binary_not_found`, `version_mismatch`, `invocation_failed` or
+  `parse_failed`) and `why`, which carries the failure's last line with any
+  path replaced by `<path>`.
 - **Tool-call preflight.** Before any target-touching work the runner probes
   the configured model through the same dispatch path, with one tool defined
   and a prompt asking the model to call it. Pass emits

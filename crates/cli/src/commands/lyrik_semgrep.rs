@@ -149,6 +149,9 @@ fn semgrep_env(cmd: &mut Command) -> &mut Command {
 ///
 /// - `semgrep` not on PATH or fails to invoke → `Unavailable
 ///   { reason: "binary_not_found" }`.
+/// - `semgrep --version` starts but fails, as the pinned version does
+///   under a Python it cannot import on → `Unavailable
+///   { reason: "invocation_failed" }`, with the last line it wrote.
 /// - `semgrep --version` reports a string that does not equal
 ///   [`PINNED_SEMGREP_VERSION`] → `Unavailable
 ///   { reason: "version_mismatch" }`.
@@ -168,6 +171,16 @@ pub fn dispatch_semgrep(target: &Path, rulesets: &[PathBuf]) -> DispatchOutcome 
             };
         }
     };
+    if !version_out.status.success() {
+        return DispatchOutcome::Unavailable {
+            reason: "invocation_failed".to_string(),
+            detail: serde_json::json!({
+                "step": "version",
+                "exit_status": version_out.status.code(),
+                "error": last_line(&version_out.stderr),
+            }),
+        };
+    }
     let version = String::from_utf8_lossy(&version_out.stdout)
         .trim()
         .to_string();
@@ -210,6 +223,7 @@ pub fn dispatch_semgrep(target: &Path, rulesets: &[PathBuf]) -> DispatchOutcome 
             detail: serde_json::json!({
                 "exit_status": scan.status.code(),
                 "stderr": String::from_utf8_lossy(&scan.stderr).to_string(),
+                "error": last_line(&scan.stderr),
             }),
         };
     }
@@ -228,6 +242,62 @@ pub fn dispatch_semgrep(target: &Path, rulesets: &[PathBuf]) -> DispatchOutcome 
         version,
         ruleset_sha: ruleset_sha_hex(),
         seeds,
+    }
+}
+
+/// The last line a failed semgrep wrote, at most 200 characters, with
+/// every absolute path in it replaced by `<path>`: it goes in
+/// `findings.json`, which names no path of the host.
+fn last_line(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(c) = chars.next() {
+        let starts_path = c == '/' && prev.is_none_or(|p| !p.is_alphanumeric() && p != '.');
+        if starts_path {
+            while chars
+                .peek()
+                .is_some_and(|n| !n.is_whitespace() && !"'\",;:)]}".contains(*n))
+            {
+                chars.next();
+            }
+            out.push_str("<path>");
+            prev = Some('>');
+            continue;
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    out.chars().take(200).collect()
+}
+
+/// Why the prescreen did not run, in a few words, for the run's output
+/// and `findings.json`.
+pub fn unavailable_words(reason: &str, detail: &serde_json::Value) -> String {
+    let field = |k: &str| detail.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    match reason {
+        "binary_not_found" => format!("semgrep is not on PATH ({})", field("error")),
+        "version_mismatch" => format!(
+            "semgrep on PATH is {:?}, not the pinned {}",
+            field("found"),
+            field("expected")
+        ),
+        "invocation_failed" => {
+            let exit = detail
+                .get("exit_status")
+                .and_then(serde_json::Value::as_i64)
+                .map_or("no exit status".to_string(), |c| format!("exit {c}"));
+            format!("semgrep did not run ({exit}): {}", field("error"))
+        }
+        "parse_failed" => format!("semgrep's output did not parse: {}", field("error")),
+        other => other.to_string(),
     }
 }
 
@@ -606,6 +676,53 @@ mod tests {
         let outcome = dispatch_semgrep(tmp.path(), &[rs]);
         match outcome {
             DispatchOutcome::Unavailable { .. } | DispatchOutcome::Dispatched { .. } => {}
+        }
+    }
+
+    /// The line a failed semgrep leaves for `findings.json` is its last,
+    /// with any absolute path replaced and its length capped.
+    #[test]
+    fn a_failed_semgrep_s_last_line_names_no_path() {
+        let stderr = b"Traceback (most recent call last):\n  File \"/home/someone/venv/x.py\", line 1\nFileNotFoundError: [Errno 2] No such file or directory: '/home/someone/.cache/semgrep'\n\n";
+        assert_eq!(
+            last_line(stderr),
+            "FileNotFoundError: [Errno 2] No such file or directory: '<path>'"
+        );
+        assert_eq!(
+            last_line(b"TypeError: a/b and 1/2 are not paths\n"),
+            "TypeError: a/b and 1/2 are not paths"
+        );
+        assert_eq!(last_line(&[b'x'; 500]).len(), 200);
+        assert_eq!(last_line(b""), "");
+    }
+
+    /// Each reason reads as a few words naming what failed.
+    #[test]
+    fn each_unavailable_reason_reads_as_what_failed() {
+        let cases = [
+            (
+                "invocation_failed",
+                serde_json::json!({"step": "version", "exit_status": 1, "error": "TypeError: x"}),
+                "semgrep did not run (exit 1): TypeError: x",
+            ),
+            (
+                "version_mismatch",
+                serde_json::json!({"expected": "1.95.0", "found": "1.90.0"}),
+                "semgrep on PATH is \"1.90.0\", not the pinned 1.95.0",
+            ),
+            (
+                "binary_not_found",
+                serde_json::json!({"error": "No such file or directory (os error 2)"}),
+                "semgrep is not on PATH (No such file or directory (os error 2))",
+            ),
+            (
+                "parse_failed",
+                serde_json::json!({"error": "expected value"}),
+                "semgrep's output did not parse: expected value",
+            ),
+        ];
+        for (reason, detail, words) in cases {
+            assert_eq!(unavailable_words(reason, &detail), words);
         }
     }
 }

@@ -1891,6 +1891,9 @@ async fn dispatch_via_agent_runtime(
     let scanner_cfg = parse_scanner_config(config).context("parse scanner config")?;
     let brocard_mode = lyrik_brocards::parse_mode(config).context("parse brocard mode")?;
     let mut scanner_ran = false;
+    // Why a prescreen the config asked for did not run, for the run's
+    // output and `findings.json`.
+    let mut scanner_unavailable: Option<serde_json::Value> = None;
     let seeds: Vec<Seed> = if scanner_cfg.semgrep_enabled {
         let mut rulesets =
             vec![write_bundled_ruleset(&run_dir).context("materialise bundled semgrep ruleset")?];
@@ -1938,6 +1941,13 @@ async fn dispatch_via_agent_runtime(
                         "detail": detail,
                     }),
                 )?;
+                let why = lyrik_semgrep::unavailable_words(&reason, &detail);
+                println!("semgrep prescreen did not run: {why}; the run goes on without seeds");
+                scanner_unavailable = Some(serde_json::json!({
+                    "tool": "semgrep",
+                    "reason": reason,
+                    "why": why,
+                }));
                 Vec::new()
             }
         }
@@ -2704,6 +2714,9 @@ async fn dispatch_via_agent_runtime(
         );
     }
     let mut extras = extras.clone();
+    if let Some(unavailable) = scanner_unavailable.take() {
+        extras.insert("scanner_unavailable".into(), unavailable);
+    }
     if !lifetime_sites.is_empty() {
         let mut record = lifetime_review_record(
             &lifetime_batches,

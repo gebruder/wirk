@@ -124,6 +124,12 @@ tagged.
 
 ### Changed
 
+- A Lyrik run that asked for the Semgrep prescreen and could not run it says
+  so in its output and in `findings.json` (`scanner_unavailable`, with the
+  reason and why), where before only the per-run log did. A `semgrep` that
+  starts and fails, as the pinned 1.95.0 does under Python 3.14, is recorded
+  as `invocation_failed` with its last line, not as a version mismatch
+  ([lyrik.md](docs/lyrik.md)).
 - The MCP proxy no longer makes one tool call at a time across the gateway.
   Each server of each agent takes one call at a time, and calls to other
   servers, the same agent's or another's, run beside it, so a slow or hung
