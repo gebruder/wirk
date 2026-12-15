@@ -55,6 +55,11 @@ use super::lyrik_replay::{ReproductionOutcome, ReproductionRecord};
 /// finding's reproduction, variant, test, coverage and fuzz commands.
 pub const FIX_EXEC_COMMANDS: &[&str] = &["mkdir", "git archive", "tar", "cp", "git apply", "diff"];
 
+/// The same, in a run whose copies the runner makes on the host: no
+/// command reads the repository.
+pub const FIX_EXEC_COMMANDS_HOST_COPIES: &[&str] =
+    &["test", "mkdir", "cp", "git apply", "sha256sum"];
+
 /// The staged skills of the fix step, in the order they run.
 pub const FIX_SKILLS: [&str; 3] = ["fix", "fix-attack", "fix-recheck"];
 
@@ -98,6 +103,9 @@ pub struct Confirmed {
     /// by a different command: other deployments, other callers. The
     /// runner runs each as a variant.
     pub others: Vec<ReproductionRecord>,
+    /// The runner builds the copies on the host and commands never see
+    /// `.git`: set for every finding of a run whose sandbox hides it.
+    pub host_copies: bool,
 }
 
 /// The kept findings backed by a reproduction the replay agreed with,
@@ -142,6 +150,7 @@ pub fn confirmed_findings(body: &Value) -> Vec<Confirmed> {
                 finding: f.clone(),
                 reproduction: repro,
                 others,
+                host_copies: false,
             })
         })
         .collect()
@@ -177,6 +186,10 @@ pub fn carried_variants(confirmed: &Confirmed, run_id: &str) -> Vec<arms::Varian
 /// The layout for a finding: its copies carry the harness of every
 /// walk the reproduction or a carried variant names.
 pub fn layout_for(confirmed: &Confirmed, run_id: &str, rel_dir: &str) -> Layout {
+    layout_commands(confirmed, run_id, rel_dir).with_host_copies(confirmed.host_copies)
+}
+
+fn layout_commands(confirmed: &Confirmed, run_id: &str, rel_dir: &str) -> Layout {
     Layout::for_commands(
         run_id,
         rel_dir,
@@ -543,6 +556,11 @@ pub fn combined_groups(members: &[(&Confirmed, &FixOutcome)]) -> Vec<(Vec<usize>
 /// The layout of a combined record: its one patched copy carries the
 /// harness of every walk any member's reproductions name.
 pub fn combined_layout(members: &[CombinedMember], run_id: &str, rel_dir: &str) -> Layout {
+    let host_copies = members.iter().any(|m| m.confirmed.host_copies);
+    combined_commands(members, run_id, rel_dir).with_host_copies(host_copies)
+}
+
+fn combined_commands(members: &[CombinedMember], run_id: &str, rel_dir: &str) -> Layout {
     Layout::for_commands(
         run_id,
         rel_dir,
@@ -1003,6 +1021,7 @@ pub fn confirm_with_supplied(
         finding,
         reproduction,
         others,
+        host_copies: false,
     })
 }
 
@@ -1085,11 +1104,15 @@ pub struct InputChanges {
     pub patches: BTreeSet<String>,
     /// Slugs whose supplied reproduction changed, appeared or went away.
     pub reproductions: BTreeSet<String>,
+    /// Whether the runner's manifest of the revision, which the revert
+    /// check of a host-copies run compares against, changed after the
+    /// runner wrote it.
+    pub manifest: bool,
 }
 
 impl InputChanges {
     pub fn any(&self) -> bool {
-        self.config || !self.patches.is_empty() || !self.reproductions.is_empty()
+        self.config || !self.patches.is_empty() || !self.reproductions.is_empty() || self.manifest
     }
 }
 
@@ -1166,12 +1189,54 @@ impl FixInputs {
             })
             .cloned()
             .collect();
+        // The runner fills in `manifest` itself, from the digest it
+        // took when it wrote the file.
         InputChanges {
             config,
             patches,
             reproductions,
+            manifest: false,
         }
     }
+}
+
+/// Make the copies a host-copies run's commands work in, on the host:
+/// the run's shared baseline and the revision's manifest once, and the
+/// patched copy of `layout`. Each is the revision's tree with every key,
+/// certificate, keystore and secret file left out
+/// ([`super::lyrik_pqc::KEY_AND_SECRET_GLOBS`]), written by the runner
+/// from the object store, so no command needs `.git`. Returns the
+/// manifest's SHA-256, to compare with the file after the fix step.
+pub fn make_host_copies(target: &Path, layout: &Layout, revision: &str) -> Result<String> {
+    let skip = |p: &str| super::lyrik_pqc::is_key_or_secret_path(p);
+    let baseline = target.join(layout.copy("baseline"));
+    let ready = target.join(format!("{}.ready", layout.copy("baseline")));
+    let manifest = target.join(layout.manifest());
+    if !ready.exists() {
+        if baseline.exists() {
+            std::fs::remove_dir_all(&baseline)
+                .with_context(|| format!("remove {}", baseline.display()))?;
+        }
+        std::fs::create_dir_all(&baseline)
+            .with_context(|| format!("create {}", baseline.display()))?;
+        let files = super::lyrik_git::export_revision(target, revision, &baseline, &skip)
+            .map_err(|e| anyhow::anyhow!("write the baseline copy: {e}"))?;
+        let body: String = files
+            .iter()
+            .map(|(path, digest)| format!("{digest}  {path}\n"))
+            .collect();
+        std::fs::write(&manifest, body).with_context(|| format!("write {}", manifest.display()))?;
+        std::fs::write(&ready, b"").with_context(|| format!("write {}", ready.display()))?;
+    }
+    let patched = target.join(layout.copy("patched"));
+    if !patched.exists() {
+        std::fs::create_dir_all(&patched)
+            .with_context(|| format!("create {}", patched.display()))?;
+        super::lyrik_git::export_revision(target, revision, &patched, &skip)
+            .map_err(|e| anyhow::anyhow!("write the patched copy: {e}"))?;
+    }
+    let bytes = std::fs::read(&manifest).with_context(|| format!("read {}", manifest.display()))?;
+    Ok(sha256_hex(&bytes))
 }
 
 /// What [`judge`] reads.
@@ -1247,7 +1312,8 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     // the copies as the reproduction alone needs them.
     let reproduction = arms::reproduction_arm(
         &log,
-        &Layout::for_reproduction(input.run_id, input.rel_dir, command),
+        &Layout::for_reproduction(input.run_id, input.rel_dir, command)
+            .with_host_copies(input.confirmed.host_copies),
         command,
         input.revision,
     );
@@ -1405,6 +1471,14 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     }
     if input.changes.config {
         reasons.push(CONFIG_CHANGED.to_string());
+    }
+    // The revert check of a host-copies run compared the patched copy
+    // with the runner's manifest. Written over, it showed nothing.
+    if input.changes.manifest {
+        const MANIFEST_CHANGED: &str =
+            "the runner's manifest of the revision changed during the fix step";
+        arms_list[0] = arms_list[0].clone().withheld(MANIFEST_CHANGED);
+        reasons.push(MANIFEST_CHANGED.to_string());
     }
     // The patched copy is one directory. If the patch was taken out for
     // the revert check and not put back, what ran there afterwards ran
@@ -2195,7 +2269,7 @@ pub fn plan_commands(
 ) -> Vec<String> {
     let command = confirmed.reproduction.command.trim();
     let (mut out, _) = reproduction_commands(
-        &Layout::for_reproduction(run_id, rel_dir, command),
+        &Layout::for_reproduction(run_id, rel_dir, command).with_host_copies(confirmed.host_copies),
         command,
         revision,
     );
@@ -2239,7 +2313,8 @@ pub fn build_fix_prompt(
     supplied: bool,
     rounds: usize,
 ) -> String {
-    let layout = Layout::for_reproduction(run_id, fix_dir_rel, &confirmed.reproduction.command);
+    let layout = Layout::for_reproduction(run_id, fix_dir_rel, &confirmed.reproduction.command)
+        .with_host_copies(confirmed.host_copies);
     let invariant = confirmed
         .finding
         .get("invariant")
@@ -2926,12 +3001,14 @@ mod tests {
             finding: finding("auth::src/a.rs:10", "every request is checked"),
             reproduction: record("auth::src/a.rs:10", "first_setup.sh"),
             others: vec![record("auth::src/a.rs:10", "first_other_entry.sh")],
+            host_copies: false,
         };
         let b = Confirmed {
             stable_id: "auth::src/b.rs:20".into(),
             finding: finding("auth::src/b.rs:20", "no credential never means access"),
             reproduction: record("auth::src/b.rs:20", "second_setup.sh"),
             others: Vec::new(),
+            host_copies: false,
         };
         (a, b)
     }
@@ -3498,6 +3575,194 @@ mod tests {
                 reason: "no repo".into()
             }
         );
+    }
+
+    /// With host copies no command of a finding's plan reads the
+    /// repository: the extract steps check that the runner's copies are
+    /// there and the revert check reads the runner's manifest.
+    #[test]
+    fn a_host_copies_plan_has_no_command_that_reads_the_repository() {
+        let mut confirmed = confirmed_findings(&body()).remove(0);
+        confirmed.host_copies = true;
+        let plan = plan_commands(&confirmed, RUN, REL, REV, &FunctionalityConfig::default());
+        for c in &plan {
+            assert!(!c.contains("git archive"), "{c}");
+            assert!(!c.contains("git --work-tree"), "{c}");
+            assert!(!c.contains("git diff"), "{c}");
+        }
+        let layout = layout_for(&confirmed, RUN, REL);
+        assert!(plan.contains(&layout.extract_baseline(REV)));
+        assert!(layout.extract_baseline(REV).starts_with("test -e "));
+        let check = layout.check_reverted(REV);
+        assert!(check.contains("sha256sum --quiet --strict -c"), "{check}");
+        assert!(
+            check.ends_with("staging/fix/_shared/revision.sha256"),
+            "{check}"
+        );
+        // Without them, as before.
+        confirmed.host_copies = false;
+        let plain = plan_commands(&confirmed, RUN, REL, REV, &FunctionalityConfig::default());
+        assert!(plain.iter().any(|c| c.contains("git archive")));
+    }
+
+    /// The image the live host-copies case runs in: an official image
+    /// that carries git, which `git apply` needs.
+    #[cfg(unix)]
+    const GIT_IMAGE: &str = "buildpack-deps:bookworm-scm";
+
+    #[cfg(unix)]
+    fn runsc_registered() -> bool {
+        std::process::Command::new("docker")
+            .args(["info", "--format", "{{json .Runtimes}}"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("\"runsc\""))
+    }
+
+    /// The fix step's checks hold with copies the runner made on the
+    /// host, under gVisor with every key masked and `.git` hidden: the
+    /// reproduction shows the defect in the baseline, not in the patched
+    /// copy, and again after the patch is taken out, which the revert
+    /// check confirms against the runner's manifest; the arm passes. The
+    /// revert check fails while the patch is in. No command reads the
+    /// tracked key, from history or from either copy.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_copies_keep_the_fix_checks_working_with_git_hidden() {
+        use wirken_agent::sandbox::{DockerSandbox, SandboxConfig, SandboxMode, detect_image};
+        if !runsc_registered() || !detect_image(GIT_IMAGE).await {
+            assert!(
+                std::env::var("WIRKEN_TEST_REQUIRE_RUNSC").as_deref() != Ok("1"),
+                "runsc or {GIT_IMAGE} is not available on this host"
+            );
+            eprintln!("skipping: runsc or {GIT_IMAGE} is not available on this host");
+            return;
+        }
+        const RUN: &str = "r1";
+        const REL: &str = "staging/fix/f1";
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        std::fs::create_dir_all(target.join("src")).unwrap();
+        std::fs::create_dir_all(target.join("certs")).unwrap();
+        std::fs::write(target.join("src/a.sh"), "mode=BUG\n").unwrap();
+        std::fs::write(target.join("certs/server.key"), "TRACKED-KEY-7\n").unwrap();
+        std::fs::write(target.join(".gitignore"), ".lyrik/\n").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "c"]);
+        let rev = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&target)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let harness = format!(".lyrik/state/runs/{RUN}/staging/sink-walk/harness/h.sh");
+        std::fs::create_dir_all(target.join(&harness).parent().unwrap()).unwrap();
+        std::fs::write(
+            target.join(&harness),
+            "echo \"$LYRIK_REACHED\"\ngrep -q BUG src/a.sh && exit 1\nexit 0\n",
+        )
+        .unwrap();
+        let repro = format!("sh {harness}");
+        let fix_dir = target.join(format!(".lyrik/state/runs/{RUN}/{REL}"));
+        std::fs::create_dir_all(&fix_dir).unwrap();
+        std::fs::write(
+            fix_dir.join("fix.patch"),
+            "--- a/src/a.sh\n+++ b/src/a.sh\n@@ -1 +1 @@\n-mode=BUG\n+mode=OK\n",
+        )
+        .unwrap();
+        let layout = Layout::for_reproduction(RUN, REL, &repro).with_host_copies(true);
+        make_host_copies(&target, &layout, &rev).unwrap();
+        assert!(
+            !target
+                .join(layout.copy("baseline"))
+                .join("certs/server.key")
+                .exists()
+        );
+        assert!(
+            target
+                .join(layout.copy("patched"))
+                .join("src/a.sh")
+                .is_file()
+        );
+
+        let mut config = SandboxConfig {
+            mode: SandboxMode::GVisor,
+            image: GIT_IMAGE.into(),
+            ..Default::default()
+        };
+        super::super::lyrik_pqc::mask_keys(&mut config);
+        let sandbox = DockerSandbox::new(config).unwrap();
+        async fn run(
+            sandbox: &DockerSandbox,
+            target: &Path,
+            observed: &mut Vec<Observed>,
+            command: String,
+        ) -> String {
+            let r = sandbox
+                .exec(&command, target, None)
+                .await
+                .expect("exec runs");
+            let reached = r.sandbox.as_ref().is_some_and(|p| p.reached);
+            observed.push(Observed {
+                seq: observed.len(),
+                command,
+                success: r.success,
+                output: r.output.clone(),
+                ran: true,
+                timed_out: false,
+                reached,
+            });
+            r.output
+        }
+        let mut observed: Vec<Observed> = Vec::new();
+        let (commands, _) = reproduction_commands(&layout, &repro, &rev);
+        for c in commands {
+            run(&sandbox, &target, &mut observed, c).await;
+        }
+        let arm = arms::reproduction_arm(&arms::Log(&observed), &layout, &repro, &rev);
+        assert_eq!(
+            arm.arm.state,
+            ArmState::Pass,
+            "{:#?}\n{observed:#?}",
+            arm.arm
+        );
+        // The patch is in again: the revert check does not pass.
+        let check = layout.check_reverted(&rev);
+        run(&sandbox, &target, &mut observed, check.clone()).await;
+        assert!(
+            !observed.last().unwrap().success,
+            "{check} passed with the patch in"
+        );
+        // Nothing of the key, from history or from a copy.
+        let out = run(
+            &sandbox,
+            &target,
+            &mut observed,
+            format!(
+                "git show {rev}:certs/server.key 2>&1; cat certs/server.key {}/certs/server.key \
+             {}/certs/server.key 2>&1; ls -A .git | wc -l",
+                layout.copy("baseline"),
+                layout.copy("patched")
+            ),
+        )
+        .await;
+        assert!(!out.contains("TRACKED-KEY-7"), "{out}");
     }
 
     /// A `pqc` case: the finding is of the class, and its compat
@@ -4399,6 +4664,7 @@ mod tests {
                     }))
                     .unwrap(),
                     others: Vec::new(),
+                    host_copies: false,
                 };
                 let run_dir = self.root().join(".lyrik/state/runs").join(RUN);
                 save_observed(&self.fix_dir(), &layout, &self.observed).unwrap();

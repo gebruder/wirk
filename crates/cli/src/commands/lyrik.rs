@@ -2060,6 +2060,12 @@ async fn dispatch_via_agent_runtime(
     // has.
     target_profile.walk_tool_rounds =
         Some(super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.walk_tool_rounds());
+    // Commands of a pqc run see no `.git`: none is offered a git command,
+    // and the fix step's copies are the runner's.
+    if pqc_run {
+        target_profile.git = false;
+        target_profile.host_copies = true;
+    }
     target_profile.exec_refusal = exec_refusal;
     // The files the run is scoped to, by name in `scope.include`: each
     // walk's coverage of them is tracked and its gaps sent back to it.
@@ -4007,13 +4013,20 @@ async fn dispatch_fixes(
         wirken_agent::bundled_skills::stage_sign_skill_dir(&dir)
             .with_context(|| format!("sign staged {name} skill at {}", dir.display()))?;
     }
+    for c in &mut confirmed {
+        c.host_copies = sandbox.hide_git;
+    }
     eprintln!(
         "  defender fix step: {} confirmed finding(s). For each finding the commands the \
          runner composes are shown as one plan and approved once; any other command is \
          asked before it runs. The commands: {}, and each finding's reproduction, variant, \
          test, coverage and fuzz commands.",
         confirmed.len(),
-        lyrik_fix::FIX_EXEC_COMMANDS.join(", ")
+        if sandbox.hide_git {
+            lyrik_fix::FIX_EXEC_COMMANDS_HOST_COPIES.join(", ")
+        } else {
+            lyrik_fix::FIX_EXEC_COMMANDS.join(", ")
+        }
     );
     let ctx = FixAgentCtx {
         agent_id: agent_id.clone(),
@@ -4036,6 +4049,34 @@ async fn dispatch_fixes(
     // Each supplied reproduction, run once by the runner in the
     // baseline copy, before any agent of the fix step. Only one that is
     // observed to show the defect there makes its finding confirmed.
+    // A run whose commands see no `.git` has its copies made by the
+    // runner, on the host, with every key and secret file left out.
+    let host_copies = sandbox.hide_git;
+    let mut manifest_sha: Option<String> = None;
+    let mut make_copies =
+        |layout: &lyrik_fix_arms::Layout, revision: &str, audit: &mut AuditLogger| -> Result<()> {
+            match lyrik_fix::make_host_copies(&target, layout, revision) {
+                Ok(sha) => {
+                    if manifest_sha.is_none() {
+                        audit.emit(
+                            "lyrik.fix.host_copies",
+                            serde_json::json!({
+                                "baseline": layout.copy("baseline"),
+                                "manifest": layout.manifest(),
+                                "manifest_sha256": sha,
+                                "left_out": super::lyrik_pqc::KEY_AND_SECRET_GLOBS,
+                            }),
+                        )?;
+                    }
+                    manifest_sha.get_or_insert(sha);
+                }
+                Err(e) => audit.emit(
+                    "lyrik.fix.host_copies_failed",
+                    serde_json::json!({ "dir": layout.dir, "reason": format!("{e:#}") }),
+                )?,
+            }
+            Ok(())
+        };
     let mut supplied_records = Vec::with_capacity(supplied_for.len());
     for stable_id in &supplied_for {
         let slug = lyrik_fix::slug(stable_id);
@@ -4055,7 +4096,11 @@ async fn dispatch_fixes(
         std::fs::write(&dest, &script.bytes)
             .with_context(|| format!("write {}", dest.display()))?;
         let revision = code_revision.clone().unwrap_or_else(|| "HEAD".to_string());
-        let layout = lyrik_fix_arms::Layout::for_reproduction(&run_id, &rel_dir, &command);
+        let layout = lyrik_fix_arms::Layout::for_reproduction(&run_id, &rel_dir, &command)
+            .with_host_copies(host_copies);
+        if host_copies {
+            make_copies(&layout, &revision, audit)?;
+        }
         let baseline = layout.in_copy("baseline", &command);
         let run = match FixRunner::new(&ctx) {
             Ok(mut runner) => {
@@ -4105,6 +4150,10 @@ async fn dispatch_fixes(
         });
     }
     lyrik_fix::record_supplied_reproductions(findings_path, &supplied_records)?;
+    // A finding a supplied reproduction confirmed works the same way.
+    for c in &mut confirmed {
+        c.host_copies = host_copies;
+    }
     if !supplied_records.is_empty() {
         let count = |s: lyrik_fix::SuppliedStatus| {
             supplied_records.iter().filter(|r| r.status == s).count()
@@ -4162,6 +4211,13 @@ async fn dispatch_fixes(
         let revision = code_revision
             .clone()
             .unwrap_or_else(|| c.reproduction.code_revision.clone());
+        if host_copies {
+            make_copies(
+                &lyrik_fix::layout_for(&c, &run_id, &rel_dir),
+                &revision,
+                audit,
+            )?;
+        }
         let sem_handle = sem.clone();
         let ctx_t = ctx.clone();
         let run_id_t = run_id.clone();
@@ -4364,7 +4420,15 @@ async fn dispatch_fixes(
     // The inputs read at run start against what is on disk now. A
     // difference means something wrote there mid-run; the arms that
     // rested on the input are withdrawn.
-    let changes = inputs.changes();
+    let mut changes = inputs.changes();
+    // The manifest the revert check compared against, as the runner
+    // wrote it.
+    if let Some(sha) = &manifest_sha {
+        let path = target.join(lyrik_fix_arms::Layout::new(&run_id, "").manifest());
+        changes.manifest = std::fs::read(&path)
+            .map(|b| lyrik_fix::sha256_hex(&b) != *sha)
+            .unwrap_or(true);
+    }
     if changes.any() {
         audit.emit(
             "lyrik.fix.input_changed",
@@ -4372,6 +4436,7 @@ async fn dispatch_fixes(
                 "config": changes.config,
                 "config_sha256_start": inputs.config_sha256,
                 "supplied_patches": changes.patches,
+                "manifest": changes.manifest,
             }),
         )?;
     }
@@ -4447,6 +4512,12 @@ async fn dispatch_fixes(
             .collect();
         let revision = judged[indexes[0]].2.clone();
         let layout = lyrik_fix::combined_layout(&members, &run_id, &rel_dir);
+        if host_copies && let Err(e) = lyrik_fix::make_host_copies(&target, &layout, &revision) {
+            audit.emit(
+                "lyrik.fix.host_copies_failed",
+                serde_json::json!({ "dir": layout.dir, "reason": format!("{e:#}") }),
+            )?;
+        }
         let variants = lyrik_fix::combined_variants(&members, run_dir, &run_id, &observed);
         let (setup, plan_commands) = lyrik_fix::combined_plan(
             &members,

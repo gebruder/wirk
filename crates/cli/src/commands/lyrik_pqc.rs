@@ -120,9 +120,14 @@ pub fn is_key_or_secret_path(path: &str) -> bool {
 }
 
 /// Mask [`KEY_AND_SECRET_GLOBS`] from every `exec` a run's sandbox
-/// runs: each matching file is covered by an empty read-only file.
+/// runs: each matching file is covered by an empty read-only file, and
+/// every `.git` is hidden.
 pub fn mask_keys(sandbox: &mut wirken_agent::sandbox::SandboxConfig) {
     sandbox.masked_file_names = KEY_AND_SECRET_GLOBS.iter().map(|g| g.to_string()).collect();
+    // A key tracked in the repository is in its history as well: no
+    // command sees `.git`, and the fix step's copies are made by the
+    // runner on the host.
+    sandbox.hide_git = true;
 }
 
 /// What a refused read says.
@@ -594,8 +599,10 @@ pub fn class_section() -> String {
          **Never read keys or secrets.** Do not open, print, copy or move private keys, \
          certificates, keystores, `.env` files or tokens in the target (`*.pem`, `*.key`, \
          `*.p12`, `*.pfx`, `*.jks`, `id_rsa` and the like), with `read_file` or with a \
-         command. `read_file` refuses them in this run. Name such a file by its path \
-         only. A harness that needs a key generates a throwaway one in its own directory.\n\n\
+         command. `read_file` refuses them in this run, and a command run through \
+         `exec` sees each as an empty file and sees no `.git`, so the repository's \
+         history cannot be read by any command. Name such a file by its path only. A \
+         harness that needs a key generates a throwaway one in its own directory.\n\n\
          **The `pqc` object.** Every `pqc` finding carries an object `pqc` with:\n\
          - `algorithm`: the algorithm as the code uses it, for example `RSA-OAEP`, `ECDH`, \
          `X25519`, `ECDSA`, `Ed25519`, `DSA`, `DH`, `BLS12-381`;\n\

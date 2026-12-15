@@ -324,6 +324,123 @@ fn run_git(dir: &Path, args: &[&str], path: Option<&Path>) -> Result<Vec<u8>, St
     Ok(out.stdout)
 }
 
+/// Write `revision`'s tree under `dest`, as `git archive` run in
+/// `target` gives it (the target's subtree, paths relative to it), and
+/// leave out every file `skip` names by its path. Blobs are read raw
+/// from the object store with `cat-file --batch`, so no filter or
+/// attribute the repository configures runs. A submodule is an empty
+/// directory, as in an archive. Returns `(path, sha256)` of every
+/// regular file written, sorted by path.
+pub fn export_revision(
+    target: &Path,
+    revision: &str,
+    dest: &Path,
+    skip: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, String)>, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let listing = run_git(target, &["ls-tree", "-r", "-z", revision], None)?;
+    let mut blobs = Vec::new();
+    for entry in parse_ls_tree(&listing) {
+        let rel = entry.path.to_string_lossy().into_owned();
+        let plain = entry
+            .path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain || rel.contains('\n') || rel.contains('\\') || rel.is_empty() {
+            return Err(format!("{rel:?} cannot be written into a copy"));
+        }
+        match entry.kind.as_str() {
+            "commit" => std::fs::create_dir_all(dest.join(&entry.path))
+                .map_err(|e| format!("create {rel}: {e}"))?,
+            "blob" if skip(&rel) => {}
+            "blob" => blobs.push(entry),
+            other => return Err(format!("unexpected tree entry kind {other}")),
+        }
+    }
+    let mut child = git(target)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("run git cat-file: {e}"))?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let oids: String = blobs.iter().map(|b| format!("{}\n", b.oid)).collect();
+    let writer = std::thread::spawn(move || stdin.write_all(oids.as_bytes()));
+    let mut out = Vec::new();
+    child
+        .stdout
+        .take()
+        .expect("piped")
+        .read_to_end(&mut out)
+        .map_err(|e| format!("read git cat-file: {e}"))?;
+    let status = child.wait().map_err(|e| format!("git cat-file: {e}"))?;
+    writer
+        .join()
+        .map_err(|_| "write to git cat-file".to_string())?
+        .map_err(|e| format!("write to git cat-file: {e}"))?;
+    if !status.success() {
+        return Err(format!("git cat-file --batch exited with {status}"));
+    }
+    let mut manifest = Vec::new();
+    let mut at = 0usize;
+    for entry in &blobs {
+        let header_end = out[at..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or("git cat-file output ended early")?;
+        let header = String::from_utf8_lossy(&out[at..at + header_end]).to_string();
+        let mut parts = header.split(' ');
+        let (oid, kind, size) = (parts.next(), parts.next(), parts.next());
+        if oid != Some(entry.oid.as_str()) || kind != Some("blob") {
+            return Err(format!(
+                "git cat-file answered {header:?} for {}",
+                entry.oid
+            ));
+        }
+        let size: usize = size
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("git cat-file header {header:?}"))?;
+        let start = at + header_end + 1;
+        let bytes = out
+            .get(start..start + size)
+            .ok_or("git cat-file output ended early")?;
+        at = start + size + 1;
+        let path = dest.join(&entry.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let rel = entry.path.to_string_lossy().into_owned();
+        if entry.mode == "120000" {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(bytes), &path)
+                    .map_err(|e| format!("link {rel}: {e}"))?;
+            }
+            #[cfg(not(unix))]
+            std::fs::write(&path, bytes).map_err(|e| format!("write {rel}: {e}"))?;
+            continue;
+        }
+        std::fs::write(&path, bytes).map_err(|e| format!("write {rel}: {e}"))?;
+        #[cfg(unix)]
+        if entry.mode == "100755" {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod {rel}: {e}"))?;
+        }
+        let digest: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        manifest.push((rel, digest));
+    }
+    manifest.sort();
+    Ok(manifest)
+}
+
 fn trimmed(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).trim().to_string()
 }
@@ -637,6 +754,68 @@ pub(crate) mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?}");
+    }
+
+    /// A revision is written as an archive gives it, with the files
+    /// `skip` names left out, the executable bit and links kept, the
+    /// digests of what was written returned, and nothing the repository
+    /// configures run.
+    #[cfg(unix)]
+    #[test]
+    fn export_revision_leaves_out_skipped_files_and_runs_nothing() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        committed_repo(&repo);
+        std::fs::create_dir_all(repo.join("certs")).unwrap();
+        std::fs::write(repo.join("certs/server.key"), "KEY\n").unwrap();
+        std::os::unix::fs::symlink("certs/server.key", repo.join("notes.txt")).unwrap();
+        setup_git(&repo, &["add", "-A"]);
+        setup_git(&repo, &["commit", "-q", "-m", "keys"]);
+        let rev = String::from_utf8(run_git(&repo, &["rev-parse", "HEAD"], None).unwrap())
+            .unwrap()
+            .trim()
+            .to_string();
+        // Changed on disk after the commit: the copy is the revision's.
+        std::fs::write(repo.join("src/a.rs"), "changed\n").unwrap();
+        let marker = tmp.path().join("ran");
+        arm_repo(&repo, &marker);
+        let dest = tmp.path().join("copy");
+        let skip = |p: &str| p.ends_with(".key");
+        let manifest = export_revision(&repo, &rev, &dest, &skip).unwrap();
+        assert!(!marker.exists(), "a configured program ran");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("src/a.rs")).unwrap(),
+            "fn a() {}\n"
+        );
+        assert!(!dest.join("certs/server.key").exists());
+        assert_eq!(
+            std::fs::read_link(dest.join("notes.txt")).unwrap(),
+            Path::new("certs/server.key")
+        );
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(dest.join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0o111
+        );
+        let paths: Vec<&str> = manifest.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["run.sh", "src/a.rs"]);
+        use sha2::{Digest, Sha256};
+        let want: String = Sha256::digest(b"fn a() {}\n")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(manifest[1].1, want);
+        // Run from a subdirectory, the subtree, relative to it.
+        let sub = tmp.path().join("sub");
+        let manifest = export_revision(&repo.join("src"), &rev, &sub, &skip).unwrap();
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].0, "a.rs");
+        assert!(sub.join("a.rs").is_file());
     }
 
     /// A repo with one committed file and a committed executable.

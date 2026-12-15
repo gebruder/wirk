@@ -141,7 +141,7 @@ jobs:
       - name: Pull the images the live tests run in
         run: |
           for image in debian:bookworm-slim curlimages/curl:latest node:22-slim \
-            golang:1.26-alpine python:3.12-slim; do
+            golang:1.26-alpine python:3.12-slim buildpack-deps:bookworm-scm; do
             docker pull "$image"
           done
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -182,6 +182,7 @@ jobs:
           grep -q 'an_internal_network_with_a_host_address_fails_the_check \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'teardown_leaves_no_orphans \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'a_masking_gvisor_exec_cannot_read_keys_or_secrets \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
+          grep -q 'a_gvisor_exec_with_git_hidden_reads_no_history \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/gvisor.log"
       # The whole suite, so each live test runs here with the image, the
       # runtime and the sidecar binary present, or fails the job with
@@ -203,6 +204,8 @@ jobs:
           set -o pipefail
           cargo test -p wirken-cli --bin wirken the_default_sandbox_image_is_reported_without_git_or_cargo \
             -- --nocapture 2>&1 | tee "$RUNNER_TEMP/cli-live.log"
+          cargo test -p wirken-cli --bin wirken host_copies_keep_the_fix_checks_working_with_git_hidden \
+            -- --nocapture 2>&1 | tee -a "$RUNNER_TEMP/cli-live.log"
           cargo test -p wirken-cli --test lyrik_cited_commands --test lyrik_exec_envelope \
             --test lyrik_evidence_states --test lyrik_pqc_reads_no_keys --test run_stops_on_a_signal \
             -- --nocapture 2>&1 | tee -a "$RUNNER_TEMP/cli-live.log"
@@ -213,6 +216,7 @@ jobs:
           grep -q 'a_harness_that_only_parses_the_source_is_static_confirmed \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           grep -q 'sigkill_of_the_gateway_stops_the_proxy_and_removes_its_containers \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           grep -q 'a_pqc_runs_exec_cannot_cat_keys_or_secrets \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
+          grep -q 'host_copies_keep_the_fix_checks_working_with_git_hidden \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           grep -q 'a_run_without_the_class_execs_as_before \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/cli-live.log"
 

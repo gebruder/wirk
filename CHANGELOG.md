@@ -78,7 +78,9 @@ tagged.
   a run refuses `read_file` of key, certificate, keystore and secret files,
   recorded as `skill_permission_denied` on `filesystem.read`, and every
   command it runs through `exec` sees each such file as an empty read-only
-  file; history in `.git` is not masked. Rules, migration
+  file and sees no `.git`; the runner makes the fix step's copies on the
+  host from the object store, with those files left out, and checks a
+  revert against a manifest of the revision. Rules, migration
   guidance and scanner patterns adapted from the MIT-licensed quantum-safe
   skill (Copyright (c) 2026 dr_cintas)
   ([lyrik.md](docs/lyrik.md#the-pqc-class), `lyrik_pqc_semgrep_rules.rs`).

@@ -502,7 +502,12 @@ pub struct TargetProfile {
     /// `fix.test_command` from the target's configuration when set,
     /// else the usual one for the first language that has one.
     pub test_command: Option<String>,
+    /// Whether commands see the target's git repository. A run whose
+    /// sandbox hides `.git` sets it false.
     pub git: bool,
+    /// Whether the fix step's copies are made by the runner on the host,
+    /// so its commands use no `git archive` and no repository.
+    pub host_copies: bool,
     /// What the `exec` sandbox was found to have. Empty until the run
     /// asks it, which it does before the walks are staged.
     pub sandbox: SandboxFacts,
@@ -588,6 +593,7 @@ impl TargetProfile {
                 .or(usual)
                 .map(str::to_string),
             git: has(".git"),
+            host_copies: false,
             languages,
             sandbox: SandboxFacts::default(),
             walk_tool_rounds: None,
@@ -628,10 +634,12 @@ pub fn walk_commands(walk_name: &str, profile: &TargetProfile) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     match walk_name {
         "fix" => {
-            return super::lyrik_fix::FIX_EXEC_COMMANDS
-                .iter()
-                .map(|c| c.to_string())
-                .collect();
+            let words = if profile.host_copies {
+                super::lyrik_fix::FIX_EXEC_COMMANDS_HOST_COPIES
+            } else {
+                super::lyrik_fix::FIX_EXEC_COMMANDS
+            };
+            return words.iter().map(|c| c.to_string()).collect();
         }
         "sink-walk" if profile.git => {
             out.push("git log".into());

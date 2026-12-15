@@ -249,6 +249,11 @@ pub struct Layout {
     /// The walks whose harness directory each copy carries, at the path
     /// it has in the target.
     pub carried: Vec<String>,
+    /// The runner made the copies on the host, with no git in the
+    /// sandbox: the extract steps check they are there, and the revert
+    /// check compares the patched copy with the runner's manifest of the
+    /// revision.
+    host_copies: bool,
 }
 
 impl Layout {
@@ -257,7 +262,20 @@ impl Layout {
             dir: format!(".lyrik/state/runs/{run_id}/{rel_dir}"),
             run_id: run_id.to_string(),
             carried: Vec::new(),
+            host_copies: false,
         }
+    }
+
+    /// The same layout with copies made by the runner on the host.
+    pub fn with_host_copies(mut self, on: bool) -> Self {
+        self.host_copies = on;
+        self
+    }
+
+    /// Where the runner keeps the digests of the revision's files, one
+    /// `sha256sum` line each, relative to the target root.
+    pub fn manifest(&self) -> String {
+        format!("{}/fix/{SHARED_DIR}/revision.sha256", self.staging())
     }
 
     /// The layout for a finding whose reproduction is `command`. A
@@ -326,6 +344,9 @@ impl Layout {
     /// there, so what was built in it stays built.
     pub fn extract_baseline(&self, revision: &str) -> String {
         let b = self.copy("baseline");
+        if self.host_copies {
+            return format!("test -e {b}.ready");
+        }
         format!(
             "[ -e {b}.ready ] || {{ mkdir -p {b} && git archive --format=tar {revision} | tar -x \
              -C {b} && touch {b}.ready; }}"
@@ -343,8 +364,11 @@ impl Layout {
     /// directories in it.
     pub fn extract_patched(&self, revision: &str) -> String {
         let p = self.copy("patched");
-        let mut out =
-            format!("mkdir -p {p} && git archive --format=tar {revision} | tar -x -C {p}");
+        let mut out = if self.host_copies {
+            format!("test -d {p}")
+        } else {
+            format!("mkdir -p {p} && git archive --format=tar {revision} | tar -x -C {p}")
+        };
         for part in self.carry(&p) {
             out.push_str(" && ");
             out.push_str(&part);
@@ -357,6 +381,9 @@ impl Layout {
     /// fix agent having reached its own extract step.
     pub fn ensure_patched(&self, revision: &str) -> String {
         let p = self.copy("patched");
+        if self.host_copies {
+            return format!("test -d {p}");
+        }
         format!(
             "[ -d {p} ] || {{ mkdir -p {p} && git archive --format=tar {revision} | tar -x -C {p}; }}"
         )
@@ -422,6 +449,14 @@ impl Layout {
     /// revision has it. Build output and the carried harness are not
     /// tracked and are not compared.
     pub fn check_reverted(&self, revision: &str) -> String {
+        if self.host_copies {
+            return format!(
+                "cd {} && sha256sum --quiet --strict -c {}{}",
+                self.copy("patched"),
+                self.up(),
+                self.manifest()
+            );
+        }
         format!(
             "git --work-tree={} diff --quiet {revision} --",
             self.copy("patched")

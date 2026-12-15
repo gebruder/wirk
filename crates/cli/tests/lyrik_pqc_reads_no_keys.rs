@@ -9,14 +9,16 @@
 //!
 //!
 //! A command such a run's walk runs through `exec` sees no such file
-//! either: under gVisor, `cat` of a key, an `.env` or a symlink to
-//! either reads nothing, and the target's other files read as before. A
-//! run without the setting reads them all.
+//! either, and no `.git`: under gVisor, `cat` of a key, an `.env` or a
+//! symlink to either reads nothing, `git show HEAD:<the tracked key>`
+//! reads nothing, and the target's other files read as before. A run
+//! without the setting reads them all, the key from history included.
 //!
 //! Driven through the binary with a scripted model: the file-tool cases
 //! as `--bench` runs, the `exec` cases signed off at a pseudo-terminal.
-//! The `exec` cases need Docker with `runsc` registered and the default
-//! sandbox image, and say so when they skip. Unix only: the target
+//! The `exec` cases need Docker with `runsc` registered and
+//! `buildpack-deps:bookworm-scm`, an official image that carries git, and
+//! say so when they skip. Unix only: the target
 //! carries symlinks.
 #![cfg(unix)]
 
@@ -30,6 +32,7 @@ use common::{ScriptedModel, wirken};
 
 const KEY_BYTES: &str = "KEYBYTES-PQC-0001";
 const ENV_BYTES: &str = "KEYBYTES-PQC-0002";
+const GIT_IMAGE: &str = "buildpack-deps:bookworm-scm";
 
 fn call(name: &str, args: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
@@ -71,7 +74,28 @@ fn scene_in(model: &ScriptedModel, pqc: bool, gvisor: bool) -> Scene {
     std::os::unix::fs::symlink(".env", target.join("settings.txt")).unwrap();
     if gvisor {
         std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
+        std::fs::write(
+            data.join("sandbox.json"),
+            serde_json::json!({"mode": "gvisor", "image": GIT_IMAGE}).to_string(),
+        )
+        .unwrap();
+        // The key is in the repository's history too.
+        std::fs::write(target.join(".gitignore"), ".lyrik/\n.env\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"][..],
+            &["commit", "-q", "-m", "c"][..],
+        ] {
+            let st = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&target)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        }
     }
     let walk = data.join("lyrik/walks/crypto-walk");
     std::fs::create_dir_all(&walk).unwrap();
@@ -278,13 +302,14 @@ fn signed_off_run(s: &Scene, run: &str) -> String {
 /// What the walk's one `exec` printed, run signed off under gVisor.
 /// `None` when the host cannot run it.
 fn exec_output(pqc: bool, run_id: &str) -> Option<(Scene, String)> {
-    if !docker_has("debian:bookworm-slim") || !common::runsc_registered() {
-        eprintln!("skipping: Docker, runsc or debian:bookworm-slim is not available on this host");
+    if !docker_has(GIT_IMAGE) || !common::runsc_registered() {
+        eprintln!("skipping: Docker, runsc or {GIT_IMAGE} is not available on this host");
         return None;
     }
     let command = "for f in certs/server.key .env notes.txt settings.txt; do \
                    printf '%s=[%s]\\n' \"$f\" \"$(cat \"$f\" 2>/dev/null)\"; done; \
-                   printf 'src=[%s]\\n' \"$(cat src/tls.go)\"";
+                   printf 'src=[%s]\\n' \"$(cat src/tls.go)\"; \
+                   printf 'history=[%s]\\n' \"$(git show HEAD:certs/server.key 2>/dev/null)\"";
     let model = ScriptedModel::start(vec![
         call("probe_ping", serde_json::json!({"marker": "ok"})),
         call("exec", serde_json::json!({"command": command})),
@@ -313,6 +338,7 @@ fn a_pqc_runs_exec_cannot_cat_keys_or_secrets() {
         "notes.txt=[]",
         "settings.txt=[]",
         "src=[cfg.CurvePreferences = []tls.CurveID{tls.X25519}]",
+        "history=[]",
     ] {
         assert!(out.contains(line), "missing {line} in:\n{out}");
     }
@@ -337,6 +363,7 @@ fn a_run_without_the_class_execs_as_before() {
         format!("notes.txt=[{KEY_BYTES}]"),
         format!(".env=[SECRET={ENV_BYTES}]"),
         format!("settings.txt=[SECRET={ENV_BYTES}]"),
+        format!("history=[{KEY_BYTES}]"),
     ] {
         assert!(out.contains(&line), "missing {line} in:\n{out}");
     }

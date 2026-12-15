@@ -569,7 +569,8 @@ and the run's sign-off approves all of them: no command is asked again.
 - Another walk's staging directory is behind an empty read-only mount: a
   command cannot read or write it.
 - In a run that sets `pqc.enabled`, every key, certificate, keystore and
-  secret file in the target reads empty ([the `pqc` class](#the-pqc-class)).
+  secret file in the target reads empty, and no `.git` is visible
+  ([the `pqc` class](#the-pqc-class)).
 - There is no network.
 
 The walk's file tools are held to the same: `write_file` is refused outside
@@ -1259,7 +1260,9 @@ the apply, the revert and the second apply. If the patch is not applied again
 after the revert check, the arms that ran in the patched copy afterwards are
 `inconclusive`. The fix step takes one finding at a time, so two findings do
 not build in the shared baseline at once. One command string still runs
-unchanged in each copy.
+unchanged in each copy. In a run that sets `pqc.enabled` the runner makes both
+copies itself, on the host, and the revert is checked against a manifest of
+the revision; no command sees `.git` ([the `pqc` class](#the-pqc-class)).
 
 **The same harness in the target and in a copy.** A walk's harness lives
 under the run's staging directory and names its own files by their path from
@@ -1932,14 +1935,36 @@ command made (a copy of the scanned revision under the fix directory) is
 covered from the next command on. A command that cannot be masked (more than
 4,096 matching files, a name that is not UTF-8, a directory that cannot be
 read) is refused, and so is any command under a sandbox mode that runs no
-container; a Lyrik run gives `exec` only under `gvisor` or `kata`. `.git` is
-not walked or masked, since the fix step reads and writes its copies with
-`git`: a key tracked in the repository's history can still be read from the
-object store, for example with `git show HEAD:<path>`. A run without
-`pqc.enabled` mounts the target as before
-(`a_pqc_runs_exec_cannot_cat_keys_or_secrets`,
+container; a Lyrik run gives `exec` only under `gvisor` or `kata`.
+
+No command of a pqc run sees `.git` either: every `.git` directory in the
+target is behind an empty read-only tmpfs and every `.git` file (a submodule's
+or a worktree's link) behind the empty file, so a key tracked in the
+repository cannot be read from its history (`git show HEAD:<path>` reads
+nothing). The git work the fix step did through `exec` is the runner's, on the
+host, in a pqc run. Before the first command of the step it writes the shared
+baseline copy, and before each finding's plan that finding's patched copy,
+from the scanned revision's tree in the object store (`git ls-tree` and
+`git cat-file --batch`, so no filter or hook the repository configures runs),
+with every file on the list left out. It writes `revision.sha256` beside the
+baseline: one `sha256sum` line per regular file of the copy. The commands that
+made a copy become checks that it is there (`test -e
+<baseline>.ready`, `test -d <patched>`), `git apply` runs as before without
+a repository, and the revert check compares the patched copy with the
+manifest, `cd <patched> && sha256sum --quiet --strict -c <manifest>`, where
+it was `git diff --quiet <revision>`. Like the git check it reads tracked
+files only; it reads their content and not their mode. If the manifest
+differs after the step from what the runner wrote, the `reproduction` arm is
+`inconclusive` and so is the verdict, and the run records
+`lyrik.fix.input_changed` with `manifest`. The runner records
+`lyrik.fix.host_copies` with the manifest's digest, or
+`lyrik.fix.host_copies_failed` with the reason. No walk of such a run is
+offered a git command. A run without `pqc.enabled` mounts the target as
+before (`a_pqc_runs_exec_cannot_cat_keys_or_secrets`,
 `a_run_without_the_class_execs_as_before`,
-`a_masking_gvisor_exec_cannot_read_keys_or_secrets`).
+`a_masking_gvisor_exec_cannot_read_keys_or_secrets`,
+`a_gvisor_exec_with_git_hidden_reads_no_history`,
+`host_copies_keep_the_fix_checks_working_with_git_hidden`).
 
 ### The `pqc` object and the ranking
 
