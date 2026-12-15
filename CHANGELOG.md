@@ -27,10 +27,11 @@ tagged.
 ### Added
 
 - A per-walk Lyrik run reproduces each C finding of a memory-safety class
-  itself: the walk stages a driver body and input bytes, the runner builds them
-  against a full ASan and UBSan build of the target where it builds offline, or
-  against the cited function lifted from the source with what it uses, and runs
-  the harness under the exec sandbox, then again in a fresh container. The
+  itself: the walk stages input bytes and the call into the cited function, and
+  the runner builds them against a full ASan and UBSan build of the target where
+  it builds offline, or against the cited function lifted from the source with
+  its callees, each past a limit an aborting stub, and runs the harness under
+  the exec sandbox, then again in a fresh container. The
   finding is `observed` only when a sanitizer report lands in the cited
   function; otherwise it is `reasoned`, with the reason. `findings.json`
   carries `executed_reproduction`

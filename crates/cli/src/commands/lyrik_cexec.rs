@@ -173,17 +173,76 @@ const STD_HEADERS: &[&str] = &[
     "ctype.h",
 ];
 
-/// What a walk stages for one finding: the body of `main`, file-scope C
-/// the body needs, and input bytes as hex, which the body reads with
-/// `lyrik_input(i, &len)`.
+/// What a walk stages for one finding: the call into the cited function,
+/// as the statements of `main` that set up its arguments and make it,
+/// and input bytes as hex, which the call reads with
+/// `lyrik_input(i, &len)`. The runner owns everything else.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Driver {
     pub finding: String,
-    pub body: String,
-    #[serde(default)]
-    pub file_scope: String,
+    pub call: String,
     #[serde(default)]
     pub inputs: Vec<String>,
+}
+
+/// What a driver's call may call besides the cited function: its input,
+/// and the allocator and memory functions that set up arguments.
+const DRIVER_MAY_CALL: &[&str] = &[
+    "lyrik_input",
+    "calloc",
+    "malloc",
+    "realloc",
+    "free",
+    "memset",
+    "memcpy",
+    "memmove",
+    "sizeof",
+    "offsetof",
+    "if",
+    "for",
+    "while",
+    "switch",
+    "return",
+];
+
+/// Whether a driver's call keeps to its part: it calls the cited
+/// function, and no other function but those in [`DRIVER_MAY_CALL`].
+pub fn check_call(call: &str, function: &str) -> Result<(), String> {
+    let masked = mask(call);
+    let b = masked.as_bytes();
+    let mut called = false;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = masked.get(s..i).unwrap_or_default();
+            let mut j = i;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let member = s > 0 && (b[s - 1] == b'.' || (s > 1 && &b[s - 2..s] == b"->"));
+            if b.get(j) == Some(&b'(') && !member {
+                if word == function {
+                    called = true;
+                } else if !DRIVER_MAY_CALL.contains(&word) {
+                    return Err(format!(
+                        "the driver calls `{word}`; it may call only `{function}`, and \
+                         `lyrik_input` and the allocator to set up its arguments"
+                    ));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if called {
+        Ok(())
+    } else {
+        Err(format!("the driver does not call `{function}`"))
+    }
 }
 
 /// The executed reproduction of one finding.
@@ -959,9 +1018,22 @@ pub fn cited_function(target: &Path, file: &str, line: usize) -> Option<(String,
 }
 
 /// The cited function of `file` at `line`, lifted from the target with
-/// what it reaches, in an order a compiler takes. `driver` is the C the
-/// walk's driver adds: the target's names it uses are lifted too.
-pub fn extract(target: &Path, file: &str, line: usize, driver: &str) -> Result<Extraction, String> {
+/// what it reaches, in an order a compiler takes. `call` is the driver's
+/// call into it: the types, macros and fields it names are lifted too,
+/// never a function. The functions the cited function calls are lifted
+/// nearest first, within [`MAX_FUNCTIONS`] and [`MAX_LINES`]; each one
+/// past that is compiled as a stub that prints the marker and aborts.
+pub fn extract(target: &Path, file: &str, line: usize, call: &str) -> Result<Extraction, String> {
+    extract_within(target, file, line, call, (MAX_FUNCTIONS, MAX_LINES))
+}
+
+fn extract_within(
+    target: &Path,
+    file: &str,
+    line: usize,
+    call: &str,
+    (max_functions, max_lines): (usize, usize),
+) -> Result<Extraction, String> {
     let (name, start, end) = cited_function(target, file, line)
         .ok_or_else(|| format!("no function at {file}:{line}"))?;
     let idx = index_target(target);
@@ -971,22 +1043,28 @@ pub fn extract(target: &Path, file: &str, line: usize, driver: &str) -> Result<E
         .and_then(|v| v.iter().copied().find(|&i| idx.items[i].file == file))
         .ok_or_else(|| format!("`{name}` is not indexed in {file}"))?;
     let mut selected: Vec<usize> = vec![root];
+    let mut stubbed: Vec<usize> = Vec::new();
     let mut chosen: HashSet<usize> = HashSet::from([root]);
-    for (w, member, tag) in identifiers(&mask(driver)) {
-        if member || NOT_TARGET.contains(&w.as_str()) {
+    let mut used: HashSet<String> = HashSet::new();
+    for (w, member, tag) in identifiers(&mask(call)) {
+        if member {
+            used.insert(w);
+            continue;
+        }
+        if NOT_TARGET.contains(&w.as_str()) {
             continue;
         }
         for j in idx.lookup(&w, tag, file) {
-            if chosen.insert(j) {
+            if idx.items[j].kind != ItemKind::Function && chosen.insert(j) {
                 selected.push(j);
             }
         }
     }
-    let mut used: HashSet<String> = HashSet::new();
+    let mut lifted = (1usize, idx.items[root].text.lines().count());
     let mut scanned: HashMap<usize, String> = HashMap::new();
     // To a fixpoint: scan what is selected (a struct as pruned to the
-    // fields named so far), select what it names.
-    for _ in 0..16 {
+    // fields named so far, a stub by its header), select what it names.
+    for _ in 0..32 {
         let mut grew = false;
         for &i in &selected {
             let it = &idx.items[i];
@@ -998,18 +1076,23 @@ pub fn extract(target: &Path, file: &str, line: usize, driver: &str) -> Result<E
                 }
             }
         }
+        let stubs: HashSet<usize> = stubbed.iter().copied().collect();
+        let pass: Vec<usize> = selected.iter().chain(&stubbed).copied().collect();
         let mut next = Vec::new();
-        for &i in &selected {
+        for i in pass {
             let it = &idx.items[i];
+            let stub = stubs.contains(&i);
             let text = if it.kind == ItemKind::Type {
                 prune_struct(&it.text, &used)
+            } else if stub {
+                it.header.clone()
             } else {
                 it.text.clone()
             };
             if scanned.get(&i) == Some(&text) {
                 continue;
             }
-            let locals = if it.kind == ItemKind::Function {
+            let locals = if it.kind == ItemKind::Function && !stub {
                 local_names(&mask(&text), &idx)
             } else {
                 HashSet::new()
@@ -1023,28 +1106,24 @@ pub fn extract(target: &Path, file: &str, line: usize, driver: &str) -> Result<E
                     continue;
                 }
                 for j in idx.lookup(&w, tag, file) {
-                    if chosen.insert(j) {
+                    if !chosen.insert(j) {
+                        continue;
+                    }
+                    grew = true;
+                    let lines = idx.items[j].text.lines().count();
+                    if idx.items[j].kind != ItemKind::Function {
                         next.push(j);
-                        grew = true;
+                    } else if lifted.0 < max_functions && lifted.1 + lines <= max_lines {
+                        lifted = (lifted.0 + 1, lifted.1 + lines);
+                        next.push(j);
+                    } else {
+                        stubbed.push(j);
                     }
                 }
             }
             scanned.insert(i, text);
         }
         selected.extend(next);
-        let funcs = selected
-            .iter()
-            .filter(|&&i| idx.items[i].kind == ItemKind::Function)
-            .count();
-        let lines: usize = selected
-            .iter()
-            .map(|&i| idx.items[i].text.lines().count())
-            .sum();
-        if funcs > MAX_FUNCTIONS || lines > MAX_LINES {
-            return Err(format!(
-                "the extraction reaches more than {MAX_FUNCTIONS} functions or {MAX_LINES} lines"
-            ));
-        }
         if !grew {
             break;
         }
@@ -1053,6 +1132,7 @@ pub fn extract(target: &Path, file: &str, line: usize, driver: &str) -> Result<E
         target,
         &idx,
         &selected,
+        &stubbed,
         &used,
         file,
         name,
@@ -1063,10 +1143,12 @@ pub fn extract(target: &Path, file: &str, line: usize, driver: &str) -> Result<E
 /// The composed C of an extraction: standard and system headers, macros,
 /// forward declarations, types in dependency order, globals, prototypes,
 /// then each function under a `#line` marker.
+#[allow(clippy::too_many_arguments)]
 fn compose(
     target: &Path,
     idx: &Index,
     selected: &[usize],
+    stubbed: &[usize],
     used: &HashSet<String>,
     file: &str,
     function: String,
@@ -1207,7 +1289,7 @@ fn compose(
         out.push('\n');
     }
     out.push_str("\n/* prototypes */\n");
-    for i in of(ItemKind::Function) {
+    for i in of(ItemKind::Function).chain(stubbed.iter().copied()) {
         out.push_str(&idx.items[i].header);
         out.push_str(";\n");
     }
@@ -1217,6 +1299,16 @@ fn compose(
         out.push_str(&format!("#line {} \"{}\"\n", it.line, it.file));
         out.push_str(&it.text);
         out.push('\n');
+    }
+    // The target's functions the lift leaves out: reaching one ends the
+    // run with the marker, not a report.
+    out.push_str("\n/* stubs */\n");
+    for &i in stubbed {
+        let it = &idx.items[i];
+        out.push_str(&format!(
+            "{}\n{{\n\tfprintf(stderr, \"{UNEXTRACTED} {}\\n\");\n\tabort();\n}}\n",
+            it.header, it.name
+        ));
     }
     libraries.sort();
     libraries.dedup();
@@ -1279,9 +1371,8 @@ pub fn driver_source(d: &Driver) -> Result<String, String> {
                 .join(", ")
         },
     ));
-    out.push_str(&d.file_scope);
     out.push_str("\nint main(void)\n{\n");
-    out.push_str(&d.body);
+    out.push_str(&d.call);
     out.push_str("\n\treturn 0;\n}\n");
     Ok(out)
 }
@@ -1562,9 +1653,7 @@ fn judge_run(
 ) -> Result<(String, String), String> {
     if let Some(l) = output.lines().find(|l| l.contains(UNEXTRACTED)) {
         let name = l.split_whitespace().nth(1).unwrap_or("a function");
-        return Err(format!(
-            "the path reached `{name}`, which was neither extracted nor built"
-        ));
+        return Err(format!("the run reached `{name}`, which the harness stubs"));
     }
     match parse_report(output) {
         Some(r) if lands_in(&r, function, file, span) => {
@@ -1667,6 +1756,10 @@ pub async fn run(
             out.push(ex.not_reproduced(format!("no function holds {}:{}", case.file, case.line)));
             continue;
         };
+        if let Err(why) = check_call(&driver.call, &function) {
+            out.push(ex.not_reproduced(why));
+            continue;
+        }
         let tail = match driver_source(&driver) {
             Ok(t) => t,
             Err(why) => {
@@ -1713,12 +1806,7 @@ pub async fn run(
             }
         }
         if result.is_none() {
-            match extract(
-                target,
-                &case.file,
-                case.line,
-                &format!("{}\n{}", driver.file_scope, driver.body),
-            ) {
+            match extract(target, &case.file, case.line, &driver.call) {
                 Ok(x) => {
                     let src = format!("{}{tail}", x.source);
                     let _ = std::fs::write(target.join(&dir).join("harness.c"), &src);
@@ -1783,17 +1871,19 @@ pub fn driver_section(walk_name: &str) -> String {
         "- A C finding of a memory-safety class (`{classes}`) is reproduced by the runner, \
          not by you. For each one, also write \
          `.lyrik/state/runs/<run-id>/staging/{walk_name}/{DRIVERS_DIR}/driver-NNN.json` with \
-         `{{\"finding\": \"<stable_id>\", \"body\": \"<C statements>\", \"file_scope\": \
-         \"<C declarations>\", \"inputs\": [\"<hex bytes>\"]}}`. `body` is the body of \
-         `main`: the cited function's caller's steps that bring it to the cited line, as \
-         calls to the target's own functions. `file_scope` holds any helper the body \
-         needs. `inputs` are raw input bytes in hex; `const unsigned char *lyrik_input(int i, \
-         size_t *len)` returns the i-th. The runner builds the target with ASan and UBSan \
-         where it builds offline, and otherwise lifts the cited function and what it uses \
-         from the source; it runs the driver in the exec sandbox, then again in a fresh \
-         container. The finding is reproduced only when a sanitizer report lands in the \
-         cited function or a function it calls; a model, a copy of the function or your \
-         own run does not count.\n",
+         `{{\"finding\": \"<stable_id>\", \"call\": \"<C statements>\", \"inputs\": \
+         [\"<hex bytes>\"]}}`. `inputs` are the raw input bytes in hex; `const unsigned \
+         char *lyrik_input(int i, size_t *len)` returns the i-th. `call` is the body of \
+         `main`: it sets up the cited function's arguments from those bytes, in variables \
+         of the target's own types (zeroed, or filled with `calloc`, `memset` and \
+         `memcpy`), and calls the cited function. It calls no other function of the \
+         target: the runner owns the rest of the harness. It builds the target with ASan \
+         and UBSan where it builds offline, and otherwise lifts the cited function and \
+         what it calls from the source, with each function past its limit an aborting \
+         stub; it runs the harness in the exec sandbox, then again in a fresh container. \
+         The finding is reproduced only when a sanitizer report lands in the cited \
+         function or a function it calls; a model, a copy of the function or your own \
+         run does not count.\n",
         classes = MEMORY_SAFETY_CLASSES.join("`, `")
     )
 }
@@ -1988,14 +2078,12 @@ lyrik-exit=1
     fn a_driver_s_inputs_become_arrays_lyrik_input_reads() {
         let d = Driver {
             finding: "x".into(),
-            body: "size_t n; const unsigned char *p = lyrik_input(0, &n); (void)p;".into(),
-            file_scope: "static int helper(void) { return 1; }".into(),
+            call: "size_t n; const unsigned char *p = lyrik_input(0, &n); (void)p;".into(),
             inputs: vec!["0b 00 64".into(), "".into()],
         };
         let s = driver_source(&d).unwrap();
         assert!(s.contains("lyrik_in_0[] = { 0x0b, 0x00, 0x64 }"), "{s}");
         assert!(s.contains("lyrik_lens[2] = { 3, 0 }"), "{s}");
-        assert!(s.contains("static int helper(void)"));
         assert!(s.contains("int main(void)"));
         let bad = Driver {
             inputs: vec!["zz".into()],
@@ -2204,7 +2292,7 @@ int resize(buffer_st *b, size_t n)
             "merge_handshake_packet",
             span,
         );
-        assert!(r.reason.unwrap().contains("neither extracted nor built"));
+        assert!(r.reason.unwrap().contains("which the harness stubs"));
     }
 
     /// A C memory-safety finding's evidence is the runner's executed
@@ -2293,10 +2381,72 @@ int resize(buffer_st *b, size_t n)
         );
         assert!(text.contains("staging/sink-walk/drivers/driver-NNN.json"));
         assert!(text.contains("lyrik_input(int i"));
+        assert!(text.contains("It calls no other function of the target"));
         assert!(text.contains("a model, a copy of the function or your own run does not count"));
         assert!(
             summary_line(&Executed::new("w", "x", "a.c", 3).not_reproduced("why"))
                 .ends_with("w a.c:3: not reproduced: why")
         );
+    }
+
+    /// A driver calls the cited function, and nothing of the target
+    /// besides: its input and the allocator set up the arguments.
+    #[test]
+    fn a_driver_calls_only_the_cited_function() {
+        let ok = "gnutls_session_st *s = calloc(1, sizeof *s); size_t n;\n\
+                  const unsigned char *p = lyrik_input(0, &n);\n\
+                  memcpy(s->buf, p, n); if (n) merge(s, p, n);";
+        assert_eq!(check_call(ok, "merge"), Ok(()));
+        let setup = "gnutls_session_t s; gnutls_init(&s, 0); merge(s, 0, 0);";
+        assert!(
+            check_call(setup, "merge")
+                .unwrap_err()
+                .contains("calls `gnutls_init`")
+        );
+        assert!(
+            check_call("size_t n; lyrik_input(0, &n);", "merge")
+                .unwrap_err()
+                .contains("does not call `merge`")
+        );
+        // A member that is a function pointer is the target's code too,
+        // but it is a field the call sets, not a call it makes by name.
+        assert_eq!(check_call("s->cb = 0; merge(s);", "merge"), Ok(()));
+    }
+
+    /// Past the lift's limit, a function the cited one calls is compiled
+    /// as an aborting stub with its own signature.
+    #[test]
+    fn past_the_limit_a_callee_is_an_aborting_stub() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("lib")).unwrap();
+        std::fs::write(
+            tmp.path().join("lib/a.c"),
+            "struct big { int n; };\n\
+             static int leaf(struct big *b) { return b->n; }\n\
+             static int mid(struct big *b) { return leaf(b) + 1; }\n\
+             int top(struct big *b)\n{\n\treturn mid(b);\n}\n",
+        )
+        .unwrap();
+        let x = extract_within(
+            tmp.path(),
+            "lib/a.c",
+            6,
+            "struct big b = {0}; top(&b);",
+            (2, 100),
+        )
+        .unwrap();
+        assert_eq!(x.function, "top");
+        assert!(
+            x.source
+                .contains("static int mid(struct big *b) { return leaf(b) + 1; }")
+        );
+        assert!(x.source.contains("static int leaf(struct big *b)\n{\n\tfprintf(stderr, \"LYRIK-UNEXTRACTED leaf\\n\");"), "{}", x.source);
+        assert!(
+            x.source.contains("struct big {\n\tchar lyrik_unused;\n};"),
+            "{}",
+            x.source
+        );
+        let all = extract_within(tmp.path(), "lib/a.c", 6, "", (3, 100)).unwrap();
+        assert!(!all.source.contains(UNEXTRACTED));
     }
 }

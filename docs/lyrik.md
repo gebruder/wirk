@@ -1659,25 +1659,29 @@ For each one the walk stages a driver beside its finding,
 `staging/<walk>/drivers/driver-NNN.json`:
 
 ```json
-{ "finding": "<stable_id>", "body": "<C statements>", "file_scope": "<C declarations>", "inputs": ["<hex>"] }
+{ "finding": "<stable_id>", "call": "<C statements>", "inputs": ["<hex>"] }
 ```
 
-`body` becomes `main`: the caller's steps that bring the cited function to the
-cited line. `inputs` are raw bytes, read in the driver with
-`lyrik_input(i, &len)`. The runner composes the harness, compiles it with
-`-fsanitize=address,undefined` and runs it in the exec sandbox:
+The walk supplies only the input bytes and the call. `inputs` are raw bytes,
+read with `lyrik_input(i, &len)`. `call` becomes `main`: it sets up the cited
+function's arguments in variables of the target's types, from the inputs, with
+nothing but `calloc`, `malloc`, `memset`, `memcpy` and the like, and calls the
+cited function. A call that calls any other function, or not the cited one, is
+not run. The runner owns the rest of the harness: it composes it, compiles it
+with `-fsanitize=address,undefined` and runs it in the exec sandbox:
 
 1. **Full build.** Where the target has a CMake build that configures and
    builds offline in the sandbox, it is built once with ASan and UBSan, and the
    driver is compiled with the cited file's flags and linked against the
    build's static libraries.
 2. **Extraction.** Otherwise the runner lifts the cited function from the
-   source, with the function finder the lifetime review uses: the target's
-   functions it and the driver call, and the types, macros, enum constants and
-   globals they use, read from the target's own files only (at most 80
-   functions and 8,000 lines). Each lifted piece
-   keeps its file and line (`#line`). A function the target does not define and
-   the link cannot find becomes a stub that aborts with `LYRIK-UNEXTRACTED`.
+   source, with the function finder the lifetime review uses, and the
+   functions it calls, nearest first, up to 80 functions and 8,000 lines, with
+   the types, macros, enum constants and globals they and the call use, read
+   from the target's own files only. Each lifted piece keeps its file and line
+   (`#line`). Every function of the target past that limit is compiled with its
+   own signature as a stub that prints `LYRIK-UNEXTRACTED` and aborts, as is a
+   function the link cannot find.
 
 The harness runs twice, the second time in a fresh container. It counts as
 reproduced only when a sanitizer report has the cited function in its stack
