@@ -2076,40 +2076,34 @@ struct Build {
     options: Vec<String>,
 }
 
-/// The function-like macros and inline functions the headers under
-/// `dir` define.
-fn header_api(dir: &Path) -> HashSet<String> {
+/// The API the target's public headers give once preprocessed: the
+/// inline functions in `preprocessed` (the headers as one translation
+/// unit after `cc -E`, so a function a macro such as
+/// `DEFINE_STACK_OF(X)` generates is there), and the function-like
+/// macros in `macros` (its `cc -dM -E`).
+fn header_api(preprocessed: &str, macros: &str) -> HashSet<String> {
     let mut out = HashSet::new();
-    for p in files_named(dir, ".h", 5_000) {
-        let Ok(text) = std::fs::read_to_string(&p) else {
+    for l in macros.lines() {
+        let Some(rest) = l.trim_start().strip_prefix("#define ") else {
             continue;
         };
-        let masked = mask(&text);
-        for l in masked.lines() {
-            let Some(rest) = l.trim_start().strip_prefix('#') else {
-                continue;
-            };
-            let Some(rest) = rest.trim_start().strip_prefix("define") else {
-                continue;
-            };
-            let rest = rest.trim_start();
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !name.is_empty() && rest.get(name.len()..).is_some_and(|r| r.starts_with('(')) {
-                out.insert(name);
-            }
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() && rest.get(name.len()..).is_some_and(|r| r.starts_with('(')) {
+            out.insert(name);
         }
-        let lines: Vec<&str> = masked.lines().collect();
-        for f in functions(&masked) {
-            let head = lines
-                .get(f.start.saturating_sub(1)..f.body)
-                .unwrap_or_default()
-                .join(" ");
-            if head.contains("inline") {
-                out.insert(f.name);
-            }
+    }
+    let masked = mask(preprocessed);
+    let lines: Vec<&str> = masked.lines().collect();
+    for f in functions(&masked) {
+        let head = lines
+            .get(f.start.saturating_sub(1)..f.body)
+            .unwrap_or_default()
+            .join(" ");
+        if head.contains("inline") {
+            out.insert(f.name);
         }
     }
     out
@@ -2135,9 +2129,17 @@ async fn full_build(
          tar --exclude=./.lyrik --exclude=./.git -cf - . | (cd {w}/src && tar xf -)"
     );
     // The functions the static libraries export, for the driver check.
+    // And the public headers, under `include/` in the source and the
+    // build, preprocessed as one unit and as their macros.
     let exports = format!(
         "find {w}/out -name '*.a' -exec nm -g --defined-only {{}} + 2>/dev/null \
-         | awk 'NF == 3 && ($2 == \"T\" || $2 == \"W\") {{ print $3 }}' | sort -u > {w}/exports.txt"
+         | awk 'NF == 3 && ($2 == \"T\" || $2 == \"W\") {{ print $3 }}' | sort -u > {w}/exports.txt; \
+         find {w}/out/include {w}/src/include -name '*.h' 2>/dev/null | sort \
+         | sed 's/.*/#include \"&\"/' > {w}/api.c; \
+         cc -E -P -w -I{w}/out/include -I{w}/src/include -I{w}/out -I{w}/src {w}/api.c \
+         > {w}/api.i 2>/dev/null; \
+         cc -E -dM -w -I{w}/out/include -I{w}/src/include -I{w}/out -I{w}/src {w}/api.c \
+         > {w}/api.macros 2>/dev/null"
     );
     let result = match builder(target) {
         None => Err(
@@ -2182,8 +2184,8 @@ async fn full_build(
                             .lines()
                             .map(str::to_string)
                             .collect();
-                    api.extend(header_api(&root.join("src/include")));
-                    api.extend(header_api(&root.join("out/include")));
+                    let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap_or_default();
+                    api.extend(header_api(&read("api.i"), &read("api.macros")));
                     let options = if o.contains("options-dropped") || kind != Builder::Cmake {
                         Vec::new()
                     } else {
@@ -3640,23 +3642,22 @@ int resize(buffer_st *b, size_t n)
         );
     }
 
-    /// The public headers' function-like macros and inline functions
-    /// are part of the API a driver may call.
+    /// The public headers' function-like macros and inline functions,
+    /// read after the preprocessor so the functions a macro generates
+    /// count, are part of the API a driver may call.
     #[test]
     fn public_headers_give_their_macros_and_inline_functions() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join("openssl")).unwrap();
-        std::fs::write(
-            tmp.path().join("openssl/safestack.h"),
-            "#define sk_X509_new_null() OPENSSL_sk_new_null()\n#define X509_VERSION 3\n\
-             static inline int ossl_check_X509_type(X509 *x)\n{\n\treturn x != 0;\n}\n\
-             int not_inline(void);\n",
-        )
-        .unwrap();
-        let api = header_api(tmp.path());
+        // `DEFINE_STACK_OF(OCSP_RESPONSE)`, after `cc -E`.
+        let preprocessed = "static __attribute__((unused)) inline OPENSSL_STACK *\n\
+             sk_OCSP_RESPONSE_new_null(void)\n{\n\treturn OPENSSL_sk_new_null();\n}\n\
+             int not_inline(void);\nint also_not(void)\n{\n\treturn 0;\n}\n";
+        let macros = "#define sk_X509_new_null() ((STACK_OF(X509) *)OPENSSL_sk_new_null())\n\
+                      #define X509_VERSION 3\n#define __GNUC__ 12\n";
+        let api = header_api(preprocessed, macros);
+        assert!(api.contains("sk_OCSP_RESPONSE_new_null"), "{api:?}");
         assert!(api.contains("sk_X509_new_null"));
-        assert!(api.contains("ossl_check_X509_type"));
         assert!(!api.contains("X509_VERSION"));
+        assert!(!api.contains("also_not"));
         assert!(!api.contains("not_inline"));
     }
 

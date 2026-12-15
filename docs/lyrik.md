@@ -1678,7 +1678,8 @@ The walk supplies the input bytes, read with `lyrik_input(i, &len)`, and
 runner takes. On the full build it may use the target's public API: the
 functions the built static libraries export (`nm`) and the function-like
 macros and inline functions of the target's public headers (`include/`, in the
-source and the build). It may call them in any sequence, to make the arguments
+source and the build), read once the headers are preprocessed together, so a
+function a macro generates, such as one `DEFINE_STACK_OF` writes, counts. It may call them in any sequence, to make the arguments
 from the inputs with the target's own constructors and parsers, to reach the
 cited function, and to make a second call where the defect needs one, such as
 a double free. `callbacks` holds functions at file scope that the call hands to
