@@ -351,6 +351,39 @@ fn functions(masked: &str) -> Vec<Function> {
 /// The function name in a definition header: the identifier before the
 /// header's first `(`.
 fn header_name(header: &str) -> Option<String> {
+    // Attribute groups (`__attribute__((always_inline))`) ahead of the
+    // name are not the parameter list.
+    let mut h = header.to_string();
+    while let Some(at) = h.find("__attribute__") {
+        let rest = h.get(at..).unwrap_or_default();
+        let Some(open) = rest.find('(') else {
+            break;
+        };
+        let mut depth = 0;
+        let mut close = None;
+        for (i, c) in rest.char_indices().skip(open) {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            break;
+        };
+        h = format!(
+            "{}{}",
+            h.get(..at).unwrap_or_default(),
+            " ".repeat(close + 1) + rest.get(close + 1..).unwrap_or_default()
+        );
+    }
+    let header = h.as_str();
     let before = header.get(..header.find('(')?)?;
     let name: String = before
         .trim_end()
@@ -4806,5 +4839,15 @@ static void req_free(struct req *x) { release(x); }
             ]
         );
         assert!(shadowed_headers("a.o: a.c /usr/include/stdio.h", tmp.path()).is_empty());
+    }
+
+    /// An attribute group ahead of a function's name is not its
+    /// parameter list.
+    #[test]
+    fn a_function_with_an_attribute_before_its_name_is_named_by_its_name() {
+        let src = "static inline\n#ifdef __GNUC__\n\t__attribute__((always_inline))\n#endif\n\tint\n\tcheck_val(int val, int line)\n{\n\treturn val;\n}\n";
+        let f = functions(&mask(src));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].name, "check_val");
     }
 }
