@@ -183,6 +183,10 @@ pub struct Driver {
     pub call: String,
     #[serde(default)]
     pub inputs: Vec<String>,
+    /// Functions at file scope the call hands to the target's API as
+    /// callbacks: on the full build only.
+    #[serde(default)]
+    pub callbacks: String,
 }
 
 /// What a driver's call may call besides the cited function: its input,
@@ -205,12 +209,12 @@ const DRIVER_MAY_CALL: &[&str] = &[
     "return",
 ];
 
-/// Whether a driver's call keeps to its part: it calls the cited
-/// function, and no other function but those in [`DRIVER_MAY_CALL`].
-pub fn check_call(call: &str, function: &str) -> Result<(), String> {
-    let masked = mask(call);
+/// The names a piece of C calls: a name followed by `(` that is not a
+/// member.
+fn calls_in(code: &str) -> Vec<String> {
+    let masked = mask(code);
     let b = masked.as_bytes();
-    let mut called = false;
+    let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
         if b[i].is_ascii_alphabetic() || b[i] == b'_' {
@@ -218,30 +222,73 @@ pub fn check_call(call: &str, function: &str) -> Result<(), String> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
-            let word = masked.get(s..i).unwrap_or_default();
             let mut j = i;
             while j < b.len() && b[j].is_ascii_whitespace() {
                 j += 1;
             }
             let member = s > 0 && (b[s - 1] == b'.' || (s > 1 && &b[s - 2..s] == b"->"));
             if b.get(j) == Some(&b'(') && !member {
-                if word == function {
-                    called = true;
-                } else if !DRIVER_MAY_CALL.contains(&word) {
-                    return Err(format!(
-                        "the driver calls `{word}`; it may call only `{function}`, and \
-                         `lyrik_input` and the allocator to set up its arguments"
-                    ));
-                }
+                out.push(masked.get(s..i).unwrap_or_default().to_string());
             }
         } else {
             i += 1;
+        }
+    }
+    out
+}
+
+/// Whether a driver keeps to its part on the extraction: it calls the
+/// cited function, and no other function but those in
+/// [`DRIVER_MAY_CALL`], and defines no callback.
+pub fn check_call(d: &Driver, function: &str) -> Result<(), String> {
+    if !d.callbacks.trim().is_empty() {
+        return Err("the driver defines callbacks, which only the full build takes".into());
+    }
+    let mut called = false;
+    for word in calls_in(&d.call) {
+        if word == function {
+            called = true;
+        } else if !DRIVER_MAY_CALL.contains(&word.as_str()) {
+            return Err(format!(
+                "the driver calls `{word}`; it may call only `{function}`, and \
+                 `lyrik_input` and the allocator to set up its arguments"
+            ));
         }
     }
     if called {
         Ok(())
     } else {
         Err(format!("the driver does not call `{function}`"))
+    }
+}
+
+/// Whether a driver keeps to the full build's public API: every call in
+/// it and in its callbacks is the cited function, a function the built
+/// libraries export or the target's public headers define as a macro or
+/// an inline function, one of its own callbacks, or one of
+/// [`DRIVER_MAY_CALL`]; and it calls the cited function or the API.
+pub fn check_api(d: &Driver, function: &str, api: &HashSet<String>) -> Result<(), String> {
+    let own: HashSet<String> = functions(&mask(&d.callbacks))
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    let mut reaches = false;
+    for word in calls_in(&d.call).into_iter().chain(calls_in(&d.callbacks)) {
+        if word == function || api.contains(&word) {
+            reaches = true;
+        } else if !own.contains(&word) && !DRIVER_MAY_CALL.contains(&word.as_str()) {
+            return Err(format!(
+                "the driver calls `{word}`, which the build does not export and the target's \
+                 public headers do not define"
+            ));
+        }
+    }
+    if reaches {
+        Ok(())
+    } else {
+        Err(format!(
+            "the driver calls neither `{function}` nor the target's API"
+        ))
     }
 }
 
@@ -332,11 +379,14 @@ pub struct Frame {
     pub line: usize,
 }
 
-/// What a sanitizer reported: its kind and the frames of the first stack.
+/// What a sanitizer reported: its kind, the frames of the first stack,
+/// and for a use after free or a double free the stack that freed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub kind: String,
     pub frames: Vec<Frame>,
+    /// The `freed by` stack, when the report has one.
+    pub freed: Vec<Frame>,
     /// UBSan's own `file:line` of the error, when it gave one.
     pub at: Option<(String, usize)>,
 }
@@ -407,37 +457,58 @@ pub fn parse_report(output: &str) -> Option<Report> {
         let words: Vec<&str> = msg.split_whitespace().take(6).collect();
         (format!("ubsan: {}", words.join(" ")), file_line(loc.trim()))
     };
-    let mut frames = Vec::new();
-    let mut in_stack = false;
-    for l in lines.iter().skip(start + 1) {
-        let t = l.trim_start();
-        if t.starts_with('#') {
-            in_stack = true;
-            // "#1 0x55 in merge_handshake_packet lib/buffers.c:1035:4"
-            if let Some(rest) = t.split(" in ").nth(1) {
-                let mut it = rest.split_whitespace();
-                let function = it.next().unwrap_or_default().to_string();
-                if let Some((file, line)) = it.next().and_then(file_line) {
-                    frames.push(Frame {
-                        function,
-                        file,
-                        line,
-                    });
+    // "#1 0x55 in merge_handshake_packet lib/buffers.c:1035:4"
+    let stack = |from: usize| {
+        let mut frames = Vec::new();
+        let mut in_stack = false;
+        for l in lines.iter().skip(from) {
+            let t = l.trim_start();
+            if t.starts_with('#') {
+                in_stack = true;
+                if let Some(rest) = t.split(" in ").nth(1) {
+                    let mut it = rest.split_whitespace();
+                    let function = it.next().unwrap_or_default().to_string();
+                    if let Some((file, line)) = it.next().and_then(file_line) {
+                        frames.push(Frame {
+                            function,
+                            file,
+                            line,
+                        });
+                    }
                 }
+            } else if in_stack {
+                break;
             }
-        } else if in_stack {
-            break;
         }
-    }
-    Some(Report { kind, frames, at })
+        frames
+    };
+    let frames = stack(start + 1);
+    let freed = lines
+        .iter()
+        .skip(start + 1)
+        .position(|l| l.contains("freed by thread"))
+        .map(|k| stack(start + 2 + k))
+        .unwrap_or_default();
+    Some(Report {
+        kind,
+        frames,
+        freed,
+        at,
+    })
 }
 
-/// Whether `report` lands in the cited function: a frame of its stack is
-/// that function, or UBSan's location lies in its span `[start, end]`
-/// of `file`.
+/// Whether `report` lands in the cited function: a frame of its stack,
+/// or of the stack that freed the memory, is that function, or UBSan's
+/// location lies in its span `[start, end]` of `file`. A double free's
+/// second call reports from the code that frees again; the cited first
+/// free is in the `freed by` stack.
 pub fn lands_in(report: &Report, function: &str, file: &str, span: (usize, usize)) -> bool {
     let in_span = |f: &str, l: usize| f.ends_with(file) && span.0 <= l && l <= span.1;
-    report.frames.iter().any(|f| f.function == function)
+    report
+        .frames
+        .iter()
+        .chain(&report.freed)
+        .any(|f| f.function == function)
         || report.at.as_ref().is_some_and(|(f, l)| in_span(f, *l))
 }
 
@@ -1743,6 +1814,7 @@ pub fn driver_source(d: &Driver) -> Result<String, String> {
                 .join(", ")
         },
     ));
+    out.push_str(&d.callbacks);
     out.push_str("\nint main(void)\n{\n");
     out.push_str(&d.call);
     out.push_str("\n\treturn 0;\n}\n");
@@ -1897,6 +1969,48 @@ fn builder(target: &Path) -> Option<Builder> {
 struct Build {
     dir: PathBuf,
     builder: Builder,
+    /// The functions the built libraries export, and the function-like
+    /// macros and inline functions of the target's public headers.
+    api: HashSet<String>,
+}
+
+/// The function-like macros and inline functions the headers under
+/// `dir` define.
+fn header_api(dir: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for p in files_named(dir, ".h", 5_000) {
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let masked = mask(&text);
+        for l in masked.lines() {
+            let Some(rest) = l.trim_start().strip_prefix('#') else {
+                continue;
+            };
+            let Some(rest) = rest.trim_start().strip_prefix("define") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && rest.get(name.len()..).is_some_and(|r| r.starts_with('(')) {
+                out.insert(name);
+            }
+        }
+        let lines: Vec<&str> = masked.lines().collect();
+        for f in functions(&masked) {
+            let head = lines
+                .get(f.start.saturating_sub(1)..f.body)
+                .unwrap_or_default()
+                .join(" ");
+            if head.contains("inline") {
+                out.insert(f.name);
+            }
+        }
+    }
+    out
 }
 
 /// The full build: once per run, the target built with ASan and UBSan
@@ -1917,6 +2031,11 @@ async fn full_build(
         "set -u; mkdir -p {w}/src {w}/out && cd /workspace && \
          tar --exclude=./.lyrik --exclude=./.git -cf - . | (cd {w}/src && tar xf -)"
     );
+    // The functions the static libraries export, for the driver check.
+    let exports = format!(
+        "find {w}/out -name '*.a' -exec nm -g --defined-only {{}} + 2>/dev/null \
+         | awk 'NF == 3 && ($2 == \"T\" || $2 == \"W\") {{ print $3 }}' | sort -u > {w}/exports.txt"
+    );
     let result = match builder(target) {
         None => Err(
             "the target has neither a CMake build nor a Perl Configure to build offline"
@@ -1931,13 +2050,13 @@ async fn full_build(
                      -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
                      -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1' \
                      > configure.log 2>&1 && cmake --build out -j4 > build.log 2>&1; echo built=$?; \
-                     tail -c 300 {w}/configure.log; tail -c 300 {w}/build.log"
+                     {exports}; tail -c 300 {w}/configure.log; tail -c 300 {w}/build.log"
                 ),
                 Builder::Configure => format!(
                     "{copy} && cd {w}/out && \
                      perl ../src/Configure no-shared no-tests no-asm enable-asan enable-ubsan -d \
                      > ../configure.log 2>&1 && make -j8 build_libs > ../build.log 2>&1; echo built=$?; \
-                     tail -c 300 {w}/configure.log; tail -c 300 {w}/build.log"
+                     {exports}; tail -c 300 {w}/configure.log; tail -c 300 {w}/build.log"
                 ),
             };
             // What the build leaves for the harness to compile against.
@@ -1947,9 +2066,19 @@ async fn full_build(
             };
             match exec(sandbox, target, rel, &command).await {
                 Ok(o) if o.contains("built=0") && target.join(&b).join(left).is_file() => {
+                    let root = target.join(&b);
+                    let mut api: HashSet<String> =
+                        std::fs::read_to_string(root.join("exports.txt"))
+                            .unwrap_or_default()
+                            .lines()
+                            .map(str::to_string)
+                            .collect();
+                    api.extend(header_api(&root.join("src/include")));
+                    api.extend(header_api(&root.join("out/include")));
                     Ok(Build {
                         dir: b,
                         builder: kind,
+                        api,
                     })
                 }
                 Ok(o) => Err(format!(
@@ -2147,6 +2276,12 @@ fn judge_run(
                 .iter()
                 .find(|f| f.function == function)
                 .map(|f| format!("{}:{}", f.file, f.line))
+                .or_else(|| {
+                    r.freed
+                        .iter()
+                        .find(|f| f.function == function)
+                        .map(|f| format!("{}:{} (freed there)", f.file, f.line))
+                })
                 .or_else(|| r.at.as_ref().map(|(f, l)| format!("{f}:{l}")))
                 .unwrap_or_default();
             Ok((r.kind, frame))
@@ -2296,10 +2431,6 @@ pub async fn run(
             out.push(ex.not_reproduced(format!("no function holds {}:{}", case.file, case.line)));
             continue;
         };
-        if let Err(why) = check_call(&driver.call, &function) {
-            out.push(ex.not_reproduced(why));
-            continue;
-        }
         let tail = match driver_source(&driver) {
             Ok(t) => t,
             Err(why) => {
@@ -2315,26 +2446,31 @@ pub async fn run(
         // The full build, then the extraction.
         let mut attempt: Option<(&'static str, String, String, String)> = None;
         match full_build(sandbox, target, &rel_dir, &mut build_cache).await {
-            Ok(build) => match compile_flags(sandbox, target, &rel_dir, &build, &case.file).await {
-                Some((flags, libs)) => {
-                    let b = &build.dir;
-                    let src = format!(
-                        "#include \"/workspace/{}/src/{}\"\n{tail}",
-                        b.display(),
-                        case.file
-                    );
-                    let link = format!(
-                        "-Wl,--allow-multiple-definition -Wl,--start-group $(find /workspace/{}/out -name '*.a') \
+            Ok(build) => match check_api(&driver, &function, &build.api) {
+                Err(why) => ex.attempts.push(format!("full build: {why}")),
+                Ok(()) => {
+                    match compile_flags(sandbox, target, &rel_dir, &build, &case.file).await {
+                        Some((flags, libs)) => {
+                            let b = &build.dir;
+                            let src = format!(
+                                "#include \"/workspace/{}/src/{}\"\n{tail}",
+                                b.display(),
+                                case.file
+                            );
+                            let link = format!(
+                                "-Wl,--allow-multiple-definition -Wl,--start-group $(find /workspace/{}/out -name '*.a') \
                          -Wl,--end-group {} -lz -lpthread -ldl -lm",
-                        b.display(),
-                        libs.join(" ")
-                    );
-                    attempt = Some(("full_build", src, flags, link));
+                                b.display(),
+                                libs.join(" ")
+                            );
+                            attempt = Some(("full_build", src, flags, link));
+                        }
+                        None => ex.attempts.push(format!(
+                            "full build: no compile command for {} in the build",
+                            case.file
+                        )),
+                    }
                 }
-                None => ex.attempts.push(format!(
-                    "full build: no compile command for {} in the build",
-                    case.file
-                )),
             },
             Err(why) => ex.attempts.push(format!("full build: {why}")),
         }
@@ -2346,7 +2482,11 @@ pub async fn run(
                 Err(why) => ex.attempts.push(format!("full build: {why}")),
             }
         }
-        if result.is_none() {
+        let call_only = check_call(&driver, &function);
+        if let (None, Err(why)) = (&result, &call_only) {
+            ex.attempts.push(format!("extraction: {why}"));
+        }
+        if result.is_none() && call_only.is_ok() {
             match extract(target, &case.file, case.line, &driver.call) {
                 Ok(x) => {
                     let src = format!("{}{tail}", x.source);
@@ -2420,18 +2560,24 @@ pub fn driver_section(walk_name: &str) -> String {
          not by you. For each one, also write \
          `.lyrik/state/runs/<run-id>/staging/{walk_name}/{DRIVERS_DIR}/driver-NNN.json` with \
          `{{\"finding\": \"<stable_id>\", \"call\": \"<C statements>\", \"inputs\": \
-         [\"<hex bytes>\"]}}`. `inputs` are the raw input bytes in hex; `const unsigned \
-         char *lyrik_input(int i, size_t *len)` returns the i-th. `call` is the body of \
-         `main`: it sets up the cited function's arguments from those bytes, in variables \
-         of the target's own types (zeroed, or filled with `calloc`, `memset` and \
-         `memcpy`), and calls the cited function. It calls no other function of the \
-         target: the runner owns the rest of the harness. It builds the target with ASan \
-         and UBSan where it builds offline, and otherwise lifts the cited function and \
-         what it calls from the source, with each function past its limit an aborting \
-         stub; it runs the harness in the exec sandbox, then again in a fresh container. \
-         The finding is reproduced only when a sanitizer report lands in the cited \
-         function or a function it calls; a model, a copy of the function or your own \
-         run does not count.\n",
+         [\"<hex bytes>\"], \"callbacks\": \"<C functions>\"}}`. `inputs` are the raw input \
+         bytes in hex; `const unsigned char *lyrik_input(int i, size_t *len)` returns the \
+         i-th. `call` is the body of `main`. The runner builds the target with ASan and \
+         UBSan where it builds offline; there `call` may use the target's public API, the \
+         functions its built libraries export and its public headers define, in any \
+         sequence: its constructors and parsers to make the arguments from the inputs, the \
+         call into the cited function or the API call that reaches it, and a second call \
+         where the defect needs one, such as a double free. `callbacks` (optional, full \
+         build only) holds functions at file scope that the call hands to the API, under \
+         the same rule. Where the target does not build, the runner lifts the cited \
+         function and what it calls from the source, each function past its limit an \
+         aborting stub; there `call` may call only the cited function, setting up its \
+         arguments in variables of the target's types with `calloc`, `memset` and \
+         `memcpy`. A call to anything else is refused. The runner runs the harness in the \
+         exec sandbox, then again in a fresh container. The finding is reproduced only \
+         when a sanitizer report of a kind that shows its class lands in the cited \
+         function or a function it calls; a model, a copy of the function or your own run \
+         does not count.\n",
         classes = MEMORY_SAFETY_CLASSES.join("`, `")
     )
 }
@@ -2541,6 +2687,15 @@ pub fn stamp_executed(finding: &mut serde_json::Value, executed: &[Executed]) {
 mod tests {
     use super::*;
 
+    fn driver(call: &str) -> Driver {
+        Driver {
+            finding: "x".into(),
+            call: call.into(),
+            inputs: Vec::new(),
+            callbacks: String::new(),
+        }
+    }
+
     const ASAN: &str = "\
 fragment A
 =================================================================
@@ -2634,6 +2789,7 @@ lyrik-exit=1
             finding: "x".into(),
             call: "size_t n; const unsigned char *p = lyrik_input(0, &n); (void)p;".into(),
             inputs: vec!["0b 00 64".into(), "".into()],
+            callbacks: String::new(),
         };
         let s = driver_source(&d).unwrap();
         assert!(s.contains("lyrik_in_0[] = { 0x0b, 0x00, 0x64 }"), "{s}");
@@ -2958,7 +3114,8 @@ int resize(buffer_st *b, size_t n)
         );
         assert!(text.contains("staging/sink-walk/drivers/driver-NNN.json"));
         assert!(text.contains("lyrik_input(int i"));
-        assert!(text.contains("It calls no other function of the target"));
+        assert!(text.contains("there `call` may call only the cited function"));
+        assert!(text.contains("functions its built libraries export"));
         assert!(text.contains("a model, a copy of the function or your own run does not count"));
         assert!(
             summary_line(&Executed::new("w", "x", "a.c", 3).not_reproduced("why"))
@@ -2973,21 +3130,21 @@ int resize(buffer_st *b, size_t n)
         let ok = "gnutls_session_st *s = calloc(1, sizeof *s); size_t n;\n\
                   const unsigned char *p = lyrik_input(0, &n);\n\
                   memcpy(s->buf, p, n); if (n) merge(s, p, n);";
-        assert_eq!(check_call(ok, "merge"), Ok(()));
+        assert_eq!(check_call(&driver(ok), "merge"), Ok(()));
         let setup = "gnutls_session_t s; gnutls_init(&s, 0); merge(s, 0, 0);";
         assert!(
-            check_call(setup, "merge")
+            check_call(&driver(setup), "merge")
                 .unwrap_err()
                 .contains("calls `gnutls_init`")
         );
         assert!(
-            check_call("size_t n; lyrik_input(0, &n);", "merge")
+            check_call(&driver("size_t n; lyrik_input(0, &n);"), "merge")
                 .unwrap_err()
                 .contains("does not call `merge`")
         );
         // A member that is a function pointer is the target's code too,
         // but it is a field the call sets, not a call it makes by name.
-        assert_eq!(check_call("s->cb = 0; merge(s);", "merge"), Ok(()));
+        assert_eq!(check_call(&driver("s->cb = 0; merge(s);"), "merge"), Ok(()));
     }
 
     /// Past the lift's limit, a function the cited one calls is compiled
@@ -3205,5 +3362,117 @@ int resize(buffer_st *b, size_t n)
                 "crypto/x509/x509_vfy.c:1276".into()
             ))
         );
+    }
+
+    /// On the full build a driver may call what the built libraries
+    /// export and the public headers define, and hand the API its own
+    /// callbacks; nothing else.
+    #[test]
+    fn on_the_full_build_a_driver_calls_only_the_public_api() {
+        let api: HashSet<String> = [
+            "d2i_X509",
+            "X509_free",
+            "sk_X509_new_null",
+            "curl_multi_setopt",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let d = driver(
+            "size_t n; const unsigned char *p = lyrik_input(0, &n);\n\
+             X509 *x = d2i_X509(NULL, &p, n); X509_free(x); X509_free(x);",
+        );
+        assert_eq!(check_api(&d, "check_cert_crl", &api), Ok(()));
+        // The extraction stays call-only.
+        assert!(
+            check_call(&d, "check_cert_crl")
+                .unwrap_err()
+                .contains("calls `d2i_X509`")
+        );
+        let bad = driver("X509 *x = X509_new_internal(); check_cert_crl(x);");
+        assert!(
+            check_api(&bad, "check_cert_crl", &api)
+                .unwrap_err()
+                .contains("`X509_new_internal`, which the build does not export")
+        );
+        let mut cb = driver("CURLM *m = 0; curl_multi_setopt(m, 1, sock_cb);");
+        cb.callbacks = "static int sock_cb(void *e, int s)\n{\n\tcurl_multi_setopt(0, 2, 0);\n\treturn 0;\n}\n".into();
+        assert_eq!(check_api(&cb, "mev_sh_entry_update", &api), Ok(()));
+        assert!(
+            check_call(&cb, "mev_sh_entry_update")
+                .unwrap_err()
+                .contains("callbacks")
+        );
+        cb.callbacks =
+            "static int sock_cb(void *e, int s)\n{\n\tsystem(\"x\");\n\treturn 0;\n}\n".into();
+        assert!(
+            check_api(&cb, "mev_sh_entry_update", &api)
+                .unwrap_err()
+                .contains("`system`")
+        );
+        assert!(
+            check_api(&driver("size_t n; lyrik_input(0, &n);"), "f", &api)
+                .unwrap_err()
+                .contains("calls neither")
+        );
+        assert!(driver_source(&cb).unwrap().contains("static int sock_cb"));
+    }
+
+    /// A double free's second call reports from where it frees again;
+    /// the cited function's first free is in the `freed by` stack, and
+    /// that lands too.
+    #[test]
+    fn a_double_free_lands_in_the_function_that_freed_first() {
+        let df = "==9==ERROR: AddressSanitizer: attempting double-free on 0x6020 in thread T0:\n\
+                  \x20   #0 0x1 in free asan_malloc_linux.cpp:52\n\
+                  \x20   #1 0x2 in gsasl_finish xfinish.c:30\n\
+                  \x20   #2 0x3 in Curl_auth_gsasl_cleanup lib/vauth/gsasl.c:124\n\
+                  \x20   #3 0x4 in main lyrik-driver.c:9\n\n\
+                  0x6020 is located 0 bytes inside of 16-byte region\n\
+                  freed by thread T0 here:\n\
+                  \x20   #0 0x1 in free asan_malloc_linux.cpp:52\n\
+                  \x20   #1 0x5 in gsasl_finish xfinish.c:30\n\
+                  \x20   #2 0x6 in Curl_auth_gsasl_start lib/vauth/gsasl.c:58\n\
+                  \x20   #3 0x7 in main lyrik-driver.c:8\n\n\
+                  previously allocated by thread T0 here:\n\
+                  \x20   #0 0x1 in malloc asan_malloc_linux.cpp:69\n";
+        let r = parse_report(df).unwrap();
+        assert_eq!(r.kind, "double-free");
+        assert_eq!(r.frames.len(), 4);
+        assert_eq!(r.freed.len(), 4);
+        assert!(lands_in(
+            &r,
+            "Curl_auth_gsasl_start",
+            "lib/vauth/gsasl.c",
+            (40, 70)
+        ));
+        assert!(!lands_in(&r, "malloc_only", "lib/vauth/gsasl.c", (1, 2)));
+        assert_eq!(
+            judge_run(df, "Curl_auth_gsasl_start", "lib/vauth/gsasl.c", (40, 70)),
+            Ok((
+                "double-free".into(),
+                "lib/vauth/gsasl.c:58 (freed there)".into()
+            ))
+        );
+    }
+
+    /// The public headers' function-like macros and inline functions
+    /// are part of the API a driver may call.
+    #[test]
+    fn public_headers_give_their_macros_and_inline_functions() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("openssl")).unwrap();
+        std::fs::write(
+            tmp.path().join("openssl/safestack.h"),
+            "#define sk_X509_new_null() OPENSSL_sk_new_null()\n#define X509_VERSION 3\n\
+             static inline int ossl_check_X509_type(X509 *x)\n{\n\treturn x != 0;\n}\n\
+             int not_inline(void);\n",
+        )
+        .unwrap();
+        let api = header_api(tmp.path());
+        assert!(api.contains("sk_X509_new_null"));
+        assert!(api.contains("ossl_check_X509_type"));
+        assert!(!api.contains("X509_VERSION"));
+        assert!(!api.contains("not_inline"));
     }
 }

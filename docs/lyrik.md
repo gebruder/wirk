@@ -1659,16 +1659,24 @@ For each one the walk stages a driver beside its finding,
 `staging/<walk>/drivers/driver-NNN.json`:
 
 ```json
-{ "finding": "<stable_id>", "call": "<C statements>", "inputs": ["<hex>"] }
+{ "finding": "<stable_id>", "call": "<C statements>", "inputs": ["<hex>"], "callbacks": "<C functions>" }
 ```
 
-The walk supplies only the input bytes and the call. `inputs` are raw bytes,
-read with `lyrik_input(i, &len)`. `call` becomes `main`: it sets up the cited
-function's arguments in variables of the target's types, from the inputs, with
-nothing but `calloc`, `malloc`, `memset`, `memcpy` and the like, and calls the
-cited function. A call that calls any other function, or not the cited one, is
-not run. The runner owns the rest of the harness: it composes it, compiles it
-with `-fsanitize=address,undefined` and runs it in the exec sandbox:
+The walk supplies the input bytes, read with `lyrik_input(i, &len)`, and
+`call`, which becomes `main`. What `call` may call depends on the path the
+runner takes. On the full build it may use the target's public API: the
+functions the built static libraries export (`nm`) and the function-like
+macros and inline functions of the target's public headers (`include/`, in the
+source and the build). It may call them in any sequence, to make the arguments
+from the inputs with the target's own constructors and parsers, to reach the
+cited function, and to make a second call where the defect needs one, such as
+a double free. `callbacks` holds functions at file scope that the call hands to
+the API, under the same rule. On the extraction `call` may call only the cited
+function, setting up its arguments in variables of the target's types with
+`calloc`, `malloc`, `memset`, `memcpy` and the like, and defines no callback. A
+call to anything else is refused on that path, with the reason. The runner
+owns the rest of the harness: it composes it, compiles it with
+`-fsanitize=address,undefined` and runs it in the exec sandbox:
 
 1. **Full build.** Where the target has a CMake build, or a top-level Perl
    `Configure` that writes a Makefile, and it configures and builds offline in
@@ -1693,7 +1701,8 @@ with `-fsanitize=address,undefined` and runs it in the exec sandbox:
 
 The harness runs twice, the second time in a fresh container. It counts as
 reproduced only when a sanitizer report has the cited function in its stack
-(the cited function, or a function it calls), the report's kind shows a defect
+(the cited function, or a function it calls), or, for a use after free or a
+double free, in the stack that freed the memory, the report's kind shows a defect
 of the finding's class, and the replay shows the same kind at the same place.
 An out-of-bounds access shows an overflow or out-of-bounds class, a
 use-after-free or double free shows a use-after-free, dangling-reference or
