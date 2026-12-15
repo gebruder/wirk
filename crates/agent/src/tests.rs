@@ -19480,6 +19480,56 @@ mod leak_detection {
         assert!(!json.contains(SECRET), "the secret is on the chain: {json}");
     }
 
+    /// A read the harness's `ReadRefusal` names is refused before the
+    /// file is opened: the tool result says so, a
+    /// `SkillPermissionDenied` row on `filesystem.read` names the path,
+    /// nothing on the chain carries the file's bytes, and a read of
+    /// another file in the same turn goes through.
+    #[tokio::test]
+    async fn a_read_the_harness_refuses_is_recorded_and_never_opened() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("server.key"), "KEYBYTES-0001\n").unwrap();
+        std::fs::write(tmp.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let (base_url, server, _requests) = stub(vec![
+            tool_call("c1", "read_file", serde_json::json!({"path": "server.key"})),
+            tool_call("c2", "read_file", serde_json::json!({"path": "main.rs"})),
+            text("Done."),
+        ])
+        .await;
+        let (mut agent, log) = agent(&tmp, &base_url);
+        agent.set_read_refusal(crate::file_scope::ReadRefusal::new(
+            "this run does not read keys",
+            Arc::new(|p: &std::path::Path| p.extension().is_some_and(|e| e == "key")),
+        ));
+        agent
+            .process_message("read both", "m1".into())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let events = events(&log, "leaky");
+        let json = serde_json::to_string(&events).unwrap();
+        assert!(!json.contains("KEYBYTES-0001"), "the key is on the chain");
+        assert!(
+            events.iter().any(|e| matches!(e,
+                SessionEvent::SkillPermissionDenied { axis, requested, .. }
+                    if axis == "filesystem.read" && requested.ends_with("server.key"))),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e,
+                SessionEvent::ToolResult { tool_name, output, success: false, .. }
+                    if tool_name == "read_file"
+                        && output.contains("is refused: this run does not read keys"))),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e,
+                SessionEvent::ToolResult { tool_name, output, success: true, .. }
+                    if tool_name == "read_file" && output.contains("fn main()"))),
+            "{events:?}"
+        );
+    }
+
     /// A tool's output that carries a stored secret is replaced by the
     /// refusal before it enters the conversation: the model's next
     /// request, the tool result row and every other row carry the

@@ -338,6 +338,8 @@ pub struct Agent {
     /// The harness's limit on the file tools, inside what the skills
     /// allow. `None` unless the harness sets one.
     file_scope: Option<crate::file_scope::FileScope>,
+    /// Files `read_file` refuses by what they are, set by the harness.
+    read_refusal: Option<crate::file_scope::ReadRefusal>,
     /// The step of a run this agent's model calls are made for, written
     /// on their `LlmRequest` and `LlmResponse` rows. `None` unless the
     /// harness names one.
@@ -903,6 +905,7 @@ impl Agent {
             plan_child: None,
             plan_child_cost: plan_child::PlanChildCost::default(),
             file_scope: None,
+            read_refusal: None,
             current_inbound: InboundContext::default(),
             session_log,
             session_handle,
@@ -1029,6 +1032,7 @@ impl Agent {
             plan_child: None,
             plan_child_cost: plan_child::PlanChildCost::default(),
             file_scope: None,
+            read_refusal: None,
             current_inbound: InboundContext::default(),
             session_log,
             session_handle,
@@ -1314,6 +1318,19 @@ impl Agent {
     /// Limit the file tools to `scope`, inside what the skills allow.
     pub fn set_file_scope(&mut self, scope: crate::file_scope::FileScope) {
         self.file_scope = Some(scope);
+    }
+
+    /// Refuse `read_file` of any file `refusal` names, whatever the
+    /// skills and the file scope allow. The refusal is recorded like a
+    /// scope refusal, as `SkillPermissionDenied` on `filesystem.read`.
+    pub fn set_read_refusal(&mut self, refusal: crate::file_scope::ReadRefusal) {
+        self.read_refusal = Some(refusal);
+    }
+
+    /// Whether the harness's [`crate::file_scope::ReadRefusal`] refuses
+    /// this call.
+    fn read_refused(&self, name: &str, path: &Path) -> bool {
+        name == "read_file" && self.read_refusal.as_ref().is_some_and(|r| r.refuses(path))
     }
 
     /// `decision` with the harness's [`crate::file_scope::FileScope`]
@@ -2136,7 +2153,7 @@ impl Agent {
                 FsAxis::Write => self.effective_permissions.gate_write_path(&path),
             };
             let decision = self.within_file_scope(&axis, &path, decision);
-            if !matches!(decision, GateDecision::Allow) {
+            if !matches!(decision, GateDecision::Allow) || self.read_refused(name, &path) {
                 return true;
             }
         }
@@ -4822,6 +4839,32 @@ impl Agent {
         // the permission profile is the inner allowlist. `Legacy`
         // short-circuits.
         if let Some((axis, requested)) = self.fs_axis_for_call(name, arguments) {
+            if self.read_refused(name, &requested) {
+                self.log_event(
+                    TrustLevel::System,
+                    SessionEvent::SkillPermissionDenied {
+                        axis: "filesystem.read".to_string(),
+                        requested: requested.display().to_string(),
+                        agent_id: self.audited_agent_id(),
+                        trigger: self.current_trigger.clone(),
+                        denied_reason: SkillDeniedReason::Profile,
+                        method: None,
+                        host: None,
+                    },
+                )?;
+                return Ok(crate::tool::ToolResult {
+                    output: format!(
+                        "read on path '{}' is refused: {}",
+                        requested.display(),
+                        self.read_refusal
+                            .as_ref()
+                            .map(|r| r.reason())
+                            .unwrap_or_default()
+                    ),
+                    success: false,
+                    sandbox: None,
+                });
+            }
             let decision = match axis {
                 FsAxis::Read => self.effective_permissions.gate_read_path(&requested),
                 FsAxis::Write => self.effective_permissions.gate_write_path(&requested),

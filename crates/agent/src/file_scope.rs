@@ -64,6 +64,46 @@ impl FileScope {
     }
 }
 
+/// Files an agent's `read_file` refuses whatever its skills and its
+/// [`FileScope`] allow, by what the file is rather than where it is: a
+/// run that must not read keys or secrets in its target sets one. The
+/// requested path and the file it resolves to through symlinks are
+/// both tested, so a link with an innocent name does not open a key.
+#[derive(Clone)]
+pub struct ReadRefusal {
+    reason: String,
+    refuses: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for ReadRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadRefusal")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadRefusal {
+    /// `reason` is what the refused call's result says.
+    pub fn new(
+        reason: impl Into<String>,
+        refuses: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            reason: reason.into(),
+            refuses,
+        }
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    pub fn refuses(&self, path: &Path) -> bool {
+        (self.refuses)(path) || (self.refuses)(&resolve(path))
+    }
+}
+
 /// `path` as the file it names: `.` and `..` folded, and the longest
 /// part of it that exists resolved through symlinks.
 pub fn resolve(path: &Path) -> PathBuf {
@@ -141,6 +181,24 @@ mod tests {
         assert!(!s.allows_read(&root.join("staging/other/findings")));
         assert!(!s.allows_read(&root.join("staging/other/harness/h.sh")));
         assert!(!s.allows_read(&root.join("staging/own/../other/harness/h.sh")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_refusal_follows_a_link_to_the_file_it_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join("server.key"), "k").unwrap();
+        std::os::unix::fs::symlink(root.join("server.key"), root.join("notes.txt")).unwrap();
+        std::fs::write(root.join("main.rs"), "m").unwrap();
+        let r = ReadRefusal::new(
+            "keys are not read",
+            Arc::new(|p: &Path| p.extension().is_some_and(|e| e == "key")),
+        );
+        assert!(r.refuses(&root.join("server.key")));
+        assert!(r.refuses(&root.join("notes.txt")));
+        assert!(!r.refuses(&root.join("main.rs")));
+        assert_eq!(r.reason(), "keys are not read");
     }
 
     #[cfg(unix)]
