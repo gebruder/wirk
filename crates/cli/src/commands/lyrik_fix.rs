@@ -2430,7 +2430,10 @@ fn poc_contract() -> String {
          defect shows and zero when it does not. A run that printed the first and not the \
          second was ended by the code it attacked, an exception, an exit or a refusal: with \
          the patch in that is the patch refusing the attack, so do not catch it to report \
-         something else. Both lines go to stdout; stderr is not read. A harness that could \
+         something else. A program a harness compiles is built and run in the harness's \
+         own directory, its `variants/<id>/` or one it makes beside it, never under \
+         `/tmp`: the sandbox's `/tmp` does not run programs. Both lines go to stdout; \
+         stderr is not read. A harness that could \
          not build or set up the attack exits non-zero without printing the first. The same \
          command string runs unchanged in each copy, from the copy's root, so it must not \
          name a copy (`baseline`, `patched`, `reverted`) and must not look at which copy it \

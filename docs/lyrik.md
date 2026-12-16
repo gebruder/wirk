@@ -1273,7 +1273,9 @@ and `lyrik.fix.verdict` rows carry the config and patch digests. A link under
 `LYRIK_REACHED` environment variable on a line of its own on stdout when it
 arrives at the attack, immediately before it calls the code under test with
 the attack input (`echo "$LYRIK_REACHED"`, or
-`print(os.environ["LYRIK_REACHED"], flush=True)`). Once that call returns it
+`print(os.environ["LYRIK_REACHED"], flush=True)`). A program it compiles is
+built and run in its own directory, never under `/tmp`, which the exec
+sandbox mounts without the right to run programs. Once that call returns it
 prints the value of `LYRIK_ASSERTED` the same way, immediately before it exits
 with its assertion's verdict: non-zero when the defect shows and zero when it
 does not. Stderr is not read for either line. Every `exec` is given a fresh

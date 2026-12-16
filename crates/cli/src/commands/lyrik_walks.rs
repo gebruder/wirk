@@ -1173,8 +1173,9 @@ fn reproduction_section(walk_name: &str) -> String {
          value and not the second was ended by the code it attacked (an exception, an exit, \
          a refusal): a fix that refuses the attack is read that way, so the harness does \
          not catch it. It runs from the project root and keeps every file of its own (inputs, \
-         markers, scratch output) under this walk's `harness/` directory, named by its \
-         path from the project root, or in a temporary directory it makes. A defender-mode \
+         markers, scratch output, a program it compiles) under this walk's `harness/` \
+         directory, named by its path from the project root, and builds and runs any \
+         program there: the exec sandbox's `/tmp` does not run programs. A defender-mode \
          fix runs the same command in copies of the project that carry this walk's \
          `harness/` directory at the same path and nothing else of the run's state, so a \
          harness that reads or writes elsewhere under `.lyrik/` behaves differently \
