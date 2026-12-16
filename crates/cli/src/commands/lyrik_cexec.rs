@@ -1984,6 +1984,7 @@ async fn exec(
         workspace_scope: Some(wirken_agent::sandbox::WorkspaceScope {
             writable: vec![writable.to_path_buf()],
             masked: Vec::new(),
+            rebound: Vec::new(),
         }),
         ..sandbox.clone()
     };

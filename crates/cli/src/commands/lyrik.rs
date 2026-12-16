@@ -165,6 +165,7 @@ async fn preprocess_for_lifetime(
         workspace_scope: Some(wirken_agent::sandbox::WorkspaceScope {
             writable: vec![rel.clone()],
             masked: Vec::new(),
+            rebound: Vec::new(),
         }),
         ..sandbox.clone()
     };
@@ -409,6 +410,7 @@ fn envelope_for(target: &Path, run_id: &str, walks: &[String], walk: &str, own: 
         mounts: wirken_agent::sandbox::WorkspaceScope {
             writable: vec![writable],
             masked,
+            rebound: Vec::new(),
         },
         files,
     }
@@ -4922,7 +4924,30 @@ async fn dispatch_replays(
         let replays_dir = run_dir.join("staging").join(&walk).join("replays");
         std::fs::create_dir_all(&replays_dir)
             .with_context(|| format!("create {}", replays_dir.display()))?;
-        let envelope = envelope_for(&target, &run_id, walks, &walk, "replays");
+        let mut envelope = envelope_for(&target, &run_id, walks, &walk, "replays");
+        // The walk's harness directory, copied under `replays/` and
+        // found at its own path: the harness builds there, and the
+        // staged original is left as evidence.
+        let walk_staging = run_dir.join("staging").join(&walk);
+        match lyrik_replay::copy_harness(&walk_staging, &file) {
+            Ok(Some(copy)) => {
+                let rel = PathBuf::from(format!(".lyrik/state/runs/{run_id}/staging")).join(&walk);
+                envelope
+                    .mounts
+                    .rebound
+                    .push(wirken_agent::sandbox::Rebound {
+                        at: rel.join(lyrik_replay::HARNESS_DIR),
+                        from: rel.join("replays").join(copy),
+                    });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                audit.emit(
+                    "lyrik.replay.harness_copy_failed",
+                    serde_json::json!({ "walk": walk, "file": file, "error": e.to_string() }),
+                )?;
+            }
+        }
         let mut sandbox_t = sandbox.clone();
         sandbox_t.workspace_scope = Some(envelope.mounts);
         let file_scope_t = envelope.files;

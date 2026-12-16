@@ -248,15 +248,26 @@ impl<T> Drop for AbortOnDrop<T> {
 
 /// What an `exec` may touch of the workspace, for a caller that
 /// confines it. With a scope the workspace is mounted read-only; each
-/// `writable` directory is mounted read-write over it, and each
-/// `masked` directory is covered by an empty read-only tmpfs, so
-/// nothing in it can be read or written. Both lists are directories
-/// relative to the workspace. Without a scope the whole workspace is
-/// mounted read-write.
+/// `writable` directory is mounted read-write over it, each `masked`
+/// directory is covered by an empty read-only tmpfs, so nothing in it
+/// can be read or written, and each `rebound` directory is seen at
+/// another path, read-write. All are directories relative to the
+/// workspace. Without a scope the whole workspace is mounted read-write.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceScope {
     pub writable: Vec<PathBuf>,
     pub masked: Vec<PathBuf>,
+    pub rebound: Vec<Rebound>,
+}
+
+/// A directory of the workspace that a command finds at another path of
+/// it: `from` is mounted read-write at `at`, so what the command reads
+/// at `at` is `from`'s, and what it writes there lands in `from`. The
+/// directory at `at` is covered, not changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rebound {
+    pub at: PathBuf,
+    pub from: PathBuf,
 }
 
 impl WorkspaceScope {
@@ -266,7 +277,8 @@ impl WorkspaceScope {
     /// mount. Checked before a container is created, so an `exec`
     /// under a scope that cannot be enforced does not run.
     pub fn check(&self, workspace: &Path) -> Result<(), String> {
-        for rel in self.writable.iter().chain(&self.masked) {
+        let rebound = self.rebound.iter().flat_map(|r| [&r.at, &r.from]);
+        for rel in self.writable.iter().chain(&self.masked).chain(rebound) {
             let plain = rel.components().all(|c| matches!(c, Component::Normal(_)));
             if !plain || rel.as_os_str().is_empty() || rel.to_string_lossy().contains(':') {
                 return Err(format!(
@@ -1617,6 +1629,13 @@ fn workspace_mounts(
     for rel in &scope.writable {
         let rel = rel.to_string_lossy();
         binds.push(format!("{workspace_str}/{rel}:/workspace/{rel}:rw"));
+    }
+    for r in &scope.rebound {
+        binds.push(format!(
+            "{workspace_str}/{}:/workspace/{}:rw",
+            r.from.to_string_lossy(),
+            r.at.to_string_lossy()
+        ));
     }
     let mounts = scope
         .masked

@@ -6265,6 +6265,7 @@ fn a_workspace_scope_mounts_the_workspace_read_only_with_its_exceptions() {
         workspace_scope: Some(WorkspaceScope {
             writable: vec!["state/own".into()],
             masked: vec!["state/other".into()],
+            rebound: Vec::new(),
         }),
         ..SandboxConfig::default()
     };
@@ -6300,6 +6301,7 @@ fn a_workspace_scope_that_cannot_be_mounted_is_refused() {
     let scope = |writable: &str| WorkspaceScope {
         writable: vec![writable.into()],
         masked: vec!["other".into()],
+        rebound: Vec::new(),
     };
     assert!(scope("own").check(&ws).is_ok());
     for bad in ["../outside", "/abs", "own/../other", "missing", "a:b"] {
@@ -6338,6 +6340,7 @@ async fn a_scoped_exec_cannot_write_the_workspace_or_see_a_masked_directory() {
         workspace_scope: Some(WorkspaceScope {
             writable: vec!["staging/own".into()],
             masked: vec!["staging/other".into()],
+            rebound: Vec::new(),
         }),
         ..Default::default()
     })
@@ -6368,6 +6371,118 @@ async fn a_scoped_exec_cannot_write_the_workspace_or_see_a_masked_directory() {
     );
     assert!(tmp.path().join("staging/own/out").is_file());
     assert!(!tmp.path().join("staging/other/out").exists());
+}
+
+/// A rebound directory is bound read-write at its other path, after the
+/// writable ones, and both its paths are checked as the others are.
+#[test]
+fn a_rebound_directory_is_bound_at_its_other_path_and_checked() {
+    use crate::sandbox::{
+        EgressDecision, Rebound, SandboxConfig, WorkspaceScope, build_host_config,
+    };
+
+    let scope = WorkspaceScope {
+        writable: vec!["staging/w/replays".into()],
+        masked: Vec::new(),
+        rebound: vec![Rebound {
+            at: "staging/w/harness".into(),
+            from: "staging/w/replays/harness-001".into(),
+        }],
+    };
+    let cfg = SandboxConfig {
+        workspace_scope: Some(scope.clone()),
+        ..SandboxConfig::default()
+    };
+    let hc = build_host_config(&cfg, "/host/ws", EgressDecision::Denied);
+    assert_eq!(
+        hc.binds.as_deref(),
+        Some(
+            &[
+                "/host/ws:/workspace:ro".to_string(),
+                "/host/ws/staging/w/replays:/workspace/staging/w/replays:rw".to_string(),
+                "/host/ws/staging/w/replays/harness-001:/workspace/staging/w/harness:rw"
+                    .to_string(),
+            ][..]
+        )
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    for d in ["staging/w/replays/harness-001", "staging/w/harness"] {
+        std::fs::create_dir_all(ws.join(d)).unwrap();
+    }
+    assert!(scope.check(&ws).is_ok());
+    for (at, from) in [
+        ("staging/w/harness", "../out"),
+        ("/abs", "staging/w/replays/harness-001"),
+        ("staging/w/missing", "staging/w/replays/harness-001"),
+        ("staging/w/harness", "staging/w/replays/missing"),
+    ] {
+        let bad = WorkspaceScope {
+            rebound: vec![Rebound {
+                at: at.into(),
+                from: from.into(),
+            }],
+            ..scope.clone()
+        };
+        assert!(bad.check(&ws).is_err(), "{at} <- {from}");
+    }
+}
+
+/// In a real container a command writes beside a harness at the rebound
+/// path, and the write lands in the copy, not in the directory it covers.
+#[tokio::test]
+async fn a_write_beside_a_rebound_harness_lands_in_the_copy() {
+    use crate::sandbox::{
+        DockerSandbox, Rebound, SandboxConfig, SandboxMode, WorkspaceScope, detect_image,
+        detect_runtime,
+    };
+
+    if detect_runtime().await.is_none() {
+        eprintln!("skipping: Docker is not available on this host");
+        return;
+    }
+    if !detect_image("debian:bookworm-slim").await {
+        eprintln!("skipping: debian:bookworm-slim is not pulled on this host");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let w = tmp.path().join("staging/w");
+    std::fs::create_dir_all(w.join("harness")).unwrap();
+    std::fs::create_dir_all(w.join("replays/harness-001")).unwrap();
+    std::fs::write(w.join("harness/h.sh"), "echo original\n").unwrap();
+    std::fs::write(w.join("replays/harness-001/h.sh"), "echo copy\n").unwrap();
+    let sandbox = DockerSandbox::new(SandboxConfig {
+        mode: SandboxMode::ExecOnly,
+        workspace_scope: Some(WorkspaceScope {
+            writable: vec!["staging/w/replays".into()],
+            masked: Vec::new(),
+            rebound: vec![Rebound {
+                at: "staging/w/harness".into(),
+                from: "staging/w/replays/harness-001".into(),
+            }],
+        }),
+        ..Default::default()
+    })
+    .expect("sandbox");
+    let result = sandbox
+        .exec(
+            "sh staging/w/harness/h.sh; \
+             (echo built > staging/w/harness/h.out) 2>/dev/null; echo beside=$?",
+            tmp.path(),
+            None,
+        )
+        .await
+        .expect("exec runs");
+    let out = &result.output;
+    assert!(out.contains("copy") && !out.contains("original"), "{out}");
+    assert!(out.contains("beside=0"), "{out}");
+    assert!(w.join("replays/harness-001/h.out").is_file());
+    assert!(!w.join("harness/h.out").exists());
+    assert_eq!(
+        std::fs::read_to_string(w.join("harness/h.sh")).unwrap(),
+        "echo original\n"
+    );
 }
 
 /// The exec sidecar runs as the operator, and its broker socket and
@@ -16876,6 +16991,7 @@ fn masked_files_are_the_matching_files_and_what_matching_links_name() {
     let scope = WorkspaceScope {
         writable: vec!["staging/own".into()],
         masked: vec!["staging/other".into()],
+        rebound: Vec::new(),
     };
     let files = masked_files(&ws, &key_globs(), Some(&scope)).unwrap();
     let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
@@ -16964,6 +17080,7 @@ async fn a_masking_gvisor_exec_cannot_read_keys_or_secrets() {
     let scope = WorkspaceScope {
         writable: vec!["staging/own".into()],
         masked: vec!["staging/other".into()],
+        rebound: Vec::new(),
     };
     for (what, out) in [
         ("read-write", run(key_globs(), None).await),

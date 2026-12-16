@@ -377,6 +377,62 @@ fn replayed(replay: Verdict, record: Option<&ReplayRecord>) -> Replayed {
     }
 }
 
+/// The directory a walk keeps its harnesses in, under its staging.
+pub const HARNESS_DIR: &str = "harness";
+
+/// The directory under the walk's `replays/` that holds the copy of its
+/// harness directory a replay of `repro_file` runs: `harness-NNN` for
+/// `repro-NNN.json`.
+pub fn harness_copy_for(repro_file: &str) -> String {
+    let ordinal = repro_file
+        .strip_prefix("repro-")
+        .and_then(|r| r.strip_suffix(".json"))
+        .unwrap_or(repro_file);
+    format!("{HARNESS_DIR}-{ordinal}")
+}
+
+/// Copy the walk's harness directory (`walk_dir/harness/`) into its
+/// `replays/` as [`harness_copy_for`] names it, replacing an earlier
+/// copy, and return the copy's name. A replay's exec writes only under
+/// `replays/`, so a harness that builds or writes beside itself does it
+/// in this copy, which the replay's container finds at the walk's own
+/// `harness/` path; the staged original stays as the walk left it.
+/// `None` when the walk kept no harness directory.
+pub fn copy_harness(walk_dir: &Path, repro_file: &str) -> std::io::Result<Option<String>> {
+    let from = walk_dir.join(HARNESS_DIR);
+    if !std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_dir()) {
+        return Ok(None);
+    }
+    let name = harness_copy_for(repro_file);
+    let to = walk_dir.join("replays").join(&name);
+    if std::fs::symlink_metadata(&to).is_ok() {
+        std::fs::remove_dir_all(&to)?;
+    }
+    copy_tree(&from, &to)?;
+    Ok(Some(name))
+}
+
+/// Copy a directory tree: directories and regular files with their
+/// permissions, symlinks as symlinks, nothing else.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let dest = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &dest)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &dest)?;
+        } else if kind.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &dest)?;
+        }
+    }
+    Ok(())
+}
+
 /// The replay file name for a reproduction file: the same ordinal.
 pub fn replay_file_for(repro_file: &str) -> String {
     repro_file.replacen("repro-", "replay-", 1)
@@ -473,7 +529,9 @@ pub fn replay_skill_text(run_id: &str, tools: &str) -> String {
          Rules:\n\n\
          - Run the record's `command` and no other command. Do not repair, rewrite or \
          extend it. If it names a harness, the harness is at the record's `harness` path \
-         under the run's staging directory; do not write a harness of your own.\n\
+         under the run's staging directory; do not write a harness of your own. The \
+         walk's `harness/` directory you see is a fresh copy of it, writable: a harness \
+         that builds or writes beside itself does so in the copy.\n\
          - Compare what you observe with the record's `expected`. `reproduced` means the \
          command showed what `expected` describes; `not_reproduced` means the command ran \
          and did not.\n\
@@ -510,6 +568,65 @@ pub fn build_replay_prompt(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// A replay's copy of the walk's harness directory holds every file
+    /// and directory of it, executable bits and links included, under
+    /// `replays/harness-NNN` for `repro-NNN.json`; a second copy replaces
+    /// the first, and the original is left as it was. A walk with no
+    /// harness directory has nothing to copy.
+    #[test]
+    fn a_replay_gets_its_own_copy_of_the_walk_harness_directory() {
+        let tmp = tempdir().unwrap();
+        let walk = tmp.path().join("fuzz-walk");
+        assert_eq!(copy_harness(&walk, "repro-001.json").unwrap(), None);
+
+        std::fs::create_dir_all(walk.join("harness/inputs")).unwrap();
+        std::fs::write(walk.join("harness/h.sh"), "cc -o harness/h h.c\n").unwrap();
+        std::fs::write(walk.join("harness/inputs/a.bin"), [0u8, 1, 2]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                walk.join("harness/h.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("inputs/a.bin", walk.join("harness/a")).unwrap();
+        }
+
+        assert_eq!(harness_copy_for("repro-007.json"), "harness-007");
+        let name = copy_harness(&walk, "repro-002.json").unwrap().unwrap();
+        assert_eq!(name, "harness-002");
+        let copy = walk.join("replays/harness-002");
+        assert_eq!(
+            std::fs::read(copy.join("inputs/a.bin")).unwrap(),
+            vec![0u8, 1, 2]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(copy.join("h.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111);
+            assert_eq!(
+                std::fs::read_link(copy.join("a")).unwrap(),
+                std::path::PathBuf::from("inputs/a.bin")
+            );
+        }
+
+        // A build in the copy, then a second copy for the same record:
+        // the build's output is gone, the original never had it.
+        std::fs::write(copy.join("h"), "binary").unwrap();
+        copy_harness(&walk, "repro-002.json").unwrap();
+        assert!(!copy.join("h").exists());
+        assert!(!walk.join("harness/h").exists());
+        assert_eq!(
+            std::fs::read_to_string(walk.join("harness/h.sh")).unwrap(),
+            "cc -o harness/h h.c\n"
+        );
+    }
 
     fn repro(outcome: &str) -> String {
         format!(

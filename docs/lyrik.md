@@ -572,7 +572,11 @@ and the run's sign-off approves all of them: no command is asked again.
 
 - The target is mounted read-only.
 - The walk's own `staging/<walk>/` is the one directory mounted read-write. A
-  replay writes `staging/<walk>/replays/` of the walk whose record it replays.
+  replay writes `staging/<walk>/replays/` of the walk whose record it replays,
+  and finds a fresh copy of that walk's `harness/` directory, made at
+  `replays/harness-NNN/` for `repro-NNN.json`, at the walk's own `harness/`
+  path, read-write. A harness that builds or writes beside itself does so in
+  the copy, and the staged original stays as the walk left it.
 - Another walk's staging directory is behind an empty read-only mount: a
   command cannot read or write it.
 - In a run that sets `pqc.enabled`, every key, certificate, keystore and

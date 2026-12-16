@@ -17,6 +17,10 @@ tagged.
   harness that never reached its assertion. `exec` refuses a command that sets
   the variable, and says why, so the walk can run it again
   ([lyrik.md](docs/lyrik.md#defender-fix-step)).
+- A Lyrik replay runs in a fresh, writable copy of the walk's `harness/`
+  directory, found at the walk's own path, so a harness that builds beside
+  itself builds in the copy; the staged original stays as evidence
+  ([lyrik.md](docs/lyrik.md#the-exec-envelope)).
 
 ## [3.6.8] - 2026-12-15
 
