@@ -454,6 +454,9 @@ pub struct FixOutcome {
     /// fix agent was shown them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
+    /// The target's own tests on a baseline build and a patched build,
+    /// as the functionality arm read them.
+    pub target_tests: super::lyrik_target_tests::TargetTests,
 }
 
 /// The one revision round: what the first patch's arms showed, and the
@@ -1813,6 +1816,15 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     let relocation = arms::relocation_arm(&log, &layout, &recheck);
     let functionality =
         arms::functionality_arm(&log, &layout, &recheck, &shape, &input.inputs.functionality);
+    // The target's own tests, on a build of the baseline copy and one of
+    // the patched copy.
+    let (tests_state, tests_reasons, target_tests) = super::lyrik_target_tests::reading(
+        &log,
+        &layout,
+        super::lyrik_target_tests::plan(&input.target.join(layout.copy("baseline")), &shape.files),
+        &|seq| arms::patch_in_at(&log, &layout, seq),
+    );
+    let functionality = super::lyrik_target_tests::merge(functionality, tests_state, tests_reasons);
     // The commands this arm ran came from the configuration read at run
     // start. If the file differs now, something wrote it mid-run.
     const CONFIG_CHANGED: &str = "the run's config.json changed during the run";
@@ -2155,6 +2167,7 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
                 .then_some(super::lyrik_pqc::STOPGAP),
         }),
         revision: None,
+        target_tests,
     }
 }
 
@@ -5801,8 +5814,18 @@ mod tests {
             assert_eq!(arm(&out, "root_cause").state, ArmState::Pass);
             // No fuzz harness: the re-walk's silence is not a pass.
             assert_eq!(arm(&out, "relocation").state, ArmState::Inconclusive);
-            // The suite is green both sides, with no coverage report.
-            assert_eq!(arm(&out, "functionality").state, ArmState::Inconclusive);
+            // The suite is green both sides, with no coverage report, and
+            // the project has no build Lyrik knows to run its tests on.
+            let f = arm(&out, "functionality");
+            assert_eq!(f.state, ArmState::NotRun);
+            assert!(
+                f.reasons
+                    .iter()
+                    .any(|r| r.contains("neither a CMake build nor a Perl Configure")),
+                "{:?}",
+                f.reasons
+            );
+            assert!(out.target_tests.not_run.is_some());
             assert!(out.labels.contains(&"functionality_unverified"));
             assert_eq!(out.untested_paths.len(), 1);
             assert_eq!(out.class_open_sites.count, 1);

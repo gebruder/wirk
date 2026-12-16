@@ -3967,6 +3967,33 @@ impl FixRunner {
         }
     }
 
+    /// Run the target's own tests, where it has a build Lyrik knows, on
+    /// a build of the baseline copy (once per run for the same tests) and
+    /// on a build of `layout`'s patched copy with the patch in.
+    async fn run_target_tests(
+        &mut self,
+        target: &Path,
+        layout: &lyrik_fix_arms::Layout,
+        revision: &str,
+        files: &[String],
+    ) {
+        let Ok(plan) =
+            super::lyrik_target_tests::plan(&target.join(layout.copy("baseline")), files)
+        else {
+            return;
+        };
+        self.run_once(&super::lyrik_target_tests::command(
+            &plan, layout, "baseline",
+        ))
+        .await;
+        if self.prepare(layout, revision).await {
+            self.run_once(&super::lyrik_target_tests::command(
+                &plan, layout, "patched",
+            ))
+            .await;
+        }
+    }
+
     /// Run in `layout`'s patched copy each of `specs` that counts: it
     /// qualified on the baseline and is within the cap. A command the
     /// log already holds a run of is not run again.
@@ -4533,6 +4560,10 @@ async fn dispatch_fixes(
                     "fix-recheck",
                     fix_agent_turn(&ctx_t, "fix-recheck", prompt).await,
                 ));
+                if let Some(r) = runner.as_mut() {
+                    r.run_target_tests(&target_t, &layout, &revision, &shape.files)
+                        .await;
+                }
                 // One revision round, driven by the variant arm: when a
                 // counted variant still shows the defect with the patch
                 // in, the fix agent is shown it and writes one revised
@@ -4661,6 +4692,10 @@ async fn dispatch_fixes(
                         "fix-recheck",
                         fix_agent_turn(&ctx_t, "fix-recheck", prompt).await,
                     ));
+                    if let Some(r) = runner.as_mut() {
+                        r.run_target_tests(&target_t, &layout2, &revision, &shape2.files)
+                            .await;
+                    }
                     revised = Some((rel2, shown));
                 }
             }

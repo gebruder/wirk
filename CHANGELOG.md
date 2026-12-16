@@ -12,6 +12,13 @@ tagged.
 
 ### Changed
 
+- Lyrik's functionality arm runs the target's own tests where it has a full
+  build (CMake or a Perl `Configure`): the tests that cover the patched
+  files, or the whole suite, on a baseline build and a patched build,
+  offline in the exec sandbox with a time bound. It passes when no test
+  that passes on the baseline fails patched, fails when one does, and is
+  `not_run` with the reason where there is no build or no tests
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - A Lyrik variant counts only if it qualifies on the baseline: its executed
   run there shows the defect. The `fix-attack` agent writes the first set
   before the patch exists, and that set is frozen and judges the first patch

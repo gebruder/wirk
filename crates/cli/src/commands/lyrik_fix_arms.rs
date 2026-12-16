@@ -847,7 +847,12 @@ impl ArmResult {
         self
     }
 
-    fn new(arm: &'static str, state: ArmState, basis: Option<Basis>, reasons: Vec<String>) -> Self {
+    pub fn new(
+        arm: &'static str,
+        state: ArmState,
+        basis: Option<Basis>,
+        reasons: Vec<String>,
+    ) -> Self {
         debug_assert!(
             !(state == ArmState::Pass && !Basis::ran(basis)),
             "an arm passes on executed evidence only"
@@ -1823,7 +1828,7 @@ fn names_a_copy(command: &str) -> bool {
 /// Whether the patch was in the patched copy when the run at `seq`
 /// started: the last of the apply, the runner's ensure and the revert
 /// before it put the patch in.
-fn patch_in_at(log: &Log, layout: &Layout, seq: usize) -> bool {
+pub fn patch_in_at(log: &Log, layout: &Layout, seq: usize) -> bool {
     let last = |command: &str| {
         successes(log, command)
             .into_iter()

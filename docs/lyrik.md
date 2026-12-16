@@ -1501,6 +1501,35 @@ The arms, in `arms` order:
   the fix even where the change is intended: with no reference build the
   runner cannot tell the two apart, and the differing line is in the arm's
   reasons for a maintainer to decide.
+
+  *The target's own tests.* Where Lyrik has a full build of the target (a
+  CMake build, or a Perl `Configure`), the runner builds the baseline copy and
+  the patched copy, each in a directory beside the copy
+  (`<copy>-tests`), and runs the target's tests on both after the
+  `fix-recheck` agent: offline, through the same `exec` sandbox (gVisor or
+  Kata), the tests bounded at 1200 seconds per build. The baseline build is
+  shared by the run's findings. It runs the tests that cover the patched
+  files as far as their names say, and the whole suite where that cannot be
+  narrowed:
+  - CMake with `tests/runtests.pl` (curl): the test keywords a patched
+    file's name contains (`SASL` for `gsasl.c`), run with `runtests.pl -a -p
+    ~flaky ~timing-dependent`.
+  - CMake with CTest: the tests whose names contain a word of a patched
+    file's path.
+  - Perl `Configure` (OpenSSL): the recipes under `test/recipes` whose name
+    or data files contain a word of a patched file's path (`test_evp` and
+    `test_aesgcm` for `aes-cfb-avx512.pl`), run with `make test TESTS=...`.
+
+  The arm passes when no test that passes on the baseline build fails on the
+  patched build, and fails when one does, or when the patched copy does not
+  build. Only tests that ran on both builds are compared; a run cut short by
+  the time bound says so. With no build Lyrik knows, with no test that ran
+  on both, or with the patched run made while the patch was out, the arm is
+  `not_run` with the reason, unless the other functionality checks above
+  already passed or failed it. A failure those checks found stands.
+  `target_tests` on the record carries the suite, the selection and how it
+  was made, the commands, every test that ran on both builds with what it
+  showed on each, and the regressions.
 - **Class report.** `class_open_sites` lists other sites with the same
   invariant pattern unguarded: `count`, `locations`, and `unverified` for
   sites whose quoted line is not in the file they name. A fix closes one
