@@ -2963,6 +2963,137 @@ fn header_of_build(target: &Path, build: &Build, inc: &str) -> bool {
             .any(|d| d.join(inc).is_file())
 }
 
+/// The words C itself gives a driver: keywords and the standard types
+/// and functions it may use without the target.
+const C_WORDS: &[&str] = &[
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "int",
+    "long",
+    "register",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "size_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "NULL",
+    "lyrik_input",
+];
+
+/// Whether `text`, a header, defines or declares `word`: a macro, a
+/// typedef, a struct, union or enum tag, or a function prototype.
+fn header_defines(text: &str, word: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(i) = text.get(from..).and_then(|t| t.find(word)) {
+        let at = from + i;
+        let end = at + word.len();
+        from = end;
+        let before = text.get(..at).unwrap_or_default();
+        let after = text.get(end..).unwrap_or_default();
+        if before.chars().next_back().is_some_and(is_word)
+            || after.chars().next().is_some_and(is_word)
+        {
+            continue;
+        }
+        let line_start = before.rfind('\n').map(|n| n + 1).unwrap_or(0);
+        let head = text.get(line_start..at).unwrap_or_default().trim();
+        let rest = after.trim_start();
+        let directive = head.trim_start_matches('#').trim_start();
+        if head.starts_with('#') && directive == "define" {
+            return true;
+        }
+        if head.starts_with("typedef") && (rest.starts_with(';') || rest.starts_with(')')) {
+            return true;
+        }
+        if (head.ends_with("struct") || head.ends_with("union") || head.ends_with("enum"))
+            && rest.starts_with('{')
+        {
+            return true;
+        }
+        if head.starts_with('}') && rest.starts_with(';') {
+            return true;
+        }
+        if rest.starts_with('(') && !head.starts_with('#') && !head.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// The headers of the build's include directories that define or
+/// declare the names a driver uses that C does not give it, by include
+/// path, one per name: a header outside any `internal` directory first,
+/// then the shortest path.
+fn headers_for_driver(target: &Path, build: &Build, driver: &Driver) -> Vec<String> {
+    let code = mask(&format!("{}\n{}", driver.call, driver.callbacks));
+    let mut words: Vec<String> = Vec::new();
+    for w in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if w.len() >= 3
+            && !w.starts_with(|c: char| c.is_ascii_digit())
+            && !C_WORDS.contains(&w)
+            && !words.iter().any(|x| x == w)
+        {
+            words.push(w.to_string());
+        }
+    }
+    let root = target.join(&build.dir);
+    let dirs = [root.join("out/include"), root.join("src/include")];
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for d in &dirs {
+        for p in files_named(d, ".h", 5_000) {
+            let (Ok(rel), Ok(text)) = (p.strip_prefix(d), std::fs::read_to_string(&p)) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy().into_owned();
+            if !headers.iter().any(|(r, _)| *r == rel) {
+                headers.push((rel, mask(&text)));
+            }
+        }
+    }
+    headers.sort_by_key(|(r, _)| (r.split('/').any(|c| c == "internal"), r.len(), r.clone()));
+    let mut out: Vec<String> = Vec::new();
+    for w in &words {
+        if let Some((rel, _)) = headers.iter().find(|(_, t)| header_defines(t, w))
+            && !out.contains(rel)
+        {
+            out.push(rel.clone());
+        }
+    }
+    out
+}
+
 /// The executed reproduction of a finding in a file that is not C: the
 /// full build that keeps the code the build generates, what it made
 /// from the file, and the driver, through the public API, built against
@@ -3006,8 +3137,15 @@ async fn run_generated(
         Ok(t) => t,
         Err(why) => return ex.not_reproduced(why),
     };
-    let src: String = driver
-        .includes
+    // The driver's own headers, then those of the build that define or
+    // declare a name it uses and none of its headers brings in.
+    let mut includes = driver.includes.clone();
+    for h in headers_for_driver(target, &build, driver) {
+        if !includes.contains(&h) {
+            includes.push(h);
+        }
+    }
+    let src: String = includes
         .iter()
         .map(|i| format!("#include <{i}>\n"))
         .chain(std::iter::once(tail))
@@ -4482,6 +4620,59 @@ lyrik-exit=1\n";
         let disagreed = settle_generated(ex, SEGV, &off, &made, &read);
         assert!(!disagreed.reproduced());
         assert!(disagreed.reason.unwrap().contains("the replay disagreed"));
+    }
+
+    /// A name the build's headers define is given its header, whether
+    /// the driver listed it or not: OpenSSL's `ossl_ssize_t` is defined
+    /// in `openssl/e_os2.h`, a function in the header that declares it.
+    /// A header under `internal` is taken only when no other has it.
+    #[test]
+    fn the_runner_includes_the_build_header_that_defines_a_name_the_driver_uses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = Build {
+            dir: PathBuf::from("b"),
+            builder: Builder::Configure,
+            api: HashSet::new(),
+            options: Vec::new(),
+        };
+        let inc = tmp.path().join("b/src/include");
+        std::fs::create_dir_all(inc.join("openssl")).unwrap();
+        std::fs::create_dir_all(inc.join("internal")).unwrap();
+        std::fs::write(
+            inc.join("openssl/e_os2.h"),
+            "# ifndef ossl_ssize_t\n#  define ossl_ssize_t ssize_t\n# endif\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inc.join("openssl/evp.h"),
+            "/* EVP_EncryptUpdate( in a comment */\n\
+             int EVP_EncryptUpdate(EVP_CIPHER_CTX *ctx, unsigned char *out,\n\
+             int *outl, const unsigned char *in, int inl);\n\
+             typedef struct evp_cipher_ctx_st EVP_CIPHER_CTX;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inc.join("internal/numbers.h"),
+            "# define ossl_ssize_t long\nstruct ossl_thing { int a; };\n",
+        )
+        .unwrap();
+        let driver = Driver {
+            finding: "f".into(),
+            call: "EVP_CIPHER_CTX *c = 0; ossl_ssize_t num = 200; struct ossl_thing t; \
+                   EVP_EncryptUpdate(c, 0, 0, 0, (int)num); \"ossl_missing(\";"
+                .into(),
+            inputs: Vec::new(),
+            callbacks: String::new(),
+            includes: Vec::new(),
+        };
+        assert_eq!(
+            headers_for_driver(tmp.path(), &build, &driver),
+            vec![
+                "openssl/evp.h".to_string(),
+                "openssl/e_os2.h".to_string(),
+                "internal/numbers.h".to_string()
+            ]
+        );
     }
 
     /// A driver may include a standard C header and a header of the
