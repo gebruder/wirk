@@ -12,6 +12,10 @@ tagged.
 
 ### Changed
 
+- A Lyrik fix whose patch was never confirmed in its patched copy is
+  inconclusive with that reason, never rejected, and an arm that failed on a
+  patched copy the runner could not finish preparing is inconclusive
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - A command Lyrik's fix-step runner composed that is refused before it runs
   is on the fix record under `runner_refused` with its reason, in the
   record's reasons, and counted in the run's fix summary

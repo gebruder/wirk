@@ -1971,6 +1971,32 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     if input.changes.config {
         reasons.push(CONFIG_CHANGED.to_string());
     }
+    // A fix is never rejected on runs against a patched copy that did not
+    // hold the patch, or that was not fully prepared: each arm that failed
+    // there is inconclusive, with the reason.
+    let unconfirmed = !shape.hunks.is_empty() && !arms::patch_confirmed(&log, &layout);
+    let unprepared = arms::patched_copy_unprepared(&log, &layout, input.revision);
+    let copy_reason = if unconfirmed {
+        Some(
+            "the patch was never confirmed in the patched copy: no apply of fix.patch to it \
+              succeeded"
+                .to_string(),
+        )
+    } else {
+        unprepared.map(|u| format!("the patched copy was not fully prepared: {u}"))
+    };
+    if let Some(why) = &copy_reason {
+        arms_list = arms_list
+            .into_iter()
+            .map(|a| a.not_failed_on(why))
+            .collect();
+        reasons.push(why.clone());
+        labels.push(if unconfirmed {
+            "patch_not_confirmed"
+        } else {
+            "patched_copy_unprepared"
+        });
+    }
     // The revert check of a host-copies run compared the patched copy
     // with the runner's manifest. Written over, it showed nothing.
     if input.changes.manifest {
@@ -2036,6 +2062,10 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
         super::lyrik_patch_text::State::Inconclusive => labels.push("patch_text_inconclusive"),
         super::lyrik_patch_text::State::Clean => {}
     }
+    // Never confirmed in: nothing the patch was judged on stands, so it is
+    // not rejected on its text or the origin rule either.
+    let (text_rejects, origin_rejects) =
+        (text_rejects && !unconfirmed, origin_rejects && !unconfirmed);
     let verdict = if !failed.is_empty() || text_rejects || origin_rejects {
         for a in &failed {
             reasons.push(format!("{} arm failed: {}", a.arm, a.reasons.join("; ")));
@@ -4753,6 +4783,76 @@ mod tests {
         assert_eq!(out.verdict, Verdict::Inconclusive);
         assert!(out.labels.contains(&"patch_text_inconclusive"));
         assert_eq!(out.patch_text.observations[0].label, "test_line_changed");
+    }
+
+    /// A patch never confirmed in its patched copy is not rejected, on
+    /// its arms, its text or the origin rule: the record is inconclusive
+    /// and says why.
+    #[test]
+    fn a_patch_never_confirmed_in_is_inconclusive_never_rejected() {
+        // Rejected by the origin rule when the patch went in.
+        assert_eq!(
+            Case::new(SINK_PATCH).with_variants(false).judge().verdict,
+            Verdict::Rejected
+        );
+        let mut case = Case::new(SINK_PATCH).with_variants(false);
+        let layout = Layout::new(RUN, REL);
+        for o in case.observed.iter_mut() {
+            if o.command == layout.apply() || o.command == layout.ensure_applied() {
+                o.success = false;
+            }
+        }
+        let out = case.judge();
+        assert_eq!(out.verdict, Verdict::Inconclusive, "{:?}", out.reasons);
+        assert!(out.labels.contains(&"patch_not_confirmed"));
+        assert!(
+            out.reasons
+                .iter()
+                .any(|r| r.starts_with("the patch was never confirmed in the patched copy")),
+            "{:?}",
+            out.reasons
+        );
+        assert!(out.arms.iter().all(|a| a.state != ArmState::Fail));
+    }
+
+    /// An arm that failed on a patched copy the runner could not finish
+    /// preparing (a step refused before it ran) is inconclusive, with the
+    /// reason; the patch is not rejected on it.
+    #[test]
+    fn an_arm_failed_on_an_unprepared_copy_is_inconclusive() {
+        // An open variant fails the arm and rejects the fix.
+        let open = Case::new(ORIGIN_PATCH).with_variants(true).judge();
+        assert_eq!(open.verdict, Verdict::Rejected);
+        let mut case = Case::new(ORIGIN_PATCH).with_variants(true);
+        let layout = Layout::new(RUN, REL);
+        let seq = case.observed.len();
+        case.observed.push(Observed {
+            seq,
+            command: layout.ensure_applied(),
+            success: false,
+            output: "Permission denied: 'exec' requires tier3 approval, and its arguments are \
+                     longer than the 2000 characters an approval shows in full"
+                .into(),
+            ran: false,
+            timed_out: false,
+            reached: false,
+            asserted: false,
+            by_runner: true,
+        });
+        let out = case.judge();
+        assert_eq!(out.verdict, Verdict::Inconclusive, "{:?}", out.reasons);
+        assert!(out.labels.contains(&"patched_copy_unprepared"));
+        let v = out.arms.iter().find(|a| a.arm == "variant").unwrap();
+        assert_eq!(v.state, ArmState::Inconclusive);
+        assert!(
+            v.reasons[0].starts_with(
+                "the patched copy was not fully prepared: putting the patch in was refused \
+                 before it ran"
+            ),
+            "{:?}",
+            v.reasons
+        );
+        assert_eq!(out.runner_refused.len(), 1);
     }
 
     #[test]

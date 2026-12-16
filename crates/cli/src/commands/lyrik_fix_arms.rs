@@ -906,6 +906,17 @@ impl ArmResult {
 
     /// The arm with its state withdrawn: an input it rested on changed
     /// while the run was under way.
+    /// A failed arm made inconclusive, with `reason` first: what it
+    /// failed on may rest on a copy that was not what it should have been.
+    /// An arm in any other state is left as it is.
+    pub fn not_failed_on(mut self, reason: &str) -> Self {
+        if self.state == ArmState::Fail {
+            self.state = ArmState::Inconclusive;
+            self.reasons.insert(0, reason.to_string());
+        }
+        self
+    }
+
     pub fn withheld(mut self, reason: &str) -> Self {
         self.state = ArmState::Inconclusive;
         self.reasons.insert(0, reason.to_string());
@@ -1725,6 +1736,46 @@ fn setup(log: &Log, command: &str, what: &str, reasons: &mut Vec<String>) -> (Op
 }
 
 /// The successful runs of `command`, by position on the log.
+/// Whether the patch was ever confirmed in `layout`'s patched copy: an
+/// apply of `fix.patch` to it, or the runner's apply-if-out, succeeded.
+pub fn patch_confirmed(log: &Log, layout: &Layout) -> bool {
+    !successes(log, &layout.apply()).is_empty()
+        || !successes(log, &layout.ensure_applied()).is_empty()
+}
+
+/// Why `layout`'s patched copy was not fully prepared: the last run of a
+/// command that makes it, carries a walk's harness into it, or puts the
+/// patch in failed or was refused. `None` when each of those that ran
+/// last succeeded.
+pub fn patched_copy_unprepared(log: &Log, layout: &Layout, revision: &str) -> Option<String> {
+    let mut steps = vec![
+        (layout.extract_patched(revision), "making the patched copy"),
+        (layout.ensure_patched(revision), "making the patched copy"),
+    ];
+    steps.extend(
+        layout
+            .carry_into("patched")
+            .into_iter()
+            .map(|c| (c, "carrying a walk's harness into the patched copy")),
+    );
+    steps.push((layout.ensure_applied(), "putting the patch in"));
+    for (command, what) in steps {
+        let Some(last) = log.0.iter().rev().find(|o| o.command == command) else {
+            continue;
+        };
+        if !last.success {
+            let why: String = last.output.trim().chars().take(240).collect();
+            let how = if last.ran {
+                "failed"
+            } else {
+                "was refused before it ran"
+            };
+            return Some(format!("{what} {how}: {why}"));
+        }
+    }
+    None
+}
+
 fn successes(log: &Log, command: &str) -> Vec<usize> {
     log.runs(command)
         .iter()

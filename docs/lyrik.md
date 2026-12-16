@@ -1832,6 +1832,17 @@ own.
 - **inconclusive**: nothing failed, but the reproduction or variant arm did
   not pass, or an input changed, or the tree state could not be read.
 
+A fix is never rejected on runs against a patched copy that did not hold the
+patch or was not fully prepared. When no apply of `fix.patch` to the patched
+copy ever succeeded, the record carries the label `patch_not_confirmed` and the
+reason, every arm that failed is `inconclusive` with that reason first, and the
+verdict is `inconclusive`: neither the patch text nor the origin rule rejects
+it. When the patch went in but the last run of a step that makes the patched
+copy, carries a walk's harness into it or puts the patch in failed or was
+refused, the label is `patched_copy_unprepared`, and each arm that failed is
+`inconclusive` the same way; the patch text and the origin rule, which do not
+rest on runs, still apply.
+
 ### A record, field by field
 
 Each entry under `fixes` in `findings.json`:
