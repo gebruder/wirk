@@ -1285,11 +1285,17 @@ revision, not three. The `baseline` copy is made once per run, under
 `staging/fix/_shared/`, and shared by every finding, so whatever the
 project's toolchain builds there is built once. Each finding has its own
 `patched` copy. The revert is checked in that same copy, in place: the patch
-is taken out with `git apply -R`, `git diff --quiet` against the scanned
-revision confirms every tracked file is as it was, the reproduction runs
+is taken out with `git apply -R`, a `git diff` against the scanned
+revision confirms every file the copy was made from is as it was, the
+reproduction runs
 again, and the patch is applied again. An incremental toolchain rebuilds only
 what the patch touched for that step, where a third copy would be built from
-nothing. The reproduction's command in the patched copy is one string run
+nothing. A copy is the revision's `git archive`, which leaves out every path
+its `.gitattributes` marks `export-ignore` (openssl's `fuzz/corpora` and its
+dotfiles): the revert check lists the archive's files to `archived.txt` in the
+fix directory and fails only on a difference among them, so a path the copy
+never held is not read as a change. The reproduction's command in the patched
+copy is one string run
 twice; which state it saw is read from its place on the session log between
 the apply, the revert and the second apply. If the patch is not applied again
 after the revert check, the arms that ran in the patched copy afterwards are
@@ -2036,7 +2042,7 @@ made a copy become checks that it is there (`test -e
 <baseline>.ready`, `test -d <patched>`), `git apply` runs as before without
 a repository, and the revert check compares the patched copy with the
 manifest, `cd <patched> && sha256sum --quiet --strict -c <manifest>`, where
-it was `git diff --quiet <revision>`. Like the git check it reads tracked
+it is a `git diff` against `<revision>`. Like the git check it reads tracked
 files only; it reads their content and not their mode. If the manifest
 differs after the step from what the runner wrote, the `reproduction` arm is
 `inconclusive` and so is the verdict, and the run records

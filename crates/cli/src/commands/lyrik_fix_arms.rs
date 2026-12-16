@@ -473,9 +473,12 @@ impl Layout {
         )
     }
 
-    /// Whether every tracked file in the patched copy is as the scanned
-    /// revision has it. Build output and the carried harness are not
-    /// tracked and are not compared.
+    /// Whether every file the patched copy was made from is as the
+    /// scanned revision has it. The copy is the revision's archive, which
+    /// leaves out every path its `.gitattributes` marks `export-ignore`
+    /// (openssl's `fuzz/corpora`, its dotfiles): only the files the
+    /// archive holds are compared, listed from it beside the patch. Build
+    /// output and the carried harness are not tracked and are not compared.
     pub fn check_reverted(&self, revision: &str) -> String {
         if self.host_copies {
             return format!(
@@ -485,9 +488,11 @@ impl Layout {
                 self.manifest()
             );
         }
+        let (p, d) = (self.copy("patched"), &self.dir);
         format!(
-            "git --work-tree={} diff --quiet {revision} --",
-            self.copy("patched")
+            "git archive --format=tar {revision} | tar -t | grep -v '/$' > {d}/archived.txt && \
+             names=$(git -c core.quotePath=false --work-tree={p} diff --name-only {revision} --) \
+             && test -z \"$(printf '%s\\n' \"$names\" | grep -xFf {d}/archived.txt)\""
         )
     }
 
@@ -2704,6 +2709,74 @@ pub(crate) mod tests {
         reproduction_arm(&Log(&r.0), &layout(), REPRO, REV)
     }
 
+    /// The revert check compares the files the copy was made from. A
+    /// copy is the revision's archive, which leaves out `export-ignore`
+    /// paths; their absence is not a difference, an edited or missing
+    /// archived file is.
+    #[test]
+    fn the_revert_check_compares_the_files_the_archive_holds() {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git(root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("fuzz/corpora")).unwrap();
+        std::fs::write(root.join("src/a.c"), "int a;\n").unwrap();
+        std::fs::write(root.join("fuzz/corpora/x"), "seed\n").unwrap();
+        std::fs::write(
+            root.join(".gitattributes"),
+            "fuzz/corpora/** export-ignore\n.* export-ignore\n",
+        )
+        .unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "r"]);
+        let rev = git(root, &["rev-parse", "HEAD"]);
+        let layout = Layout::new("r1", "staging/fix/f1");
+        let p = root.join(layout.copy("patched"));
+        std::fs::create_dir_all(&p).unwrap();
+        let sh = |cmd: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", cmd])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(sh(&format!(
+            "git archive --format=tar {rev} | tar -x -C {}",
+            layout.copy("patched")
+        )));
+        assert!(!p.join("fuzz/corpora/x").exists() && !p.join(".gitattributes").exists());
+        let check = layout.check_reverted(&rev);
+        assert!(sh(&check), "a clean copy is the revision: {check}");
+        std::fs::write(p.join("src/a.c"), "int b;\n").unwrap();
+        assert!(!sh(&check), "an edited file is a difference");
+        std::fs::write(p.join("src/a.c"), "int a;\n").unwrap();
+        assert!(sh(&check));
+        std::fs::remove_file(p.join("src/a.c")).unwrap();
+        assert!(!sh(&check), "a missing archived file is a difference");
+    }
+
     #[test]
     fn exec_results_are_read_from_the_session_log_not_from_the_agent() {
         let events: Vec<SessionEvent> = serde_json::from_value(serde_json::json!([
@@ -2933,9 +3006,19 @@ pub(crate) mod tests {
             "git apply -R --directory=.lyrik/state/runs/r1/staging/fix/f1/patched \
              .lyrik/state/runs/r1/staging/fix/f1/fix.patch"
         );
-        assert_eq!(
-            carried.check_reverted(REV),
-            "git --work-tree=.lyrik/state/runs/r1/staging/fix/f1/patched diff --quiet abc123 --"
+        let check = carried.check_reverted(REV);
+        assert!(
+            check.starts_with(
+                "git archive --format=tar abc123 | tar -t | grep -v '/$' > \
+                 .lyrik/state/runs/r1/staging/fix/f1/archived.txt && "
+            ),
+            "{check}"
+        );
+        assert!(
+            check.contains(
+                "--work-tree=.lyrik/state/runs/r1/staging/fix/f1/patched diff --name-only abc123 --"
+            ),
+            "{check}"
         );
         assert_eq!(carried.up(), "../".repeat(8));
         // A path into another walk's staging is still re-pointed.

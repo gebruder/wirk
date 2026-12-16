@@ -27,6 +27,10 @@ tagged.
 
 ### Fixed
 
+- A Lyrik fix's revert check compares only the files the patched copy was made
+  from: a path `export-ignore` keeps out of the revision's archive, such as
+  openssl's `fuzz/corpora`, no longer fails the reproduction arm
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - A Lyrik reproduction whose command sets `LYRIK_REACHED` itself, or whose
   harness prints the variable's name, is recorded under that reason, not as a
   harness that never reached its assertion. `exec` refuses a command that sets
