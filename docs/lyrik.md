@@ -523,8 +523,10 @@ sections the file is expected to carry and which rule each check records.
 
 **Fix step, defender mode only.** After aggregation, a run in `defender`
 mode takes each confirmed finding, one kept by the gate and backed by a
-reproduction the replay agreed with, and produces a candidate fix with a set
-of arms that check it. [Defender fix step](#defender-fix-step) has the arms,
+reproduction the replay agreed with: a walk's, or the runner's own
+[executed reproduction](#executed-reproductions-for-c-memory-safety-findings)
+on the full build, whose harness the fix step rebuilds in each copy. It
+produces a candidate fix with a set of arms that check it. [Defender fix step](#defender-fix-step) has the arms,
 the record and what a state means.
 
 **Reproductions and replay.** A command a walk runs to show a finding leaves
@@ -1870,9 +1872,25 @@ of a source generated from the file; a SEGV on the guard page after an input
 is recorded as such, `SEGV on the guard page after input 0 (READ)`, and shows
 an out-of-bounds class. `generated` lists the generated sources and objects.
 
+**The fix step's reproduction.** A harness built on the full build leaves
+`rerun.sh` in its case directory, and its record carries the command as
+`rerun`. Run from the root of a copy of the project, the script builds the
+harness from that copy's own source (for a C file, the harness's include of
+the cited file is pointed at the copy's; for a generated file, the build's own
+`make -n` commands remake the objects from the copy's generator and they are
+linked ahead of the libraries), prints the value of `LYRIK_REACHED` once the
+harness is built, and runs it under the sanitizers with its exit status. A
+build that fails exits 2 without the value. A finding whose executed
+reproduction is `reproduced`, with the replay `agreed` and a `rerun`, is
+confirmed for the defender fix step with the rerun as its reproduction, so
+the arms run the runner's harness in the baseline, patched and reverted
+copies. With a walk's agreed reproduction as well, the walk's is the
+reproduction and the runner's runs as a variant. An extracted harness has no
+rerun: it holds the code as the scan read it, not as a copy has it.
+
 Each such finding in `findings.json` carries `executed_reproduction`: `status`
 (`reproduced` or `not_reproduced`), `path` (`full_build` or `extraction`),
-`generated` (for a file that is not C),
+`generated` (for a file that is not C), `rerun` (on the full build),
 `kind` (the sanitizer's, such as `heap-buffer-overflow`), `location` (the cited
 function's frame, `file:line`), `replay`, `reason` and `attempts` (each path
 that fell through, and why). Its `evidence` is `observed` only when reproduced,

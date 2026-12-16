@@ -12,6 +12,10 @@ tagged.
 
 ### Changed
 
+- A Lyrik finding the runner reproduced under a sanitizer on the full build,
+  with the replay agreeing, goes to the defender fix step; its harness, rebuilt
+  from each copy by a `rerun.sh` beside it, is the reproduction arm's proof of
+  concept ([lyrik.md](docs/lyrik.md#executed-reproductions-for-c-memory-safety-findings)).
 - The Lyrik fix agent is given the root-cause analysis before it writes a
   patch: the origin, the walks' reasoning and the evidence behind it. It
   patches at the origin or says why the origin cannot change, citing the code;

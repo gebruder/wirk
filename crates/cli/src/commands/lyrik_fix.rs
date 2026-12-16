@@ -3,7 +3,8 @@
 //! In defender mode, after the findings are aggregated, each confirmed
 //! finding gets a candidate fix and a set of arms that check it.
 //! Confirmed means kept by the brocard gate and backed by a
-//! reproduction the fresh-context replay agreed with, so there is a
+//! reproduction the fresh-context replay agreed with, a walk's or the
+//! runner's own executed reproduction on the full build, so there is a
 //! command that shows the defect.
 //!
 //! Three agents run per finding, each with a fresh context, and none of
@@ -113,10 +114,54 @@ pub struct Confirmed {
     pub host_copies: bool,
 }
 
+/// A finding's executed reproduction as the fix step's reproduction: the
+/// runner's own harness, which reproduced the finding under a sanitizer
+/// and whose replay in a fresh container agreed, run through its rerun
+/// script, which rebuilds it from the copy it runs in. Only a full-build
+/// harness has one.
+fn runner_reproduction(
+    finding: &Value,
+    stable_id: &str,
+    revision: &str,
+) -> Option<ReproductionRecord> {
+    let e = finding.get("executed_reproduction")?;
+    if e.get("status")?.as_str()? != "reproduced" || e.get("replay")?.as_str()? != "agreed" {
+        return None;
+    }
+    let command = e.get("rerun")?.as_str()?.trim().to_string();
+    let kind = e
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("a sanitizer report");
+    let location = e
+        .get("location")
+        .and_then(Value::as_str)
+        .unwrap_or("the cited code");
+    Some(ReproductionRecord {
+        stable_id: stable_id.to_string(),
+        harness: command.strip_prefix("sh ").map(str::to_string),
+        command,
+        expected: format!(
+            "the runner's harness, rebuilt from the cited file as this copy has it, reports \
+             {kind} at {location} and exits non-zero"
+        ),
+        observed: format!("{kind} at {location}"),
+        outcome: ReproductionOutcome::Reproduced,
+        code_revision: revision.to_string(),
+    })
+}
+
 /// The kept findings backed by a reproduction the replay agreed with,
-/// in `findings.json` order. The first agreeing reproduction per
-/// finding is the one the arms run.
+/// in `findings.json` order: a walk's reproduction, or the runner's own
+/// executed reproduction. The first agreeing walk reproduction per
+/// finding is the one the arms run, else the runner's; with both, the
+/// runner's is run as a variant.
 pub fn confirmed_findings(body: &Value) -> Vec<Confirmed> {
+    let revision = body
+        .get("target_sha")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let empty = Vec::new();
     let reproductions = body
         .get("reproductions")
@@ -140,8 +185,14 @@ pub fn confirmed_findings(body: &Value) -> Vec<Confirmed> {
                 let record: ReproductionRecord = serde_json::from_value(r.clone()).ok()?;
                 (record.outcome == ReproductionOutcome::Reproduced).then_some(record)
             });
-            let repro = agreed.next()?;
-            let mut others: Vec<ReproductionRecord> = Vec::new();
+            let runner = (!revision.is_empty())
+                .then(|| runner_reproduction(f, &stable_id, &revision))
+                .flatten();
+            let (repro, runner) = match agreed.next() {
+                Some(walk) => (walk, runner),
+                None => (runner?, None),
+            };
+            let mut others: Vec<ReproductionRecord> = runner.into_iter().collect();
             for record in agreed {
                 let command = record.command.trim();
                 if command != repro.command.trim()
@@ -4699,6 +4750,53 @@ mod tests {
             functionality_config(&serde_json::json!({})),
             FunctionalityConfig::default()
         );
+    }
+
+    /// A finding the runner reproduced itself, on the full build, with an
+    /// agreeing replay, is confirmed for the fix step with the harness's
+    /// rerun as its reproduction; one only extracted, unreproduced, or
+    /// whose replay disagreed is not. With a walk's agreed reproduction
+    /// too, the walk's is run and the runner's is a variant.
+    #[test]
+    fn a_runner_reproduction_with_an_agreeing_replay_confirms_a_finding() {
+        let rerun = "sh .lyrik/state/runs/r/staging/cexec/case-000/rerun.sh";
+        let finding = |status: &str, replay: &str, rerun: Option<&str>| {
+            let mut e = serde_json::json!({"status": status, "replay": replay,
+                "kind": "double-free", "location": "lib/vauth/gsasl.c:58"});
+            if let Some(r) = rerun {
+                e["rerun"] = serde_json::json!(r);
+            }
+            serde_json::json!({"stable_id": "double_free::lib/vauth/gsasl.c:58",
+                "location": {"file": "lib/vauth/gsasl.c", "line_start": 58},
+                "executed_reproduction": e})
+        };
+        let body = |f: Value, reproductions: Value| serde_json::json!({"target_sha": "abc", "findings": [f], "reproductions": reproductions});
+        let c = confirmed_findings(&body(
+            finding("reproduced", "agreed", Some(rerun)),
+            serde_json::json!([]),
+        ));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].reproduction.command, rerun);
+        assert_eq!(c[0].reproduction.code_revision, "abc");
+        assert!(c[0].reproduction.observed.contains("double-free"));
+        for (status, replay, r) in [
+            ("reproduced", "agreed", None),
+            ("not_reproduced", "agreed", Some(rerun)),
+            ("reproduced", "the replay disagreed: x", Some(rerun)),
+        ] {
+            assert!(
+                confirmed_findings(&body(finding(status, replay, r), serde_json::json!([])))
+                    .is_empty()
+            );
+        }
+        let walk = serde_json::json!([{"walk": "fuzz-walk", "file": "repro-001.json",
+            "stable_id": "double_free::lib/vauth/gsasl.c:58", "command": REPRO, "expected": "fails",
+            "observed": "failed", "outcome": "reproduced", "code_revision": "abc",
+            "replay": {"command_run": REPRO, "observed": "failed", "outcome": "reproduced"},
+            "agreement": true}]);
+        let both = confirmed_findings(&body(finding("reproduced", "agreed", Some(rerun)), walk));
+        assert_eq!(both[0].reproduction.command, REPRO);
+        assert_eq!(both[0].others[0].command, rerun);
     }
 
     /// The root-cause analysis is made before the patch and handed to the

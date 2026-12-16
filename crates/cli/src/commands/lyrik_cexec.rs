@@ -344,6 +344,11 @@ pub struct Executed {
     /// generated sources and objects, by their paths in the build.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated: Vec<String>,
+    /// The command that rebuilds this harness against the cited file as
+    /// a copy of the project has it, and runs it, from the copy's root:
+    /// the fix step's reproduction, on the full build only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun: Option<String>,
 }
 
 impl Executed {
@@ -363,6 +368,7 @@ impl Executed {
             attempts: Vec::new(),
             build_options: Vec::new(),
             generated: Vec::new(),
+            rerun: None,
         }
     }
 
@@ -2397,6 +2403,9 @@ struct Generated {
     sources: Vec<String>,
     /// The symbols the objects define.
     symbols: HashSet<String>,
+    /// The build's own commands that make the objects from the file, as
+    /// `make -n` gives them, run in the build's `out/`.
+    remake: Vec<String>,
 }
 
 /// The rules of a makefile: each rule's targets and prerequisites, its
@@ -2518,8 +2527,15 @@ async fn generated_by(
         ));
     }
     let base = format!("/workspace/{}/out", build.dir.display());
+    let remake_cmd = match build.builder {
+        Builder::Configure => format!(
+            "make -n -W ../src/{file} {} 2>/dev/null | grep -v '^make' > generated.remake; ",
+            objects.join(" ")
+        ),
+        Builder::Cmake => ": > generated.remake; ".to_string(),
+    };
     let command = format!(
-        "cd {base} && nm --defined-only {} 2>/dev/null \
+        "cd {base} && {remake_cmd}nm --defined-only {} 2>/dev/null \
          | awk 'NF == 3 && $2 ~ /^[TtWw]$/ {{ print $3 }}' | sort -u > generated.syms; \
          echo mapped=$?",
         objects.join(" ")
@@ -2536,10 +2552,18 @@ async fn generated_by(
             objects.join(", ")
         ));
     }
+    let remake = std::fs::read_to_string(out.join("generated.remake"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
     Ok(Generated {
         objects,
         sources,
         symbols,
+        remake,
     })
 }
 
@@ -2628,6 +2652,69 @@ fn sandbox_libraries(libraries: &[String]) -> String {
     )
 }
 
+/// The sanitizer flags a harness is built with.
+const SANITIZE: &str = "-fsanitize=address,undefined -fno-omit-frame-pointer -g";
+
+/// The sanitizer settings a harness runs under.
+const SANITIZER_ENV: &str = "ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:allocator_may_return_null=1:\
+     fast_unwind_on_malloc=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1";
+
+/// The file a case's rerun script is written to, in its directory.
+pub const RERUN_FILE: &str = "rerun.sh";
+
+/// A case's rerun script: run from the root of a copy of the project, it
+/// makes the harness from the copy's own source (`prepare`), prints the
+/// reach value once the harness is built and about to run, and runs it
+/// under the sanitizers, exiting with the harness's status. A build that
+/// fails prints no reach value: the run never reached its attack.
+fn rerun_script(
+    stable_id: &str,
+    case: &str,
+    prepare: &str,
+    link_first: &str,
+    flags: &str,
+    link: &str,
+) -> String {
+    format!(
+        "#!/bin/sh\n\
+         # The runner's harness for {stable_id}, rebuilt from the copy it runs in.\n\
+         set -u\n\
+         copy=$(pwd)\n\
+         t=$(mktemp -d)\n\
+         if ! {{ {prepare} && cc {SANITIZE} -O0 -w {flags} -c \"$t/harness.c\" -o \"$t/harness.o\" \
+         && cc {SANITIZE} \"$t/harness.o\" {link_first} $( [ -f /workspace/{case}/stubs.o ] && \
+         echo /workspace/{case}/stubs.o ) -Wl,--allow-multiple-definition {link} -o \"$t/harness\"; }} \
+         > \"$t/build.log\" 2>&1; then\n\
+         \thead -5 \"$t/build.log\" >&2\n\texit 2\nfi\n\
+         echo \"$LYRIK_REACHED\"\n\
+         cd \"$t\" && {SANITIZER_ENV} timeout {RUN_SECONDS} ./harness\n"
+    )
+}
+
+/// Write a C case's rerun script: the harness includes the cited file by
+/// its path in the build's copy of the source, and the script points that
+/// include at the copy's own file. The command that runs it, from a
+/// copy's root.
+fn write_c_rerun(
+    target: &Path,
+    dir: &Path,
+    build: &Build,
+    stable_id: &str,
+    file: &str,
+    flags: &str,
+    link: &str,
+) -> Option<String> {
+    let case = dir.display().to_string();
+    let from = format!("/workspace/{}/src/{file}", build.dir.display());
+    let prepare = format!(
+        "sed 's|^#include \"{from}\"|#include \"'\"$copy\"'/{file}\"|' /workspace/{case}/harness.c \
+         > \"$t/harness.c\""
+    );
+    let script = rerun_script(stable_id, &case, &prepare, "", flags, link);
+    std::fs::write(target.join(dir).join(RERUN_FILE), script).ok()?;
+    Some(format!("sh {case}/{RERUN_FILE}"))
+}
+
 /// The command that runs a built harness in `w`, its working directory
 /// in the sandbox. ASan unwinds allocation and free stacks the slow way
 /// (`fast_unwind_on_malloc=0`), so a `freed by` stack is whole through a
@@ -2651,7 +2738,7 @@ async fn build_and_run(
     link: &str,
 ) -> Result<(String, String), String> {
     let w = format!("/workspace/{}", dir.display());
-    let san = "-fsanitize=address,undefined -fno-omit-frame-pointer -g";
+    let san = SANITIZE;
     let build = |extra: &str| {
         format!(
             "cd {w} && cc {san} -O0 -w {compile} -c harness.c -o harness.o > compile.err 2>&1 && \
@@ -3094,6 +3181,42 @@ fn headers_for_driver(target: &Path, build: &Build, driver: &Driver) -> Vec<Stri
     out
 }
 
+/// Write a generated-code case's rerun script: the build's own commands
+/// remake the objects from the copy's generator, in the build's `out/`,
+/// and the harness links them ahead of the libraries. `None` where the
+/// build gave no such commands (a CMake build).
+#[allow(clippy::too_many_arguments)]
+fn write_generated_rerun(
+    target: &Path,
+    dir: &Path,
+    build: &Build,
+    made: &Generated,
+    stable_id: &str,
+    file: &str,
+    flags: &str,
+    link: &str,
+) -> Option<String> {
+    if made.remake.is_empty() {
+        return None;
+    }
+    let case = dir.display().to_string();
+    let from = format!("../src/{file}");
+    let remake: Vec<String> = made
+        .remake
+        .iter()
+        .map(|c| c.replace(&from, &format!("\"$copy/{file}\"")))
+        .collect();
+    let out = format!("/workspace/{}/out", build.dir.display());
+    let prepare = format!(
+        "( cd {out} && {} ) && cp /workspace/{case}/harness.c \"$t/harness.c\"",
+        remake.join(" && ")
+    );
+    let first: Vec<String> = made.objects.iter().map(|o| format!("{out}/{o}")).collect();
+    let script = rerun_script(stable_id, &case, &prepare, &first.join(" "), flags, link);
+    std::fs::write(target.join(dir).join(RERUN_FILE), script).ok()?;
+    Some(format!("sh {case}/{RERUN_FILE}"))
+}
+
 /// The executed reproduction of a finding in a file that is not C: the
 /// full build that keeps the code the build generates, what it made
 /// from the file, and the driver, through the public API, built against
@@ -3158,7 +3281,19 @@ async fn run_generated(
     );
     ex.path = Some("full_build".into());
     match build_and_run(sandbox, target, dir, &flags, &link).await {
-        Ok((first, replay)) => settle_generated(ex, &first, &replay, &made, classes),
+        Ok((first, replay)) => {
+            ex.rerun = write_generated_rerun(
+                target,
+                dir,
+                &build,
+                &made,
+                &ex.stable_id,
+                &ex.file,
+                &flags,
+                &link,
+            );
+            settle_generated(ex, &first, &replay, &made, classes)
+        }
         Err(why) => {
             ex.path = None;
             ex.not_reproduced(format!("full build: {why}"))
@@ -3264,6 +3399,7 @@ pub async fn run(
         }
         // The full build, then the extraction.
         let mut attempt: Option<(&'static str, String, String, String)> = None;
+        let mut full: Option<Build> = None;
         match full_build(sandbox, target, &rel_dir, &options, &mut build_cache, false).await {
             Ok(build) => match check_api(&driver, &function, &build.api) {
                 Err(why) => ex.attempts.push(format!("full build: {why}")),
@@ -3283,6 +3419,7 @@ pub async fn run(
                                 libs.join(" ")
                             );
                             ex.build_options.clone_from(&build.options);
+                            full = Some(build.clone());
                             attempt = Some(("full_build", src, flags, link));
                         }
                         None => ex.attempts.push(format!(
@@ -3298,7 +3435,22 @@ pub async fn run(
         if let Some((path, src, flags, link)) = attempt.take() {
             let _ = std::fs::write(target.join(&dir).join("harness.c"), &src);
             match build_and_run(sandbox, target, &dir, &flags, &link).await {
-                Ok(r) => result = Some((path, r)),
+                Ok(r) => {
+                    // The fix step's reproduction: this harness, rebuilt
+                    // against the cited file of whichever copy it runs in.
+                    if let Some(build) = &full {
+                        ex.rerun = write_c_rerun(
+                            target,
+                            &dir,
+                            build,
+                            &case.stable_id,
+                            &case.file,
+                            &flags,
+                            &link,
+                        );
+                    }
+                    result = Some((path, r));
+                }
                 Err(why) => ex.attempts.push(format!("full build: {why}")),
             }
         }
@@ -4568,6 +4720,7 @@ lyrik-exit=1\n";
                 .into_iter()
                 .map(String::from)
                 .collect(),
+            remake: Vec::new(),
         };
         let (kind, location, function) = judge_generated(SEGV, &made).unwrap();
         assert_eq!(kind, "SEGV on the guard page after input 0 (READ)");
@@ -4701,6 +4854,87 @@ lyrik-exit=1\n";
         ] {
             assert!(!header_of_build(tmp.path(), &build, bad), "{bad}");
         }
+    }
+
+    /// A full-build harness leaves a rerun script for the fix step: from a
+    /// copy's root it builds the harness against the copy's own cited file
+    /// (C) or remakes the generated objects from the copy's generator with
+    /// the build's own commands, prints the reach value only once the
+    /// harness is built, and runs it under the sanitizers.
+    #[test]
+    fn a_full_build_harness_leaves_a_rerun_script_for_the_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = Build {
+            dir: PathBuf::from(".lyrik/state/runs/r/staging/cexec/build"),
+            builder: Builder::Configure,
+            api: HashSet::new(),
+            options: Vec::new(),
+        };
+        let dir = PathBuf::from(".lyrik/state/runs/r/staging/cexec/case-000");
+        std::fs::create_dir_all(tmp.path().join(&dir)).unwrap();
+        let cmd = write_c_rerun(
+            tmp.path(),
+            &dir,
+            &build,
+            "double_free::lib/vauth/gsasl.c:58",
+            "lib/vauth/gsasl.c",
+            "-I/x",
+            "-lz",
+        )
+        .unwrap();
+        assert_eq!(cmd, format!("sh {}/rerun.sh", dir.display()));
+        let script = std::fs::read_to_string(tmp.path().join(&dir).join(RERUN_FILE)).unwrap();
+        assert!(script.contains(
+            "s|^#include \"/workspace/.lyrik/state/runs/r/staging/cexec/build/src/lib/vauth/gsasl.c\"|\
+             #include \"'\"$copy\"'/lib/vauth/gsasl.c\"|"
+        ), "{script}");
+        let built = script.find("-o \"$t/harness\"").unwrap();
+        let reach = script.find("echo \"$LYRIK_REACHED\"").unwrap();
+        let run = script.find("./harness").unwrap();
+        assert!(built < reach && reach < run, "{script}");
+        assert!(
+            script.contains("exit 2"),
+            "a failed build prints no reach value"
+        );
+        assert!(script.contains("halt_on_error=1"));
+
+        let made = Generated {
+            objects: vec!["crypto/aes/libcrypto-lib-aes-cfb-avx512.o".into()],
+            sources: vec!["crypto/aes/aes-cfb-avx512.s".into()],
+            symbols: HashSet::new(),
+            remake: vec![
+                "CC=\"gcc\" /usr/bin/perl ../src/crypto/aes/asm/aes-cfb-avx512.pl \"elf\" crypto/aes/aes-cfb-avx512.s".into(),
+                "gcc -c -o crypto/aes/libcrypto-lib-aes-cfb-avx512.o crypto/aes/aes-cfb-avx512.s".into(),
+            ],
+        };
+        let cmd = write_generated_rerun(
+            tmp.path(),
+            &dir,
+            &build,
+            &made,
+            "oob::crypto/aes/asm/aes-cfb-avx512.pl:503",
+            "crypto/aes/asm/aes-cfb-avx512.pl",
+            "-I/x",
+            "-lz",
+        )
+        .unwrap();
+        assert!(cmd.ends_with("rerun.sh"));
+        let script = std::fs::read_to_string(tmp.path().join(&dir).join(RERUN_FILE)).unwrap();
+        assert!(
+            script.contains("/usr/bin/perl \"$copy/crypto/aes/asm/aes-cfb-avx512.pl\""),
+            "{script}"
+        );
+        assert!(!script.contains("../src/crypto/aes/asm"), "{script}");
+        assert!(script.contains(
+            "/workspace/.lyrik/state/runs/r/staging/cexec/build/out/crypto/aes/libcrypto-lib-aes-cfb-avx512.o"
+        ), "{script}");
+        let none = Generated {
+            remake: Vec::new(),
+            ..made
+        };
+        assert!(
+            write_generated_rerun(tmp.path(), &dir, &build, &none, "x", "a.pl", "", "").is_none()
+        );
     }
 
     /// The guarded driver places each input so that its last byte sits
