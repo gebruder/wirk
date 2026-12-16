@@ -1284,6 +1284,9 @@ own, apart from "never reached the attack". For a command any of whose runs
 printed its assertion value, a patched-copy run that reached the attack and
 was ended before the assertion with a non-zero exit is a refusal by the
 target: it holds, recorded as `refused_by_target`, established by execution.
+A run so ended whose output carries a sanitizer report or a fatal signal
+(`ERROR: AddressSanitizer`, a UBSan `runtime error:`, `Segmentation fault`,
+`Aborted`) is the defect showing itself mid-attack, and reads as shown.
 The same in the baseline or reverted copy shows nothing there and is
 `inconclusive`. A command none of whose runs printed the assertion value is
 read as before the second value existed: reached and non-zero is the defect

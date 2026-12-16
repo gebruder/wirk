@@ -225,20 +225,42 @@ pub fn asserts(runs: &[&Run]) -> bool {
         .any(|r| matches!(r, Run::Done { asserted: true, .. }))
 }
 
+/// What a run's output shows of a sanitizer report or a fatal signal:
+/// the memory-safety defect showing itself mid-attack, which by its nature
+/// never gets to an assertion.
+fn crashed(output: &str) -> bool {
+    const MARKS: &[&str] = &[
+        "ERROR: AddressSanitizer",
+        "ERROR: LeakSanitizer",
+        "WARNING: MemorySanitizer",
+        "WARNING: ThreadSanitizer",
+        ": runtime error: ",
+        "Segmentation fault",
+        "Bus error",
+        "Aborted",
+        "Illegal instruction",
+    ];
+    MARKS.iter().any(|m| output.contains(m))
+}
+
 /// What a run showed, under the assertion contract when `contract` is
 /// set: reached and asserted, its exit status decides; reached and not
-/// asserted, with a non-zero exit, the target refused the attack; reached
-/// and not asserted with a zero exit says nothing. Without the contract,
-/// as [`poc`] reads it.
+/// asserted, with a non-zero exit, either the defect showed itself as a
+/// sanitizer report or a fatal signal (shown), or the target refused the
+/// attack (an exception, an exit); reached and not asserted with a zero
+/// exit says nothing. Without the contract, as [`poc`] reads it.
 pub fn poc_under(run: &Run, contract: bool) -> Poc {
     match run {
         Run::Done {
             success,
             reached: true,
             asserted: false,
+            output,
             ..
         } if contract => {
-            if *success {
+            if !*success && crashed(output) {
+                Poc::Shown
+            } else if *success {
                 Poc::Inconclusive(format!(
                     "it reached its attack and exited zero without printing its {ASSERTED} value"
                 ))
@@ -2877,6 +2899,24 @@ pub(crate) mod tests {
         assert_eq!(outcome(shown, (true, true, true)).0, "held");
         assert_eq!(outcome(shown, (false, true, true)).0, "open");
         assert_eq!(outcome(shown, (false, false, false)).0, "inconclusive");
+        // A sanitizer report between the attack and the assertion is the
+        // defect showing itself, not a refusal.
+        let asan = Run::Done {
+            success: false,
+            output: "==17==ERROR: AddressSanitizer: double-free on 0x1".into(),
+            seq: 0,
+            reached: true,
+            asserted: false,
+        };
+        assert_eq!(poc_under(&asan, true), Poc::Shown);
+        let thrown = Run::Done {
+            success: false,
+            output: "PHP Fatal error:  Uncaught Exception: forbidden".into(),
+            seq: 0,
+            reached: true,
+            asserted: false,
+        };
+        assert_eq!(poc_under(&thrown, true), Poc::Refused);
         // Refused in the baseline: the attack shows nothing there.
         assert_eq!(
             outcome((false, true, false), (true, true, true)).0,
