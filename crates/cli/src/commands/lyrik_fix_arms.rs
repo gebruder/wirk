@@ -49,7 +49,7 @@ pub const REACHED: &str = wirken_agent::sandbox::REACH_ENV;
 /// the patch is then applied again.
 ///
 /// A side-blind command may contain none of these words.
-const SIDE_WORDS: [&str; 3] = ["baseline", "patched", "reverted"];
+const SIDE_WORDS: [&str; 4] = ["baseline", "patched", "reverted", "poisoned"];
 
 /// The directory under `staging/fix/` that holds the shared baseline.
 pub const SHARED_DIR: &str = "_shared";
@@ -229,6 +229,11 @@ pub fn asserts(runs: &[&Run]) -> bool {
 /// the memory-safety defect showing itself mid-attack, which by its nature
 /// never gets to an assertion.
 fn crashed(output: &str) -> bool {
+    crash_kind(output).is_some()
+}
+
+/// The first sanitizer report or fatal signal in `output`.
+fn crash_kind(output: &str) -> Option<&'static str> {
     const MARKS: &[&str] = &[
         "ERROR: AddressSanitizer",
         "ERROR: LeakSanitizer",
@@ -240,7 +245,7 @@ fn crashed(output: &str) -> bool {
         "Aborted",
         "Illegal instruction",
     ];
-    MARKS.iter().any(|m| output.contains(m))
+    MARKS.iter().copied().find(|m| output.contains(m))
 }
 
 /// What a run showed, under the assertion contract when `contract` is
@@ -1039,6 +1044,319 @@ pub enum VariantSource {
     Agent,
 }
 
+/// Whether a variant's harness runs the target's code, as its runs show:
+/// the same command in the baseline copy and in the poisoned copy, where
+/// every target file it could load fails as soon as it is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Execution {
+    /// Its poisoned run went differently: it loads or calls the target.
+    Executed,
+    /// Its poisoned run went exactly as its baseline run did: it reads,
+    /// greps or parses the source and runs none of it.
+    StaticCheck,
+    /// No poisoned run, or no baseline run that reached its attack, to
+    /// compare.
+    Unchecked,
+}
+
+/// What a variant's baseline and poisoned runs of `command` show of
+/// whether it runs the target's code. A run that reached its attack in
+/// the baseline and went the same way (reach, assertion, exit, sanitizer
+/// report or fatal signal) with every target file it could load poisoned,
+/// and never printed the poison's mark, never touched the target's code.
+pub fn execution_of(log: &Log, layout: &Layout, command: &str) -> Execution {
+    let base = log.run(&layout.in_copy("baseline", command));
+    let poisoned = log.run(&layout.in_copy("poisoned", command));
+    match (&base, &poisoned) {
+        (
+            Run::Done {
+                reached: true,
+                asserted: b_a,
+                success: b_s,
+                output: b_out,
+                ..
+            },
+            Run::Done {
+                reached: p_r,
+                asserted: p_a,
+                success: p_s,
+                output: p_out,
+                ..
+            },
+        ) => {
+            let ran_poison = p_out.contains(POISON_MARK);
+            if !ran_poison
+                && *p_r
+                && p_a == b_a
+                && p_s == b_s
+                && crash_kind(b_out) == crash_kind(p_out)
+            {
+                Execution::StaticCheck
+            } else {
+                Execution::Executed
+            }
+        }
+        (Run::Done { reached: true, .. }, Run::TimedOut | Run::Disagree) => Execution::Executed,
+        _ => Execution::Unchecked,
+    }
+}
+
+/// What a poisoned file carries, and what a run prints when the poison
+/// itself ran.
+pub const POISON_MARK: &str = "lyrik: poisoned to tell running the code from reading it";
+
+/// A target file's text, poisoned by its kind: a first statement that
+/// fails as soon as the file is loaded or compiled, and one at the start of
+/// every function body, so a harness that copies a function out of the
+/// file and runs it fails too. The text a reading harness looks for is all
+/// still there.
+pub fn poisoned_text(path: &Path, text: &str) -> String {
+    let m = POISON_MARK;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let after_shebang = |text: &str, line: &str| match text.strip_prefix("#!") {
+        Some(_) => {
+            let cut = text.find('\n').map(|n| n + 1).unwrap_or(text.len());
+            let (head, tail) = text.split_at(cut);
+            format!("{head}{line}\n{tail}")
+        }
+        None => format!("{line}\n{text}"),
+    };
+    match ext.as_str() {
+        "php" | "inc" | "phtml" | "module" => {
+            let text = after_function_brace(text, &format!(" throw new \\Error('{m}');"));
+            match text.find("<?php") {
+                Some(at) => {
+                    let (head, tail) = text.split_at(at + "<?php".len());
+                    format!("{head} throw new \\Error('{m}');{tail}")
+                }
+                None => format!("<?php throw new \\Error('{m}'); ?>{text}"),
+            }
+        }
+        "py" => {
+            let text = after_lines(
+                text,
+                |t| (t.starts_with("def ") || t.starts_with("async def ")) && t.ends_with(':'),
+                &format!("raise SystemExit('{m}')"),
+                true,
+            );
+            after_shebang(&text, &format!("raise SystemExit('{m}')"))
+        }
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => {
+            let text = after_function_brace(text, &format!(" throw new Error('{m}');"));
+            after_shebang(&text, &format!("throw new Error('{m}');"))
+        }
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => {
+            format!("#error {m}\n{}", after_c_function_brace(text))
+        }
+        "s" => format!("#error {m}\n{text}"),
+        "pl" | "pm" => {
+            let text = after_lines(
+                text,
+                |t| t.starts_with("sub ") && t.ends_with('{'),
+                &format!("die '{m}';"),
+                false,
+            );
+            after_shebang(&text, &format!("die '{m}';"))
+        }
+        "rb" => {
+            let text = after_lines(
+                text,
+                |t| t.starts_with("def "),
+                &format!("raise '{m}'"),
+                true,
+            );
+            after_shebang(&text, &format!("raise '{m}'"))
+        }
+        "sh" | "bash" => {
+            let text = after_lines(
+                text,
+                |t| t.ends_with('{') && (t.contains("()") || t.starts_with("function ")),
+                &format!("echo '{m}' >&2; exit 99"),
+                false,
+            );
+            after_shebang(&text, &format!("echo '{m}' >&2; exit 99"))
+        }
+        _ => format!("{m}\n{text}"),
+    }
+}
+
+/// `stmt` after the opening brace of every `function` body: past the
+/// parameter list, up to the first `{`; a declaration that reaches `;`
+/// first has no body.
+fn after_function_brace(text: &str, stmt: &str) -> String {
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let find = |from: usize, want: &dyn Fn(u8) -> bool| {
+        b.iter().skip(from).position(|c| want(*c)).map(|n| n + from)
+    };
+    let key = b"function";
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() + 64);
+    let mut copied = 0;
+    let mut i = 0;
+    while let Some(at) = b
+        .windows(key.len())
+        .skip(i)
+        .position(|w| w == key)
+        .map(|n| n + i)
+    {
+        i = at + key.len();
+        if (at > 0 && b.get(at - 1).is_some_and(|c| word(*c))) || b.get(i).is_some_and(|c| word(*c))
+        {
+            continue;
+        }
+        let Some(open) = find(i, &|c| c == b'(') else {
+            break;
+        };
+        let mut depth = 0usize;
+        let mut close = None;
+        for (k, c) in b.iter().enumerate().skip(open) {
+            match c {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else { break };
+        let Some(brace) = find(close, &|c| c == b'{' || c == b';') else {
+            break;
+        };
+        if b.get(brace) == Some(&b'{') {
+            out.extend(b.iter().take(brace + 1).skip(copied));
+            out.extend(stmt.as_bytes());
+            copied = brace + 1;
+        }
+        i = brace + 1;
+    }
+    out.extend(b.iter().skip(copied));
+    // Only ASCII went in, at ASCII bytes: the text stays UTF-8.
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `stmt` after every C function's opening brace: a `{` alone in the
+/// first column after a line that ends with `)`, or a line in the first
+/// column that ends with `) {`.
+fn after_c_function_brace(text: &str) -> String {
+    let stmt = "__builtin_trap();";
+    let mut out = String::with_capacity(text.len());
+    let mut last = "";
+    for line in text.split_inclusive('\n') {
+        out.push_str(line);
+        let t = line.trim_end();
+        let one_line = !t.starts_with(char::is_whitespace)
+            && !t.starts_with(['#', '/', '*', '}'])
+            && t.ends_with('{')
+            && t.trim_end_matches('{').trim_end().ends_with(')')
+            && !t.contains('=');
+        if (t == "{" && last.ends_with(')')) || one_line {
+            if !line.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(stmt);
+            out.push('\n');
+        }
+        if !t.trim().is_empty() {
+            last = t;
+        }
+    }
+    out
+}
+
+/// `stmt` on its own line after every line `opens` matches (trimmed). With
+/// `indent`, at the body's indentation: the next line's when it is
+/// deeper, four spaces past the opening line's otherwise.
+fn after_lines(text: &str, opens: impl Fn(&str) -> bool, stmt: &str, indent: bool) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let lead = |l: &str| l.len() - l.trim_start().len();
+    let mut out = String::with_capacity(text.len());
+    for (n, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        if !opens(line.trim()) {
+            continue;
+        }
+        if !line.ends_with('\n') {
+            out.push('\n');
+        }
+        let pad = if indent {
+            let own: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            match lines.iter().skip(n + 1).find(|l| !l.trim().is_empty()) {
+                Some(next) if lead(next) > own.len() => {
+                    next.chars().take_while(|c| c.is_whitespace()).collect()
+                }
+                _ => format!("{own}    "),
+            }
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("{pad}{stmt}\n"));
+    }
+    out
+}
+
+/// Make `poisoned` a copy of `baseline` with each of `files` (paths from
+/// the copy's root) poisoned. A file not in the copy, under `.lyrik/`, or
+/// not text is left out. The poisoned files, in order.
+pub fn make_poisoned(
+    baseline: &Path,
+    poisoned: &Path,
+    files: &[String],
+) -> std::io::Result<Vec<String>> {
+    if std::fs::symlink_metadata(poisoned).is_ok() {
+        std::fs::remove_dir_all(poisoned)?;
+    }
+    super::lyrik_replay::copy_tree(baseline, poisoned)?;
+    let mut done = Vec::new();
+    for f in files {
+        let plain = Path::new(f)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain || f.starts_with(".lyrik") || done.contains(f) {
+            continue;
+        }
+        let path = poisoned.join(f);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        std::fs::write(&path, poisoned_text(&path, &text))?;
+        done.push(f.clone());
+    }
+    Ok(done)
+}
+
+/// The target files a variant's own script names by their path from the
+/// project root, as `root` holds them: the files it may load.
+pub fn files_named_by(script: &str, root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in script.split(|c: char| !(c.is_ascii_alphanumeric() || "._/-".contains(c))) {
+        let word = word.trim_start_matches("./").trim_matches('/');
+        if word.len() < 3
+            || !word.contains('.')
+            || word.starts_with(".lyrik")
+            || word.contains("..")
+            || out.iter().any(|w| w == word)
+        {
+            continue;
+        }
+        if root.join(word).is_file() {
+            out.push(word.to_string());
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
 /// One variant the arm reads. It exists because a script exists and
 /// ran, not because an agent listed it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1074,6 +1392,9 @@ pub struct VariantResult {
     /// `open_by_configuration` variant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opt_out: Option<String>,
+    /// Whether its harness runs the target's code. Only an `executed`
+    /// variant is held or open.
+    pub execution: Execution,
 }
 
 fn poc_word(p: &Poc) -> String {
@@ -1419,6 +1740,7 @@ pub fn variant_arm(
         minimum,
         opt_out,
         &|command, contract| patched_poc(log, layout, command, contract),
+        &|spec| execution_of(log, layout, &spec.command),
     )
 }
 
@@ -1436,6 +1758,7 @@ pub fn variant_arm_in(
     minimum: usize,
     opt_out: &dyn Fn(&VariantSpec) -> Option<String>,
     patched_run: &dyn Fn(&str, bool) -> Poc,
+    execution: &dyn Fn(&VariantSpec) -> Execution,
 ) -> (ArmResult, Vec<UntestedPath>, Vec<VariantResult>) {
     let mut reasons = Vec::new();
     let mut failed = false;
@@ -1443,6 +1766,7 @@ pub fn variant_arm_in(
     let mut held: Vec<&VariantSpec> = Vec::new();
     let mut results = Vec::with_capacity(specs.len());
     for v in specs {
+        let ran_code = execution(v);
         let result = |baseline: &Poc, patched: &Poc, outcome: &'static str| VariantResult {
             id: v.id.clone(),
             source: v.source,
@@ -1452,6 +1776,7 @@ pub fn variant_arm_in(
             patched: poc_word(patched),
             outcome,
             opt_out: None,
+            execution: ran_code,
         };
         let unread = Poc::NotRun("not read".into());
         if v.source == VariantSource::Agent && names_a_copy(&v.command.replace(&layout.dir, "")) {
@@ -1478,6 +1803,31 @@ pub fn variant_arm_in(
         ran_any |= [&base, &patched]
             .iter()
             .any(|o| !matches!(o, Poc::NotRun(_)));
+        // Only a harness that runs the target's code is evidence: one that
+        // reads the source is kept on the record and never held or open.
+        let would_count = base == Poc::Shown || patched == Poc::Shown;
+        match ran_code {
+            _ if !would_count => {}
+            Execution::Executed => {}
+            Execution::StaticCheck => {
+                reasons.push(format!(
+                    "variant {}: a static check: it ran the same with the target's files \
+                     poisoned, so it reads the source and runs none of it; it is not counted",
+                    v.id
+                ));
+                results.push(result(&base, &patched, "static_check"));
+                continue;
+            }
+            Execution::Unchecked => {
+                reasons.push(format!(
+                    "variant {}: nothing shows its harness runs the target's code (no poisoned \
+                     run, or no baseline run that reached its attack); it is not counted",
+                    v.id
+                ));
+                results.push(result(&base, &patched, "unchecked"));
+                continue;
+            }
+        }
         // Shown in both copies under a setting the operator declared
         // an explicit opt-out of the control: the variant works because
         // the control is switched off, which no patch to the control
@@ -2777,6 +3127,25 @@ pub(crate) mod tests {
             .any(|l| l.trim() == REACHED)
     }
 
+    /// For a baseline run of a fixture, the same command in the poisoned
+    /// copy as a harness that runs the target's code goes there: ended
+    /// before its attack. Fixtures model executed variants unless a test
+    /// says otherwise.
+    pub(crate) fn poisoned_twin(layout: &Layout, command: &str) -> Option<Observed> {
+        let base = format!("cd {} && ", layout.copy("baseline"));
+        let rest = command.strip_prefix(&base)?;
+        Some(Observed {
+            seq: 0,
+            command: format!("cd {} && {rest}", layout.copy("poisoned")),
+            success: false,
+            output: "Error: lyrik: poisoned".into(),
+            ran: true,
+            timed_out: false,
+            reached: false,
+            asserted: false,
+        })
+    }
+
     struct Runs(Vec<Observed>);
 
     impl Runs {
@@ -2784,6 +3153,7 @@ pub(crate) mod tests {
             Self(Vec::new())
         }
         fn add(&mut self, command: String, success: bool, output: &str) -> &mut Self {
+            let twin = poisoned_twin(&layout(), &command);
             self.0.push(Observed {
                 seq: self.0.len(),
                 command,
@@ -2794,6 +3164,10 @@ pub(crate) mod tests {
                 reached: fixture_reached(output),
                 asserted: false,
             });
+            if let Some(t) = twin {
+                let seq = self.0.len();
+                self.0.push(Observed { seq, ..t });
+            }
             self
         }
         /// The setup and the runs of a patch that works: the baseline
@@ -2878,6 +3252,7 @@ pub(crate) mod tests {
                     patched.1,
                     patched.2,
                 ),
+                obs(3, layout.in_copy("poisoned", cmd), false, false, false),
             ];
             let (_, _, results) = variant_arm(
                 &Log(&log),
@@ -3526,6 +3901,132 @@ pub(crate) mod tests {
             variant_arm(&Log(&r.0), &l, &specs[..1], Ok(None), REPRO, 1, &|_| None);
         assert_eq!(arm.state, ArmState::Fail);
         assert_eq!(results[0].outcome, "introduced");
+    }
+
+    /// A harness whose poisoned run reached its attack and ended as its
+    /// baseline run did ran none of the target: it is a static check and
+    /// neither held nor open. With no poisoned run it is unchecked.
+    #[test]
+    fn a_variant_counts_only_when_its_harness_runs_the_target() {
+        let l = layout();
+        let spec = agent_spec("v1", "p1");
+        let judge = |poisoned: Option<(bool, &str)>, patched_shown: bool| {
+            let mut log = Vec::new();
+            let mut push = |command: String, success: bool, output: String| {
+                log.push(Observed {
+                    seq: log.len(),
+                    reached: fixture_reached(&output),
+                    command,
+                    success,
+                    output,
+                    ran: true,
+                    timed_out: false,
+                    asserted: false,
+                })
+            };
+            push(l.apply(), true, String::new());
+            push(l.in_copy("baseline", &spec.command), false, shown());
+            push(
+                l.in_copy("patched", &spec.command),
+                !patched_shown,
+                if patched_shown { shown() } else { clean() },
+            );
+            if let Some((success, output)) = poisoned {
+                push(l.in_copy("poisoned", &spec.command), success, output.into());
+            }
+            let (arm, _, results) = variant_arm(
+                &Log(&log),
+                &l,
+                std::slice::from_ref(&spec),
+                Ok(None),
+                REPRO,
+                1,
+                &|_| None,
+            );
+            (arm.state, results[0].outcome, results[0].execution)
+        };
+        // Grepped the source: the poisoned copy changed nothing.
+        let same = shown();
+        for patched_shown in [false, true] {
+            assert_eq!(
+                judge(Some((false, &same)), patched_shown),
+                (
+                    ArmState::Inconclusive,
+                    "static_check",
+                    Execution::StaticCheck
+                )
+            );
+        }
+        // Loaded the code: it ended before its attack.
+        assert_eq!(
+            judge(Some((false, "Error: lyrik: poisoned")), false),
+            (ArmState::Pass, "held", Execution::Executed)
+        );
+        assert_eq!(
+            judge(Some((false, "Error: lyrik: poisoned")), true),
+            (ArmState::Fail, "open", Execution::Executed)
+        );
+        // Reached its attack and came out the other way: it ran the code.
+        assert_eq!(judge(Some((true, &clean())), false).2, Execution::Executed);
+        // The same reach, assertion and exit, but the poison's own mark is
+        // in its output, or another fatal signal than the baseline's.
+        let marked = format!("{}\nError: {POISON_MARK}", shown());
+        assert_eq!(judge(Some((false, &marked)), false).2, Execution::Executed);
+        let trapped = format!("{}\nIllegal instruction", shown());
+        assert_eq!(judge(Some((false, &trapped)), false).2, Execution::Executed);
+        assert_eq!(
+            judge(None, true),
+            (ArmState::Inconclusive, "unchecked", Execution::Unchecked)
+        );
+    }
+
+    #[test]
+    fn poisoning_a_file_keeps_its_text_and_fails_it_at_load() {
+        let p = |name: &str, text: &str| poisoned_text(Path::new(name), text);
+        let php = p("a.php", "<?php\nfunction f() {}\n");
+        assert!(php.starts_with("<?php throw new \\Error("), "{php}");
+        assert!(php.contains("\nfunction f() { throw new \\Error("), "{php}");
+        // Every body, past nested parentheses, and not a declaration's.
+        let php = p(
+            "c.php",
+            "<?php\nclass C {\n  abstract function a($x);\n  public function b($y = array(1)) : int {\n    return 1;\n  }\n}\n",
+        );
+        assert_eq!(php.matches("throw new").count(), 2, "{php}");
+        assert!(php.contains("abstract function a($x);\n"));
+        assert!(php.contains(": int { throw new \\Error("));
+        // A function copied out of a C file and compiled alone traps.
+        let c = p(
+            "gsasl.c",
+            "static int x = 1;\nbool is_supported(struct a *d,\n    const char *m)\n{\n  return 1;\n}\nvoid f(void) {\n}\n",
+        );
+        assert!(c.starts_with("#error "), "{c}");
+        assert!(
+            c.contains("    const char *m)\n{\n__builtin_trap();\n  return 1;"),
+            "{c}"
+        );
+        assert!(c.contains("void f(void) {\n__builtin_trap();\n}"), "{c}");
+        assert!(c.contains("static int x = 1;\nbool"));
+        let py = p("d.py", "class A:\n    def m(self):\n        return 1\n");
+        assert!(
+            py.contains("    def m(self):\n        raise SystemExit("),
+            "{py}"
+        );
+        assert!(p("t.phtml", "<b>x</b>").starts_with("<?php throw new \\Error("));
+        let py = p("m.py", "#!/usr/bin/env python3\nimport os\n");
+        assert!(
+            py.starts_with("#!/usr/bin/env python3\nraise SystemExit("),
+            "{py}"
+        );
+        assert!(py.ends_with("import os\n"));
+        assert!(p("m.js", "x()\n").starts_with("throw new Error("));
+        assert!(p("m.c", "int x;\n").starts_with("#error "));
+        assert!(p("m.pm", "1;\n").starts_with("die "));
+        assert!(p("m.rb", "x\n").starts_with("raise "));
+        let sh = p("s.sh", "#!/bin/sh\necho hi\n");
+        assert!(sh.starts_with("#!/bin/sh\necho "), "{sh}");
+        assert!(sh.contains("exit 99\necho hi\n"));
+        let other = p("conf.ini", "a=1\n");
+        assert!(other.ends_with("\na=1\n") && !other.starts_with("a=1"));
     }
 
     #[test]

@@ -1380,8 +1380,29 @@ The arms, in `arms` order:
   `agent`), its command, what the baseline and the patched run showed, and
   its outcome: `held`, `open` (shown in both: the patch does not cover it),
   `introduced` (shown in the patched copy only), `not_a_variant` (not shown
-  in the baseline) or `inconclusive`. A patched run counts only if the patch
+  in the baseline), `static_check`, `unchecked` or `inconclusive`. A patched run counts only if the patch
   was in the copy when it ran.
+  A variant counts only as executed evidence: its harness must run the
+  target's code. After the variants have run, the runner makes a third copy,
+  `poisoned`, from the baseline, with every target file the variant could
+  load poisoned: the finding's location and origin, the files the patch
+  touches, and every project file the variant's script names. Each file gets
+  a first statement that fails as soon as it is loaded or compiled (a throw
+  in PHP and JavaScript, `raise` in Python and Ruby, `die` in Perl, `#error`
+  in C, `exit 99` in a shell script), and every function body gets one too
+  (a trap in C), so a harness that copies a function out of the file and
+  runs it fails as well. The rest of the text is kept, so a harness that
+  reads the source finds what it looked for. Every variant that reached its
+  attack in the baseline runs again there. One that reaches its attack and
+  ends with the same assertion, exit, and sanitizer report or fatal signal
+  as in the baseline, without printing the poison's own message, ran none
+  of the target: its outcome is `static_check`. One with no poisoned
+  run to compare is `unchecked`. Neither is held, open or introduced, and
+  neither fails or passes the arm. `execution` on each variant says
+  `executed`, `static_check` or `unchecked`. The rule is the same for the
+  finding's other reproductions carried in as variants. The check is on the
+  files poisoned: a harness that runs target code in none of them reads as a
+  static check.
   When the reproduction arm passes and a variant is `open`, the record
   carries `partial` with `open_paths`, each path's id, description and
   command, and the first of `reasons` says so. The verdict is `rejected`.

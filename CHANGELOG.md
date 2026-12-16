@@ -12,6 +12,10 @@ tagged.
 
 ### Changed
 
+- A Lyrik variant counts only when its harness runs the target's code: the
+  runner reruns each variant in a copy with the target's files poisoned, and
+  one that runs the same there is recorded as a `static_check`, never held or
+  open ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - A Lyrik fix that neither touches the origin it was given nor explains, in
   `origin.json` with cites that check, why the origin cannot change, is sent
   back once in the revision round and rejected under the origin rule if the

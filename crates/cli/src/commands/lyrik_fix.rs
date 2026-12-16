@@ -462,6 +462,21 @@ pub struct ShownVariant {
     pub patched_output: String,
 }
 
+/// The target files a finding's variants are run with poisoned: the
+/// cited file, the origin, and every file the patch touches.
+pub fn poison_files(confirmed: &Confirmed, shape: &arms::PatchShape) -> Vec<String> {
+    let mut out: Vec<String> = ["location", "origin"]
+        .iter()
+        .filter_map(|k| arms::site(&confirmed.finding, k).map(|s| s.file))
+        .collect();
+    for f in &shape.files {
+        if !out.contains(f) {
+            out.push(f.clone());
+        }
+    }
+    out
+}
+
 /// How many more times the variant agent is asked for variants when fewer
 /// than the patch requires have run in both copies.
 pub const MORE_VARIANT_ASKS: usize = 2;
@@ -1051,6 +1066,21 @@ pub fn judge_combined(input: &CombinedInput) -> CombinedOutcome {
             },
             // The combined copy only ever holds the patches.
             &|command, contract| arms::poc_under(&log.run(command), contract),
+            // Whether a variant runs the target's code was shown in its
+            // member's own baseline and poisoned copies.
+            &|spec| {
+                let Some(v) = variants.iter().find(|v| v.spec.command == spec.command) else {
+                    return arms::Execution::Unchecked;
+                };
+                let Some(m) = input.members.iter().find(|m| m.rel_dir == v.member_dir) else {
+                    return arms::Execution::Unchecked;
+                };
+                arms::execution_of(
+                    &log,
+                    &layout_for(m.confirmed, input.run_id, m.rel_dir),
+                    &spec.command,
+                )
+            },
         );
         let functionality = arms::combined_functionality_arm(
             &log,
@@ -2902,7 +2932,11 @@ pub fn build_attack_prompt(
          `<patched>` is `{4}`, and `<up>` is `{5}`. Step records are in \
          `.lyrik/state/runs/{run_id}/findings.json`. \
          Write a proof of concept for at least {minimum} paths by different routes. The \
-         original reproduction's command is `{1}`; a variant is not that command. You have \
+         original reproduction's command is `{1}`; a variant is not that command. A variant \
+         must run the target's code: call it, load it or send a request into the copy, and \
+         print `LYRIK_REACHED` only after that code ran. The runner reruns every variant with \
+         the target's files poisoned; one that reads, greps or parses the source runs the \
+         same there, is recorded as a static check, and never counts. You have \
          {rounds} tool rounds.\n\n{already}\n\n\
          Finding:\n```json\n{2}\n```",
         layout.dir,
@@ -3055,6 +3089,10 @@ mod tests {
         }
 
         fn add(&mut self, command: String, success: bool, output: &str) {
+            let twin = super::arms::tests::poisoned_twin(
+                &Layout::for_reproduction(RUN, REL, REPRO),
+                &command,
+            );
             self.observed.push(Observed {
                 seq: self.observed.len(),
                 command,
@@ -3065,6 +3103,10 @@ mod tests {
                 reached: super::arms::tests::fixture_reached(output),
                 asserted: false,
             });
+            if let Some(t) = twin {
+                let seq = self.observed.len();
+                self.observed.push(Observed { seq, ..t });
+            }
         }
 
         /// Two variants by different paths; the second holds or not.
@@ -3608,6 +3650,14 @@ mod tests {
         }
         add(layout.in_copy("baseline", "make check"), true, "ok");
         add(layout.in_copy("patched", "make check"), true, "ok");
+        // The other reproduction ran the target's code in its member's
+        // own baseline and poisoned copies.
+        let member = layout_for(a, RUN, A_DIR);
+        let other = member.in_copy("baseline", &a.others[0].command);
+        let twin = super::arms::tests::poisoned_twin(&member, &other);
+        add(other, false, &shown());
+        let twin = twin.expect("a baseline command");
+        add(twin.command, twin.success, &twin.output);
         log
     }
 
@@ -5494,6 +5544,18 @@ mod tests {
                     self.exec(&layout.in_copy("baseline", &cmd));
                     self.exec(&layout.in_copy("patched", &cmd));
                 }
+                // The variants again with the project's files poisoned, as
+                // the runner runs them: these harnesses run the code.
+                arms::make_poisoned(
+                    &self.root().join(layout.copy("baseline")),
+                    &self.root().join(layout.copy("poisoned")),
+                    &["a.sh".into(), "b.sh".into(), "len.sh".into()],
+                )
+                .unwrap();
+                for v in ["v1", "v2"] {
+                    let cmd = format!("sh {}/variants/{v}/poc.sh", layout.dir);
+                    self.exec(&layout.in_copy("poisoned", &cmd));
+                }
                 for side in ["baseline", "patched"] {
                     self.exec(&layout.in_copy(side, "sh test.sh"));
                 }
@@ -5561,6 +5623,40 @@ mod tests {
             assert_eq!(out.class_open_sites.count, 1);
             assert_eq!(out.class_open_sites.unverified.len(), 1);
             assert_eq!(out.fix_locality, Some(Locality::Localized));
+        }
+
+        /// A variant that greps the source runs the same with every
+        /// target file poisoned: a static check, kept on the record and
+        /// not counted. The one that runs `b.sh` is executed and held.
+        #[test]
+        fn a_variant_that_only_reads_the_source_is_a_static_check() {
+            let mut p = Project::new();
+            write(
+                &p.fix_dir().join("variants/v2/poc.sh"),
+                &format!(
+                    "echo \"${}\"\ngrep -q 'printf .%s. \"\\$1\"' len.sh && {{ echo unbounded; exit 1; }}\nexit 0\n",
+                    arms::REACHED
+                ),
+            );
+            p.patch(
+                "len.sh",
+                "decode_len() {\n  n=$1\n  [ \"$n\" -le 8 ] || n=8\n  printf '%s' \"$n\"\n}\n",
+            );
+            let out = p.run_all();
+            let by_id = |id: &str| out.variants.iter().find(|v| v.id.contains(id)).unwrap();
+            assert_eq!(by_id("v1").execution, arms::Execution::Executed);
+            assert_eq!(by_id("v1").outcome, "held");
+            assert_eq!(by_id("v2").execution, arms::Execution::StaticCheck);
+            assert_eq!(by_id("v2").outcome, "static_check");
+            assert_ne!(arm(&out, "variant").state, ArmState::Pass);
+            assert!(
+                arm(&out, "variant")
+                    .reasons
+                    .iter()
+                    .any(|r| r.contains("a static check")),
+                "{:?}",
+                arm(&out, "variant").reasons
+            );
         }
 
         /// A harness that names its scratch file under `.lyrik/state/`

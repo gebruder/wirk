@@ -3882,6 +3882,52 @@ impl FixRunner {
         }
     }
 
+    /// Run again, in a copy of the baseline whose target files fail as soon
+    /// as they are loaded, each of `specs` that reached its attack in the
+    /// baseline: a harness that runs the target's code cannot run the same
+    /// way there, one that only reads the source can. `files` are poisoned
+    /// with every target file a variant's own script names.
+    async fn run_poisoned(
+        &mut self,
+        target: &Path,
+        layout: &lyrik_fix_arms::Layout,
+        specs: &[lyrik_fix_arms::VariantSpec],
+        files: &[String],
+    ) {
+        let observed = self.observed();
+        let log = lyrik_fix_arms::Log(&observed);
+        let reached: Vec<&lyrik_fix_arms::VariantSpec> = specs
+            .iter()
+            .filter(|s| {
+                matches!(
+                    log.run(&layout.in_copy("baseline", &s.command)),
+                    lyrik_fix_arms::Run::Done { reached: true, .. }
+                )
+            })
+            .collect();
+        if reached.is_empty() {
+            return;
+        }
+        let root = target.join(layout.copy("baseline"));
+        let mut poison: Vec<String> = files.to_vec();
+        for spec in &reached {
+            if let Some(script) = spec.command.split_whitespace().last()
+                && let Ok(text) = std::fs::read_to_string(target.join(script))
+            {
+                poison.extend(lyrik_fix_arms::files_named_by(&text, &root));
+            }
+        }
+        if lyrik_fix_arms::make_poisoned(&root, &target.join(layout.copy("poisoned")), &poison)
+            .is_err()
+        {
+            return;
+        }
+        for spec in reached {
+            self.run_once(&layout.in_copy("poisoned", &spec.command))
+                .await;
+        }
+    }
+
     /// Run each of `specs` in the baseline copy and, when it shows the
     /// defect there, in the patched copy. A command the log already
     /// holds a run of is not run again.
@@ -4358,6 +4404,20 @@ async fn dispatch_fixes(
                         runner.run_variants(&layout, &registered).await;
                     }
                 }
+                // Each variant, run again with the target's files poisoned:
+                // only one whose harness runs the target's code counts.
+                let poison_files = lyrik_fix::poison_files(&c, &shape);
+                if let Some(runner) = runner.as_mut() {
+                    let mut specs = lyrik_fix::carried_variants(&c, &run_id_t);
+                    specs.extend(lyrik_fix_arms::registered_variants(
+                        &fix_dir,
+                        &layout,
+                        &runner.observed(),
+                    ));
+                    runner
+                        .run_poisoned(&target_t, &layout, &specs, &poison_files)
+                        .await;
+                }
                 // A `pqc` finding's compat checks, which the variant
                 // agent wrote and the runner runs: the writer in the
                 // baseline, its data read in both copies, and unknown
@@ -4485,6 +4545,26 @@ async fn dispatch_fixes(
                             );
                             runner.run_variants(&layout2, &registered).await;
                         }
+                    }
+                    if let Some(runner) = runner.as_mut() {
+                        let shape2 =
+                            std::fs::read_to_string(run_dir_t.join(&rel2).join("fix.patch"))
+                                .map(|t| lyrik_fix_arms::parse_patch(&t))
+                                .unwrap_or_default();
+                        let mut specs = lyrik_fix::carried_variants(&c, &run_id_t);
+                        specs.extend(lyrik_fix_arms::registered_variants(
+                            &run_dir_t.join(&rel2),
+                            &layout2,
+                            &runner.observed(),
+                        ));
+                        runner
+                            .run_poisoned(
+                                &target_t,
+                                &layout2,
+                                &specs,
+                                &lyrik_fix::poison_files(&c, &shape2),
+                            )
+                            .await;
                     }
                     let prompt = lyrik_fix::build_recheck_prompt(
                         &c,
