@@ -1435,8 +1435,14 @@ The arms, in `arms` order:
 - **Locality.** `fix_locality` is computed from the diff: `localized` for one
   hunk, or hunks inside one function of one file; `cross_cutting` otherwise.
   A cross-cutting patch raises `variant_minimum` to four and requires the
-  benign-input differential. With fewer variants held the variant arm is
-  `inconclusive`, and so is the verdict. `apply.sh` is written either way.
+  benign-input differential. When fewer variants than the minimum have run in
+  both copies and shown something (held, open, introduced or open by
+  configuration), the `fix-attack` agent is asked again, told which ran, for
+  proofs by other routes, up to two more times, and the runner runs what it
+  writes; the revision round does the same against the revised patch's own
+  minimum. The minimum is never lowered. With fewer variants held the variant
+  arm is `inconclusive`, its reasons saying how many times the agent was asked,
+  and so is the verdict. `apply.sh` is written either way.
 
 **Verdict.** The rule, in order:
 

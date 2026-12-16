@@ -459,6 +459,67 @@ pub struct ShownVariant {
     pub patched_output: String,
 }
 
+/// How many more times the variant agent is asked for variants when fewer
+/// than the patch requires have run in both copies.
+pub const MORE_VARIANT_ASKS: usize = 2;
+
+/// The variants on record for a fix directory that ran in both copies and
+/// say something: held, open, introduced, or open by configuration.
+#[allow(clippy::too_many_arguments)]
+pub fn variants_run(
+    observed: &[Observed],
+    confirmed: &Confirmed,
+    run_id: &str,
+    run_dir: &Path,
+    rel_dir: &str,
+    target: &Path,
+    opt_outs: &[String],
+) -> Vec<String> {
+    let layout = layout_for(confirmed, run_id, rel_dir);
+    let mut specs = carried_variants(confirmed, run_id);
+    specs.extend(arms::registered_variants(
+        &run_dir.join(rel_dir),
+        &layout,
+        observed,
+    ));
+    let (_, _, results) = arms::variant_arm(
+        &arms::Log(observed),
+        &layout,
+        &specs,
+        Ok(None),
+        confirmed.reproduction.command.trim(),
+        0,
+        &|spec| opt_out_set(spec, opt_outs, target, run_dir, rel_dir),
+    );
+    results
+        .into_iter()
+        .filter(|v| {
+            matches!(
+                v.outcome,
+                "held" | "open" | "introduced" | "open_by_configuration"
+            )
+        })
+        .map(|v| v.id)
+        .collect()
+}
+
+/// What the variant agent is told when it is asked again: how many of the
+/// variants the patch requires have run, which, and to write more.
+pub fn more_variants_note(ran: &[String], minimum: usize) -> String {
+    format!(
+        "\n\nMore variants. {} of the {minimum} variants this patch requires have run in both \
+         copies and shown something{}. Write further proofs of concept, each by a route none \
+         of those takes, under `variants/` with new names, until {minimum} have run. A route \
+         you cannot find a proof for, say so in `attack.json`.",
+        ran.len(),
+        if ran.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", ran.join(", "))
+        }
+    )
+}
+
 /// The fix directory of a finding's revision, beside its own: a sibling,
 /// so its patched copy sits as deep as the shared baseline.
 pub fn revision_dir(rel_dir: &str) -> String {
@@ -1619,6 +1680,23 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
             )
         },
     );
+    // Short of the variants the patch requires: say how often the variant
+    // agent was asked for more.
+    let asks = input
+        .agents
+        .iter()
+        .filter(|a| a.step == "fix-attack")
+        .count();
+    let mut variant = variant;
+    if variant.state == ArmState::Inconclusive
+        && variant.reasons.iter().any(|r| r.ends_with("are required"))
+        && asks > 0
+    {
+        variant.reasons.push(format!(
+            "the variant agent was asked {asks} time(s) for variants by other routes and no \
+             more ran"
+        ));
+    }
     claim.suspect = variant.state == ArmState::Fail;
     let (root_cause, symptom_patch) = arms::root_cause_arm(
         &shape,
@@ -4762,6 +4840,67 @@ mod tests {
             functionality_config(&serde_json::json!({})),
             FunctionalityConfig::default()
         );
+    }
+
+    /// Fewer variants ran than the patch requires: the count is what ran in
+    /// both copies and showed something, the variant agent is told which
+    /// and asked for more by other routes, and a record still short says
+    /// how often it was asked. The minimum is never lowered.
+    #[test]
+    fn a_patch_short_of_variants_asks_for_more_and_says_so() {
+        let mut case = Case::new(ORIGIN_PATCH).with_variants(false);
+        let ran = variants_run(
+            &case.observed,
+            &case.confirmed,
+            RUN,
+            case.tmp.path(),
+            REL,
+            case.tmp.path(),
+            &[],
+        );
+        assert_eq!(ran, ["variants/v1/run.py", "variants/v2/run.py"]);
+        let note = more_variants_note(&ran[..1], 4);
+        assert!(note.contains("1 of the 4 variants"), "{note}");
+        assert!(note.contains("variants/v1/run.py"), "{note}");
+        assert!(note.contains("until 4 have run"), "{note}");
+
+        // One variant only: short of the two a localized patch requires.
+        case.observed.retain(|o| !o.command.contains("variants/v2"));
+        std::fs::remove_dir_all(case.tmp.path().join(REL).join("variants/v2")).unwrap();
+        let attack = |n: usize| AgentRounds {
+            step: "fix-attack".into(),
+            rounds: n,
+            round_limit: 60,
+            incomplete: false,
+        };
+        let out = judge(&JudgeInput {
+            run_dir: case.tmp.path(),
+            rel_dir: REL,
+            run_id: RUN,
+            confirmed: &case.confirmed,
+            revision: REV,
+            observed: &case.observed,
+            target: case.tmp.path(),
+            tree: &TreeRecord::Unchanged,
+            agents: &[attack(5), attack(6), attack(7)],
+            fix_model: "m",
+            inputs: &inputs(None),
+            changes: &InputChanges::default(),
+            origin_ran: false,
+        });
+        let v = out.arms.iter().find(|a| a.arm == "variant").unwrap();
+        assert_eq!(v.state, ArmState::Inconclusive);
+        assert!(
+            v.reasons.iter().any(|r| r.ends_with("2 are required")),
+            "{:?}",
+            v.reasons
+        );
+        assert!(
+            v.reasons.iter().any(|r| r.contains("asked 3 time(s)")),
+            "{:?}",
+            v.reasons
+        );
+        assert_eq!(out.verdict, Verdict::Inconclusive);
     }
 
     /// A finding the runner reproduced itself, on the full build, with an

@@ -4323,6 +4323,41 @@ async fn dispatch_fixes(
                         lyrik_fix_arms::registered_variants(&fix_dir, &layout, &runner.observed());
                     runner.run_variants(&layout, &registered).await;
                 }
+                // Fewer variants ran than the patch requires: the variant
+                // agent is asked for more, by other routes, a bounded
+                // number of times. The count is never lowered.
+                for _ in 0..lyrik_fix::MORE_VARIANT_ASKS {
+                    let Some(r) = runner.as_ref() else { break };
+                    let ran = lyrik_fix::variants_run(
+                        &r.observed(),
+                        &c,
+                        &run_id_t,
+                        &run_dir_t,
+                        &rel_dir,
+                        &target_t,
+                        &opt_outs_t,
+                    );
+                    if ran.len() >= minimum {
+                        break;
+                    }
+                    let prompt =
+                        lyrik_fix::build_attack_prompt(&c, &run_id_t, &rel_dir, minimum, rounds)
+                            + &lyrik_fix::more_variants_note(&ran, minimum);
+                    steps.push((
+                        "fix-attack",
+                        fix_agent_turn(&ctx_t, "fix-attack", prompt).await,
+                    ));
+                    if let Some(runner) = runner.as_mut()
+                        && runner.prepare(&layout, &revision).await
+                    {
+                        let registered = lyrik_fix_arms::registered_variants(
+                            &fix_dir,
+                            &layout,
+                            &runner.observed(),
+                        );
+                        runner.run_variants(&layout, &registered).await;
+                    }
+                }
                 // A `pqc` finding's compat checks, which the variant
                 // agent wrote and the runner runs: the writer in the
                 // baseline, its data read in both copies, and unknown
@@ -4386,6 +4421,50 @@ async fn dispatch_fixes(
                             &runner.observed(),
                         ));
                         runner.run_variants(&layout2, &specs).await;
+                    }
+                    // The revised patch's own minimum: a revision that
+                    // became cross-cutting needs more variants, asked for
+                    // as in the first round.
+                    let minimum2 =
+                        match std::fs::read_to_string(run_dir_t.join(&rel2).join("fix.patch"))
+                            .map(|t| lyrik_fix_arms::parse_patch(&t).locality())
+                        {
+                            Ok(lyrik_fix_arms::Locality::CrossCutting) => {
+                                lyrik_fix_arms::VARIANT_MIN_CROSS_CUTTING
+                            }
+                            _ => lyrik_fix_arms::VARIANT_MIN_LOCALIZED,
+                        };
+                    for _ in 0..lyrik_fix::MORE_VARIANT_ASKS {
+                        let Some(r) = runner.as_ref() else { break };
+                        let ran = lyrik_fix::variants_run(
+                            &r.observed(),
+                            &c,
+                            &run_id_t,
+                            &run_dir_t,
+                            &rel2,
+                            &target_t,
+                            &opt_outs_t,
+                        );
+                        if ran.len() >= minimum2 {
+                            break;
+                        }
+                        let prompt =
+                            lyrik_fix::build_attack_prompt(&c, &run_id_t, &rel2, minimum2, rounds)
+                                + &lyrik_fix::more_variants_note(&ran, minimum2);
+                        revision_steps.push((
+                            "fix-attack",
+                            fix_agent_turn(&ctx_t, "fix-attack", prompt).await,
+                        ));
+                        if let Some(runner) = runner.as_mut()
+                            && runner.prepare(&layout2, &revision).await
+                        {
+                            let registered = lyrik_fix_arms::registered_variants(
+                                &run_dir_t.join(&rel2),
+                                &layout2,
+                                &runner.observed(),
+                            );
+                            runner.run_variants(&layout2, &registered).await;
+                        }
                     }
                     let prompt = lyrik_fix::build_recheck_prompt(
                         &c,

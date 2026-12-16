@@ -12,6 +12,10 @@ tagged.
 
 ### Changed
 
+- When fewer variants have run than a Lyrik fix requires, the fix-attack agent
+  is asked for more by other routes, up to twice more; a fix still short stays
+  inconclusive and its variant arm says how often the agent was asked
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - A Lyrik harness prints `LYRIK_REACHED` when it arrives at its attack and a
   second fresh value, `LYRIK_ASSERTED`, immediately before its verdict; an
   `exec` row records `asserted` beside `reached`. A patched run the target
