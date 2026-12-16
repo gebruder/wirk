@@ -1811,8 +1811,10 @@ whose prerequisites lead to the file, through the sources generated from it
 (openssl's `aes-cfb-avx512.pl` makes `aes-cfb-avx512.s`, which makes
 `libcrypto-lib-aes-cfb-avx512.o`). A file none of whose objects the build
 left is not reproduced, with that reason. The driver goes through the public
-API as on any full build, names the public headers it needs in `includes`
-(`["openssl/evp.h"]`), and gets each input placed so that its last byte sits
+API as on any full build, names the headers it needs in `includes`
+(`["openssl/evp.h", "string.h"]`): the target's public headers, and the
+standard C headers the runner knows, by plain relative path. It gets each
+input placed so that its last byte sits
 against an unmapped guard page: code built without the sanitizer, such as
 assembly, faults where it reads or writes past an input's end. The report
 counts when a frame of its stack is a function those objects define, or a line

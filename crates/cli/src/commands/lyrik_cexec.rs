@@ -2943,9 +2943,12 @@ fn settle_generated(
     }
 }
 
-/// Whether `inc`, a header a driver names, is a plain relative path to a
-/// header of the build's include directories.
+/// Whether `inc`, a header a driver names, is a standard C header, or a
+/// plain relative path to a header of the build's include directories.
 fn header_of_build(target: &Path, build: &Build, inc: &str) -> bool {
+    if STD_HEADERS.contains(&inc) {
+        return true;
+    }
     let plain = !inc.is_empty()
         && inc
             .chars()
@@ -2995,8 +2998,8 @@ async fn run_generated(
         .find(|i| !header_of_build(target, &build, i))
     {
         return ex.not_reproduced(format!(
-            "full build: the driver includes `{bad}`, which is not a header of the build's \
-             include directories"
+            "full build: the driver includes `{bad}`, which is neither a standard C header \
+             nor a header of the build's include directories"
         ));
     }
     let tail = match guarded_driver_source(driver) {
@@ -3299,8 +3302,8 @@ pub fn driver_section(walk_name: &str) -> String {
          - A finding of such a class in a file the build compiles or generates code from \
          that is not C (a perlasm `.pl`, an `.S`, a `.c.in` template) gets a driver too, \
          for the full build only: `call` drives the generated code through the target's \
-         public API, and `includes` lists the public headers it needs by include path \
-         (`[\"openssl/evp.h\"]`). Each input `lyrik_input` returns ends against an \
+         public API, and `includes` lists the headers it needs by include path, the \
+         target's public headers and standard C ones (`[\"openssl/evp.h\", \"string.h\"]`). Each input `lyrik_input` returns ends against an \
          unmapped guard page, so a read or write past its end faults where it happens. \
          The finding is reproduced when the report lands in code the build generated \
          from the cited file.\n",
@@ -4479,6 +4482,34 @@ lyrik-exit=1\n";
         let disagreed = settle_generated(ex, SEGV, &off, &made, &read);
         assert!(!disagreed.reproduced());
         assert!(disagreed.reason.unwrap().contains("the replay disagreed"));
+    }
+
+    /// A driver may include a standard C header and a header of the
+    /// build's include directories, by a plain relative path; nothing else.
+    #[test]
+    fn a_driver_includes_standard_headers_and_the_build_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = Build {
+            dir: PathBuf::from("b"),
+            builder: Builder::Configure,
+            api: HashSet::new(),
+            options: Vec::new(),
+        };
+        std::fs::create_dir_all(tmp.path().join("b/src/include/openssl")).unwrap();
+        std::fs::write(tmp.path().join("b/src/include/openssl/evp.h"), "").unwrap();
+        std::fs::write(tmp.path().join("b/src/secret.h"), "").unwrap();
+        for ok in ["string.h", "stdint.h", "openssl/evp.h"] {
+            assert!(header_of_build(tmp.path(), &build, ok), "{ok}");
+        }
+        for bad in [
+            "openssl/none.h",
+            "../secret.h",
+            "/etc/passwd",
+            "sys/mman.h",
+            "",
+        ] {
+            assert!(!header_of_build(tmp.path(), &build, bad), "{bad}");
+        }
     }
 
     /// The guarded driver places each input so that its last byte sits
