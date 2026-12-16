@@ -27,7 +27,7 @@
 //! the arm is inconclusive and the claim is recorded on it. An arm
 //! fails only on an executed run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -1380,14 +1380,18 @@ pub struct VariantResult {
     /// `shown`, `not_shown`, or why neither can be said.
     pub baseline: String,
     pub patched: String,
-    /// `held`: shown in the baseline, not in the patched copy. `open`:
-    /// shown in both, the patch does not cover this path.
-    /// `open_by_configuration`: shown in both, and its script sets a
-    /// setting the operator declared an explicit opt-out of the
-    /// control, so it says nothing about the patch. `introduced`:
-    /// shown in the patched copy only. `not_a_variant`: not shown in
-    /// the baseline. `inconclusive` otherwise.
+    /// `unqualified`: it never showed the defect in the baseline by
+    /// running the target's code, so it says nothing (`reason` says
+    /// why). `over_cap`: qualified after the cap was reached. Of the
+    /// qualified and counted: `held`, not shown in the patched copy;
+    /// `open`, shown there, the patch does not cover this path;
+    /// `open_by_configuration`, shown there with a setting the operator
+    /// declared an explicit opt-out of the control set, so it says
+    /// nothing about the patch; `inconclusive` otherwise.
     pub outcome: &'static str,
+    /// Why an `unqualified` variant does not count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// The operator-declared opt-out the variant's script sets, on an
     /// `open_by_configuration` variant.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1395,6 +1399,143 @@ pub struct VariantResult {
     /// Whether its harness runs the target's code. Only an `executed`
     /// variant is held or open.
     pub execution: Execution,
+    /// When it was written: before the patch, in the frozen first set,
+    /// or after, as a bypass attempt.
+    pub phase: Phase,
+}
+
+/// When a variant was written, as the frozen first set records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// In the first set, written and run in the baseline before any
+    /// patch existed, and frozen: it judges the first patch and the
+    /// revision alike. The finding's other confirmed reproductions are
+    /// in it too.
+    BeforePatch,
+    /// A bypass attempt, written with a patch to look at.
+    AfterPatch,
+    /// In the frozen first set, but its run file changed after it was
+    /// frozen.
+    ChangedAfterFreeze,
+}
+
+/// The default cap on qualified variants per fix record.
+pub const VARIANT_CAP_DEFAULT: usize = 6;
+
+/// The first set as the runner froze it, before the fix agent ran:
+/// each variant's id and the SHA-256 of its run file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Frozen {
+    pub variants: Vec<FrozenVariant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrozenVariant {
+    pub id: String,
+    pub sha256: String,
+}
+
+pub const FROZEN_FILE: &str = "frozen.json";
+
+fn file_sha256(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// Freeze the first set: every variant written under `fix_dir` so far,
+/// by its run file's digest, into `frozen.json`.
+pub fn freeze(fix_dir: &Path, layout: &Layout) -> std::io::Result<Frozen> {
+    let frozen = Frozen {
+        variants: registered_variants(fix_dir, layout, &[])
+            .into_iter()
+            .filter_map(|v| {
+                file_sha256(&fix_dir.join(&v.id)).map(|sha256| FrozenVariant { id: v.id, sha256 })
+            })
+            .collect(),
+    };
+    std::fs::write(
+        fix_dir.join(FROZEN_FILE),
+        serde_json::to_string_pretty(&frozen).unwrap_or_default(),
+    )?;
+    Ok(frozen)
+}
+
+/// A variant's phase. `first` is the first round's fix directory and
+/// layout, where the frozen set was written; a variant of the
+/// revision's own directory is a bypass attempt.
+pub fn phase_of(first_dir: &Path, first: &Layout, spec: &VariantSpec) -> Phase {
+    if spec.source == VariantSource::Reproduction {
+        return Phase::BeforePatch;
+    }
+    if !spec.command.contains(&format!("{}/variants/", first.dir)) {
+        return Phase::AfterPatch;
+    }
+    let frozen: Frozen = std::fs::read_to_string(first_dir.join(FROZEN_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    match frozen.variants.iter().find(|f| f.id == spec.id) {
+        None => Phase::AfterPatch,
+        Some(f) if file_sha256(&first_dir.join(&spec.id)).as_deref() == Some(f.sha256.as_str()) => {
+            Phase::BeforePatch
+        }
+        Some(_) => Phase::ChangedAfterFreeze,
+    }
+}
+
+/// The qualified variants of `specs` that count: in the order they
+/// qualified on the baseline, at most `cap`.
+pub fn counted<'s>(
+    log: &Log,
+    layouts: &[&Layout],
+    specs: &'s [VariantSpec],
+    cap: usize,
+) -> Vec<&'s VariantSpec> {
+    let Some(home) = layouts.first() else {
+        return Vec::new();
+    };
+    let mut q: Vec<(usize, &VariantSpec)> = specs
+        .iter()
+        .filter(|s| qualifies(log, layouts, s))
+        .map(|s| {
+            let seq = match log.run(&home.in_copy("baseline", &s.command)) {
+                Run::Done { seq, .. } => seq,
+                _ => usize::MAX,
+            };
+            (seq, s)
+        })
+        .collect();
+    q.sort_by_key(|(seq, _)| *seq);
+    q.into_iter().take(cap).map(|(_, s)| s).collect()
+}
+
+/// [`execution_of`] in the first of `layouts` that has a poisoned run of
+/// `command`: a variant is checked once, where it qualified.
+pub fn execution_in(log: &Log, layouts: &[&Layout], command: &str) -> Execution {
+    layouts
+        .iter()
+        .map(|l| execution_of(log, l, command))
+        .find(|e| *e != Execution::Unchecked)
+        .unwrap_or(Execution::Unchecked)
+}
+
+/// Whether `spec` qualifies on the baseline: shown there, by a harness
+/// the poisoned copy shows runs the target's code.
+pub fn qualifies(log: &Log, layouts: &[&Layout], spec: &VariantSpec) -> bool {
+    let Some(home) = layouts.first() else {
+        return false;
+    };
+    let base_run = log.run(&home.in_copy("baseline", &spec.command));
+    let contract = asserts(&[&base_run]);
+    poc_under(&base_run, contract) == Poc::Shown
+        && execution_in(log, layouts, &spec.command) == Execution::Executed
 }
 
 fn poc_word(p: &Poc) -> String {
@@ -1695,7 +1836,7 @@ fn patch_in_at(log: &Log, layout: &Layout, seq: usize) -> bool {
 
 /// What `command` showed in the patched copy with the patch in, under
 /// the assertion contract when `contract` is set.
-fn patched_poc(log: &Log, layout: &Layout, command: &str, contract: bool) -> Poc {
+pub fn patched_poc(log: &Log, layout: &Layout, command: &str, contract: bool) -> Poc {
     let runs = log.runs(command);
     if runs.is_empty() {
         return poc_under(&log.run(command), contract);
@@ -1722,6 +1863,7 @@ fn patched_poc(log: &Log, layout: &Layout, command: &str, contract: bool) -> Poc
 /// the path is named. `attack` is the variant agent's own list of
 /// paths, when it wrote one; it adds the paths nothing was run for and
 /// nothing else.
+#[cfg(test)]
 pub fn variant_arm(
     log: &Log,
     layout: &Layout,
@@ -1737,117 +1879,182 @@ pub fn variant_arm(
         specs,
         attack,
         &[reproduction_command],
-        minimum,
-        opt_out,
-        &|command, contract| patched_poc(log, layout, command, contract),
-        &|spec| execution_of(log, layout, &spec.command),
+        &VariantRules {
+            minimum,
+            cap: usize::MAX,
+            opt_out,
+            patched_run: &|command, contract| patched_poc(log, layout, command, contract),
+            execution: &|spec| execution_of(log, layout, &spec.command),
+            phase: &|_| Phase::BeforePatch,
+        },
     )
 }
 
-/// [`variant_arm`] with the reading of a patched run supplied: for one
-/// finding's copy, the run that saw the patch in; for a combined copy,
-/// which only ever holds the patches, the run itself. `reproductions`
-/// are the commands the reproduction arm already reads.
-#[allow(clippy::too_many_arguments)]
+/// How a variant arm reads its variants: the minimum that must hold,
+/// the cap on how many qualified variants count, and the readings that
+/// differ between one finding's copy and a combined one.
+pub struct VariantRules<'a> {
+    pub minimum: usize,
+    /// The most qualified variants that count, in the order they
+    /// qualified. The rest are `over_cap`.
+    pub cap: usize,
+    pub opt_out: &'a dyn Fn(&VariantSpec) -> Option<String>,
+    /// The reading of a patched run: for one finding's copy, the run that
+    /// saw the patch in; for a combined copy, which only ever holds the
+    /// patches, the run itself.
+    pub patched_run: &'a dyn Fn(&str, bool) -> Poc,
+    pub execution: &'a dyn Fn(&VariantSpec) -> Execution,
+    pub phase: &'a dyn Fn(&VariantSpec) -> Phase,
+}
+
+/// The variant arm. A variant counts only once it qualifies on the
+/// baseline: its run there shows the defect, and its poisoned run shows
+/// the harness runs the target's code. Every other variant is
+/// `unqualified`, with the reason, and is never held or open. Qualified
+/// variants count in the order they qualified, up to the cap.
+/// `reproductions` are the commands the reproduction arm already reads.
 pub fn variant_arm_in(
     log: &Log,
     layout: &Layout,
     specs: &[VariantSpec],
     attack: Result<Option<Attack>, String>,
     reproductions: &[&str],
-    minimum: usize,
-    opt_out: &dyn Fn(&VariantSpec) -> Option<String>,
-    patched_run: &dyn Fn(&str, bool) -> Poc,
-    execution: &dyn Fn(&VariantSpec) -> Execution,
+    rules: &VariantRules,
 ) -> (ArmResult, Vec<UntestedPath>, Vec<VariantResult>) {
+    let minimum = rules.minimum;
     let mut reasons = Vec::new();
     let mut failed = false;
     let mut ran_any = false;
     let mut held: Vec<&VariantSpec> = Vec::new();
+    struct Read {
+        base: Poc,
+        patched: Poc,
+        /// When it first ran in the baseline: the order it qualified in.
+        base_seq: usize,
+        unqualified: Option<String>,
+    }
+    let unread = || Poc::NotRun("not read".into());
+    let reads: Vec<Read> = specs
+        .iter()
+        .map(|v| {
+            let not_read = |why: &str| Read {
+                base: unread(),
+                patched: unread(),
+                base_seq: usize::MAX,
+                unqualified: Some(why.to_string()),
+            };
+            if v.source == VariantSource::Agent && names_a_copy(&v.command.replace(&layout.dir, ""))
+            {
+                return not_read("its command names a copy");
+            }
+            if reproductions
+                .iter()
+                .any(|r| layout.rebase(&v.command).trim() == layout.rebase(r).trim())
+            {
+                return not_read("it is the original reproduction");
+            }
+            let base_run = log.run(&layout.in_copy("baseline", &v.command));
+            let base_seq = match &base_run {
+                Run::Done { seq, .. } => *seq,
+                _ => usize::MAX,
+            };
+            let patched_cmd = layout.in_copy("patched", &v.command);
+            let patched_runs: Vec<Run> = log.runs(&patched_cmd).into_iter().map(as_run).collect();
+            let mut all: Vec<&Run> = patched_runs.iter().collect();
+            all.push(&base_run);
+            let contract = asserts(&all);
+            let base = refusal_where_shown(poc_under(&base_run, contract), "baseline");
+            let patched = (rules.patched_run)(&patched_cmd, contract);
+            let unqualified = if (rules.phase)(v) == Phase::ChangedAfterFreeze {
+                Some("its run file changed after the first set was frozen".to_string())
+            } else {
+                match (&base, (rules.execution)(v)) {
+                    (Poc::Shown, Execution::Executed) => None,
+                    (Poc::Shown, Execution::StaticCheck) => Some(
+                        "a static check: it ran the same with the target's files poisoned, so \
+                         it reads the source and runs none of it"
+                            .to_string(),
+                    ),
+                    (Poc::Shown, Execution::Unchecked) => {
+                        Some("no poisoned run shows its harness runs the target's code".into())
+                    }
+                    (Poc::NotShown, _) => {
+                        Some("it does not show the defect in the baseline".to_string())
+                    }
+                    (Poc::Refused, _) => Some("the target refused it in the baseline".to_string()),
+                    (Poc::Inconclusive(w) | Poc::NotRun(w), _) => {
+                        Some(format!("in the baseline copy: {w}"))
+                    }
+                }
+            };
+            Read {
+                base,
+                patched,
+                base_seq,
+                unqualified,
+            }
+        })
+        .collect();
+    // The qualified, in the order they qualified: past the cap they are
+    // not counted.
+    let mut order: Vec<usize> = (0..specs.len())
+        .filter(|&i| reads[i].unqualified.is_none())
+        .collect();
+    order.sort_by_key(|&i| (reads[i].base_seq, i));
+    let counted: HashSet<usize> = order.iter().take(rules.cap).copied().collect();
     let mut results = Vec::with_capacity(specs.len());
-    for v in specs {
-        let ran_code = execution(v);
-        let result = |baseline: &Poc, patched: &Poc, outcome: &'static str| VariantResult {
+    for (i, (v, r)) in specs.iter().zip(&reads).enumerate() {
+        let result = |outcome: &'static str, reason: Option<String>| VariantResult {
             id: v.id.clone(),
             source: v.source,
             path: v.path.clone(),
             command: v.command.clone(),
-            baseline: poc_word(baseline),
-            patched: poc_word(patched),
+            baseline: poc_word(&r.base),
+            patched: poc_word(&r.patched),
             outcome,
+            reason,
             opt_out: None,
-            execution: ran_code,
+            execution: (rules.execution)(v),
+            phase: (rules.phase)(v),
         };
-        let unread = Poc::NotRun("not read".into());
-        if v.source == VariantSource::Agent && names_a_copy(&v.command.replace(&layout.dir, "")) {
-            reasons.push(format!("variant {}: its command names a copy", v.id));
-            results.push(result(&unread, &unread, "inconclusive"));
-            continue;
-        }
-        if reproductions
-            .iter()
-            .any(|r| layout.rebase(&v.command).trim() == layout.rebase(r).trim())
-        {
-            reasons.push(format!("variant {}: it is the original reproduction", v.id));
-            results.push(result(&unread, &unread, "inconclusive"));
-            continue;
-        }
-        let base_run = log.run(&layout.in_copy("baseline", &v.command));
-        let patched_cmd = layout.in_copy("patched", &v.command);
-        let patched_runs: Vec<Run> = log.runs(&patched_cmd).into_iter().map(as_run).collect();
-        let mut all: Vec<&Run> = patched_runs.iter().collect();
-        all.push(&base_run);
-        let contract = asserts(&all);
-        let base = refusal_where_shown(poc_under(&base_run, contract), "baseline");
-        let patched = patched_run(&patched_cmd, contract);
-        ran_any |= [&base, &patched]
+        ran_any |= [&r.base, &r.patched]
             .iter()
             .any(|o| !matches!(o, Poc::NotRun(_)));
-        // Only a harness that runs the target's code is evidence: one that
-        // reads the source is kept on the record and never held or open.
-        let would_count = base == Poc::Shown || patched == Poc::Shown;
-        match ran_code {
-            _ if !would_count => {}
-            Execution::Executed => {}
-            Execution::StaticCheck => {
-                reasons.push(format!(
-                    "variant {}: a static check: it ran the same with the target's files \
-                     poisoned, so it reads the source and runs none of it; it is not counted",
-                    v.id
-                ));
-                results.push(result(&base, &patched, "static_check"));
-                continue;
-            }
-            Execution::Unchecked => {
-                reasons.push(format!(
-                    "variant {}: nothing shows its harness runs the target's code (no poisoned \
-                     run, or no baseline run that reached its attack); it is not counted",
-                    v.id
-                ));
-                results.push(result(&base, &patched, "unchecked"));
-                continue;
-            }
+        if let Some(why) = &r.unqualified {
+            reasons.push(format!(
+                "variant {}: unqualified: {why}; it is not counted",
+                v.id
+            ));
+            results.push(result("unqualified", Some(why.clone())));
+            continue;
+        }
+        if !counted.contains(&i) {
+            reasons.push(format!(
+                "variant {}: qualified after the cap of {} was reached; it is not counted",
+                v.id, rules.cap
+            ));
+            results.push(result("over_cap", None));
+            continue;
         }
         // Shown in both copies under a setting the operator declared
         // an explicit opt-out of the control: the variant works because
         // the control is switched off, which no patch to the control
         // changes. Recorded, and neither held nor counted against the fix.
-        if base == Poc::Shown
-            && patched == Poc::Shown
-            && let Some(setting) = opt_out(v)
+        if r.patched == Poc::Shown
+            && let Some(setting) = (rules.opt_out)(v)
         {
             reasons.push(format!(
                 "variant {}: open by configuration: it sets `{setting}`, which the run's \
                  configuration declares an explicit opt-out; it does not fail the arm",
                 v.id
             ));
-            let mut r = result(&base, &patched, "open_by_configuration");
-            r.opt_out = Some(setting);
-            results.push(r);
+            let mut res = result("open_by_configuration", None);
+            res.opt_out = Some(setting);
+            results.push(res);
             continue;
         }
-        let outcome = match (&base, &patched) {
-            (Poc::Shown, Poc::Shown) => {
+        let outcome = match &r.patched {
+            Poc::Shown => {
                 failed = true;
                 reasons.push(format!(
                     "variant {}: shows the defect in the baseline and still shows it in the \
@@ -1856,42 +2063,23 @@ pub fn variant_arm_in(
                 ));
                 "open"
             }
-            (_, Poc::Shown) => {
-                failed = true;
-                reasons.push(format!(
-                    "variant {}: shows the defect in the patched copy and not in the baseline",
-                    v.id
-                ));
-                "introduced"
-            }
-            (Poc::Shown, Poc::NotShown | Poc::Refused) => {
+            Poc::NotShown | Poc::Refused => {
                 held.push(v);
                 "held"
             }
-            (Poc::NotShown, _) => {
-                reasons.push(format!(
-                    "variant {}: does not show the defect in the baseline, so it is not a variant",
-                    v.id
-                ));
-                "not_a_variant"
-            }
-            (Poc::Inconclusive(w) | Poc::NotRun(w), _) => {
-                reasons.push(format!("variant {}: in the baseline copy: {w}", v.id));
-                "inconclusive"
-            }
-            (Poc::Refused, _) => {
-                reasons.push(format!(
-                    "variant {}: the target refused it in the baseline copy, so it shows nothing",
-                    v.id
-                ));
-                "inconclusive"
-            }
-            (Poc::Shown, Poc::Inconclusive(w) | Poc::NotRun(w)) => {
+            Poc::Inconclusive(w) | Poc::NotRun(w) => {
                 reasons.push(format!("variant {}: in the patched copy: {w}", v.id));
                 "inconclusive"
             }
         };
-        results.push(result(&base, &patched, outcome));
+        results.push(result(outcome, None));
+    }
+    if !specs.is_empty() {
+        reasons.push(format!(
+            "{} of {} variant(s) qualified on the baseline",
+            order.len(),
+            specs.len()
+        ));
     }
     // The agent's list of paths names what nothing was run for. A list
     // that does not parse costs the list, not the runs.
@@ -3292,10 +3480,15 @@ pub(crate) mod tests {
             asserted: false,
         };
         assert_eq!(poc_under(&thrown, true), Poc::Refused);
-        // Refused in the baseline: the attack shows nothing there.
+        // Refused in the baseline: the attack shows nothing there, so it
+        // never qualifies, whatever the patched copy does.
         assert_eq!(
             outcome((false, true, false), (true, true, true)).0,
-            "inconclusive"
+            "unqualified"
+        );
+        assert_eq!(
+            outcome((false, true, false), (false, true, true)).0,
+            "unqualified"
         );
         // No run asserted: the old reading, reached and failed is shown.
         assert_eq!(
@@ -3894,13 +4087,19 @@ pub(crate) mod tests {
             (results[1].baseline.as_str(), results[1].patched.as_str()),
             ("shown", "shown")
         );
-        // Shown in the patched copy only: the arm fails, and it is not "open".
+        // Shown in the patched copy only: it never showed the defect in
+        // the baseline, so it says nothing about the patch and does not
+        // fail the arm.
         let mut r = Runs::new();
         variant_runs(&mut r, &l, &specs[0], false, true);
         let (arm, _, results) =
             variant_arm(&Log(&r.0), &l, &specs[..1], Ok(None), REPRO, 1, &|_| None);
-        assert_eq!(arm.state, ArmState::Fail);
-        assert_eq!(results[0].outcome, "introduced");
+        assert_eq!(arm.state, ArmState::Inconclusive, "{:?}", arm.reasons);
+        assert_eq!(results[0].outcome, "unqualified");
+        assert_eq!(
+            results[0].reason.as_deref(),
+            Some("it does not show the defect in the baseline")
+        );
     }
 
     /// A harness whose poisoned run reached its attack and ended as its
@@ -3952,7 +4151,7 @@ pub(crate) mod tests {
                 judge(Some((false, &same)), patched_shown),
                 (
                     ArmState::Inconclusive,
-                    "static_check",
+                    "unqualified",
                     Execution::StaticCheck
                 )
             );
@@ -3976,7 +4175,7 @@ pub(crate) mod tests {
         assert_eq!(judge(Some((false, &trapped)), false).2, Execution::Executed);
         assert_eq!(
             judge(None, true),
-            (ArmState::Inconclusive, "unchecked", Execution::Unchecked)
+            (ArmState::Inconclusive, "unqualified", Execution::Unchecked)
         );
     }
 
@@ -4029,6 +4228,134 @@ pub(crate) mod tests {
         assert!(other.ends_with("\na=1\n") && !other.starts_with("a=1"));
     }
 
+    /// Past the cap, qualified variants are recorded and not counted, in
+    /// the order they qualified on the baseline, not by name.
+    #[test]
+    fn qualified_variants_count_up_to_the_cap_in_the_order_they_qualified() {
+        let l = layout();
+        let specs = [
+            agent_spec("a", "pa"),
+            agent_spec("b", "pb"),
+            agent_spec("c", "pc"),
+        ];
+        let mut r = Runs::new();
+        // c qualifies first, then a, then b; b is open.
+        variant_runs(&mut r, &l, &specs[2], true, false);
+        variant_runs(&mut r, &l, &specs[0], true, false);
+        variant_runs(&mut r, &l, &specs[1], true, true);
+        let log = Log(&r.0);
+        let arm = |cap: usize| {
+            variant_arm_in(
+                &log,
+                &l,
+                &specs,
+                Ok(None),
+                &[REPRO],
+                &VariantRules {
+                    minimum: 2,
+                    cap,
+                    opt_out: &|_| None,
+                    patched_run: &|c, contract| patched_poc(&log, &l, c, contract),
+                    execution: &|spec| execution_of(&log, &l, &spec.command),
+                    phase: &|_| Phase::BeforePatch,
+                },
+            )
+        };
+        let (a, _, results) = arm(2);
+        assert_eq!(a.state, ArmState::Pass, "{:?}", a.reasons);
+        assert_eq!(
+            results.iter().map(|v| v.outcome).collect::<Vec<_>>(),
+            ["held", "over_cap", "held"]
+        );
+        let (a, _, _) = arm(3);
+        assert_eq!(a.state, ArmState::Fail);
+        assert_eq!(
+            counted(&log, &[&l], &specs, 2)
+                .iter()
+                .map(|v| v.id.as_str())
+                .collect::<Vec<_>>(),
+            ["variants/c/run.py", "variants/a/run.py"]
+        );
+    }
+
+    /// The first set is frozen by its run files' digests: unchanged it is
+    /// before the patch, changed it no longer qualifies, and a variant
+    /// written later is a bypass attempt.
+    #[test]
+    fn the_frozen_first_set_judges_and_a_changed_one_does_not_qualify() {
+        let tmp = tempdir().unwrap();
+        let l = layout();
+        let fix = tmp.path();
+        for id in ["v1", "v2"] {
+            std::fs::create_dir_all(fix.join("variants").join(id)).unwrap();
+            std::fs::write(fix.join(format!("variants/{id}/run.py")), "print(1)\n").unwrap();
+        }
+        let frozen = freeze(fix, &l).unwrap();
+        assert_eq!(frozen.variants.len(), 2);
+        std::fs::create_dir_all(fix.join("variants/v3")).unwrap();
+        std::fs::write(fix.join("variants/v3/run.py"), "print(3)\n").unwrap();
+        std::fs::write(fix.join("variants/v2/run.py"), "print(2)\n").unwrap();
+        let phase = |id: &str| phase_of(fix, &l, &agent_spec(id, "p"));
+        assert_eq!(phase("v1"), Phase::BeforePatch);
+        assert_eq!(phase("v2"), Phase::ChangedAfterFreeze);
+        assert_eq!(phase("v3"), Phase::AfterPatch);
+        assert_eq!(
+            phase_of(fix, &l, &carried_spec("sink-walk", "a.sh")),
+            Phase::BeforePatch
+        );
+        // Changed after the freeze: shown in the baseline and held, but
+        // it does not count.
+        let mut r = Runs::new();
+        let v2 = agent_spec("v2", "p");
+        variant_runs(&mut r, &l, &v2, true, false);
+        let log = Log(&r.0);
+        let (a, _, results) = variant_arm_in(
+            &log,
+            &l,
+            std::slice::from_ref(&v2),
+            Ok(None),
+            &[REPRO],
+            &VariantRules {
+                minimum: 1,
+                cap: VARIANT_CAP_DEFAULT,
+                opt_out: &|_| None,
+                patched_run: &|c, contract| patched_poc(&log, &l, c, contract),
+                execution: &|spec| execution_of(&log, &l, &spec.command),
+                phase: &|spec| phase_of(fix, &l, spec),
+            },
+        );
+        assert_eq!(a.state, ArmState::Inconclusive);
+        assert_eq!(results[0].outcome, "unqualified");
+        assert_eq!(results[0].phase, Phase::ChangedAfterFreeze);
+    }
+
+    /// A variant is checked once, where it qualified: the revision reads
+    /// the first round's poisoned run and runs only its patched copy.
+    #[test]
+    fn a_revision_reads_the_check_made_where_the_variant_qualified() {
+        let first = layout();
+        let second = Layout::new("r1", "staging/fix/f1-revision");
+        let v = agent_spec("v1", "p1");
+        // The shared baseline: one command for both rounds.
+        assert_eq!(
+            first.in_copy("baseline", &v.command),
+            second.in_copy("baseline", &v.command)
+        );
+        let mut r = Runs::new();
+        variant_runs(&mut r, &first, &v, true, false);
+        let log = Log(&r.0);
+        assert_eq!(
+            execution_of(&log, &second, &v.command),
+            Execution::Unchecked
+        );
+        assert_eq!(
+            execution_in(&log, &[&second, &first], &v.command),
+            Execution::Executed
+        );
+        assert!(qualifies(&log, &[&second, &first], &v));
+        assert!(!qualifies(&log, &[&second], &v));
+    }
+
     #[test]
     fn a_variant_counts_only_on_runs_that_saw_the_patch() {
         let l = layout();
@@ -4052,10 +4379,12 @@ pub(crate) mod tests {
         let (arm, _, results) = variant_arm(&Log(&r.0), &l, &specs, Ok(None), REPRO, 2, &|_| None);
         assert_eq!(arm.state, ArmState::Inconclusive, "{:?}", arm.reasons);
         for want in [
-            "variant variants/v2/run.py: does not show the defect in the baseline, so it is not a variant",
-            "variant variants/v3/run.py: in the baseline copy: it did not print its LYRIK_REACHED value",
+            "variant variants/v2/run.py: unqualified: it does not show the defect in the baseline",
+            "variant variants/v3/run.py: unqualified: in the baseline copy: it did not print its \
+             LYRIK_REACHED value",
             "variant variants/v4/run.py: in the patched copy: not run",
             "1 variant(s) held; 2 are required",
+            "2 of 4 variant(s) qualified on the baseline",
         ] {
             assert!(
                 arm.reasons.iter().any(|x| x.starts_with(want)),
@@ -4065,7 +4394,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             results.iter().map(|v| v.outcome).collect::<Vec<_>>(),
-            ["held", "not_a_variant", "inconclusive", "inconclusive"]
+            ["held", "unqualified", "unqualified", "inconclusive"]
         );
         // A patched run made while the patch was out says nothing.
         let mut r = Runs::new();
@@ -4103,12 +4432,12 @@ pub(crate) mod tests {
         assert!(
             arm.reasons
                 .iter()
-                .any(|x| x.ends_with("its command names a copy"))
+                .any(|x| x.contains("unqualified: its command names a copy"))
         );
         assert!(
             arm.reasons
                 .iter()
-                .any(|x| x.ends_with("it is the original reproduction"))
+                .any(|x| x.contains("unqualified: it is the original reproduction"))
         );
         // Two held variants do not meet a cross-cutting patch's four.
         let mut r = Runs::new();
@@ -4161,14 +4490,14 @@ pub(crate) mod tests {
         let (arm, _, results) = variant_arm(&Log(&r.0), &l, &specs, Ok(None), REPRO, 1, &|_| None);
         assert_eq!(arm.state, ArmState::Fail);
         assert_eq!(results[1].outcome, "open");
-        // A declared opt-out does not excuse a variant the patch stopped,
-        // nor one that shows only in the patched copy.
+        // One that shows only in the patched copy never qualified: the
+        // opt-out does not come into it.
         let mut r = Runs::new();
         variant_runs(&mut r, &l, &specs[1], false, true);
         let (arm, _, results) =
             variant_arm(&Log(&r.0), &l, &specs[1..], Ok(None), REPRO, 1, &declared);
-        assert_eq!(arm.state, ArmState::Fail);
-        assert_eq!(results[0].outcome, "introduced");
+        assert_eq!(arm.state, ArmState::Inconclusive);
+        assert_eq!(results[0].outcome, "unqualified");
     }
 
     #[test]

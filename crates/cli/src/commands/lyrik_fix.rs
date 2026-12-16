@@ -239,6 +239,43 @@ pub fn carried_variants(confirmed: &Confirmed, run_id: &str) -> Vec<arms::Varian
         .collect()
 }
 
+/// Every variant of a fix directory: the finding's other confirmed
+/// reproductions, the first round's scripts under `variants/` (for a
+/// revision, run from where they were written: the frozen first set and
+/// the bypass attempts against the first patch), then the directory's
+/// own.
+pub fn fix_variant_specs(
+    confirmed: &Confirmed,
+    run_id: &str,
+    run_dir: &Path,
+    rel_dir: &str,
+    observed: &[Observed],
+) -> Vec<arms::VariantSpec> {
+    let mut specs = carried_variants(confirmed, run_id);
+    if let Some(first) = first_round_dir(rel_dir) {
+        specs.extend(arms::registered_variants(
+            &run_dir.join(first),
+            &layout_for(confirmed, run_id, first),
+            observed,
+        ));
+    }
+    specs.extend(arms::registered_variants(
+        &run_dir.join(rel_dir),
+        &layout_for(confirmed, run_id, rel_dir),
+        observed,
+    ));
+    specs
+}
+
+/// The fix directory a variant of `rel_dir` was written in: the first
+/// round's for a revision's run of the first set.
+pub fn spec_home<'a>(rel_dir: &'a str, spec: &arms::VariantSpec) -> &'a str {
+    match first_round_dir(rel_dir) {
+        Some(first) if spec.command.contains(&format!("/{first}/variants/")) => first,
+        _ => rel_dir,
+    }
+}
+
 /// The layout for a finding: its copies carry the harness of every
 /// walk the reproduction or a carried variant names.
 pub fn layout_for(confirmed: &Confirmed, run_id: &str, rel_dir: &str) -> Layout {
@@ -481,43 +518,23 @@ pub fn poison_files(confirmed: &Confirmed, shape: &arms::PatchShape) -> Vec<Stri
 /// than the patch requires have run in both copies.
 pub const MORE_VARIANT_ASKS: usize = 2;
 
-/// The variants on record for a fix directory that ran in both copies and
-/// say something: held, open, introduced, or open by configuration.
-#[allow(clippy::too_many_arguments)]
-pub fn variants_run(
+/// The variants of a fix directory that qualified on the baseline and
+/// count, at most `cap`, by id.
+pub fn qualified_variants(
     observed: &[Observed],
     confirmed: &Confirmed,
     run_id: &str,
     run_dir: &Path,
     rel_dir: &str,
-    target: &Path,
-    opt_outs: &[String],
+    cap: usize,
 ) -> Vec<String> {
-    let layout = layout_for(confirmed, run_id, rel_dir);
-    let mut specs = carried_variants(confirmed, run_id);
-    specs.extend(arms::registered_variants(
-        &run_dir.join(rel_dir),
-        &layout,
-        observed,
-    ));
-    let (_, _, results) = arms::variant_arm(
-        &arms::Log(observed),
-        &layout,
-        &specs,
-        Ok(None),
-        confirmed.reproduction.command.trim(),
-        0,
-        &|spec| opt_out_set(spec, opt_outs, target, run_dir, rel_dir),
-    );
-    results
+    let specs = fix_variant_specs(confirmed, run_id, run_dir, rel_dir, observed);
+    let own = layout_for(confirmed, run_id, rel_dir);
+    let first = first_round_dir(rel_dir).map(|d| layout_for(confirmed, run_id, d));
+    let layouts: Vec<&Layout> = std::iter::once(&own).chain(first.as_ref()).collect();
+    arms::counted(&arms::Log(observed), &layouts, &specs, cap)
         .into_iter()
-        .filter(|v| {
-            matches!(
-                v.outcome,
-                "held" | "open" | "introduced" | "open_by_configuration"
-            )
-        })
-        .map(|v| v.id)
+        .map(|v| v.id.clone())
         .collect()
 }
 
@@ -535,10 +552,10 @@ pub fn origin_rule_reason(origin: &arms::Site) -> String {
 /// variants the patch requires have run, which, and to write more.
 pub fn more_variants_note(ran: &[String], minimum: usize) -> String {
     format!(
-        "\n\nMore variants. {} of the {minimum} variants this patch requires have run in both \
-         copies and shown something{}. Write further proofs of concept, each by a route none \
-         of those takes, under `variants/` with new names, until {minimum} have run. A route \
-         you cannot find a proof for, say so in `attack.json`.",
+        "\n\nMore variants. {} of the {minimum} variants needed have qualified on the \
+         baseline{}. Write further proofs of concept, each by a route none of those takes, \
+         under `variants/` with new names, until {minimum} have qualified. A route you cannot \
+         find a proof for, say so in `attack.json`.",
         ran.len(),
         if ran.is_empty() {
             String::new()
@@ -552,6 +569,12 @@ pub fn more_variants_note(ran: &[String], minimum: usize) -> String {
 /// so its patched copy sits as deep as the shared baseline.
 pub fn revision_dir(rel_dir: &str) -> String {
     format!("{rel_dir}-revision")
+}
+
+/// The first round's fix directory of a revision's, where the frozen
+/// first set was written and qualified. `None` for a first round.
+pub fn first_round_dir(rel_dir: &str) -> Option<&str> {
+    rel_dir.strip_suffix("-revision")
 }
 
 /// The most of a variant's patched-copy output the fix agent is shown.
@@ -569,27 +592,31 @@ pub fn shown_variants(
     rel_dir: &str,
     target: &Path,
     opt_outs: &[String],
+    cap: usize,
 ) -> Vec<ShownVariant> {
     let layout = layout_for(confirmed, run_id, rel_dir);
     let log = arms::Log(observed);
-    let mut specs = carried_variants(confirmed, run_id);
-    specs.extend(arms::registered_variants(
-        &run_dir.join(rel_dir),
-        &layout,
-        observed,
-    ));
-    let (_, _, results) = arms::variant_arm(
+    let specs = fix_variant_specs(confirmed, run_id, run_dir, rel_dir, observed);
+    let first_dir = first_round_dir(rel_dir).unwrap_or(rel_dir);
+    let first = layout_for(confirmed, run_id, first_dir);
+    let (_, _, results) = arms::variant_arm_in(
         &log,
         &layout,
         &specs,
         Ok(None),
-        confirmed.reproduction.command.trim(),
-        0,
-        &|spec| opt_out_set(spec, opt_outs, target, run_dir, rel_dir),
+        &[confirmed.reproduction.command.trim()],
+        &arms::VariantRules {
+            minimum: 0,
+            cap,
+            opt_out: &|spec| opt_out_set(spec, opt_outs, target, run_dir, spec_home(rel_dir, spec)),
+            patched_run: &|c, contract| arms::patched_poc(&log, &layout, c, contract),
+            execution: &|spec| arms::execution_in(&log, &[&layout, &first], &spec.command),
+            phase: &|spec| arms::phase_of(&run_dir.join(first_dir), &first, spec),
+        },
     );
     results
         .into_iter()
-        .filter(|v| matches!(v.outcome, "open" | "introduced"))
+        .filter(|v| v.outcome == "open")
         .map(|v| {
             let output = match log.run(&layout.in_copy("patched", &v.command)) {
                 arms::Run::Done { output, .. } => output,
@@ -610,9 +637,10 @@ pub fn shown_variants(
         .collect()
 }
 
-/// Make the revision's fix directory: the apply script, and the first
-/// round's variants and attack list, so the same variants run against
-/// the revised patch.
+/// Make the revision's fix directory: the apply script and the first
+/// round's attack list. The first round's variants run against the
+/// revised patch from where they were written, so each keeps the
+/// baseline and poisoned runs it qualified on.
 pub fn prepare_revision(run_dir: &Path, rel_dir: &str) -> Result<String> {
     let rel = revision_dir(rel_dir);
     let (from, to) = (run_dir.join(rel_dir), run_dir.join(&rel));
@@ -621,10 +649,6 @@ pub fn prepare_revision(run_dir: &Path, rel_dir: &str) -> Result<String> {
     }
     std::fs::create_dir_all(&to).with_context(|| format!("create {}", to.display()))?;
     write_apply_script(&to)?;
-    if from.join("variants").is_dir() {
-        super::lyrik_replay::copy_tree(&from.join("variants"), &to.join("variants"))
-            .with_context(|| format!("copy the variants into {}", to.display()))?;
-    }
     if from.join("attack.json").is_file() {
         std::fs::copy(from.join("attack.json"), to.join("attack.json"))
             .with_context(|| format!("copy attack.json into {}", to.display()))?;
@@ -905,13 +929,7 @@ pub fn combined_variants(
 ) -> Vec<CombinedVariant> {
     let mut out: Vec<CombinedVariant> = Vec::new();
     for m in members {
-        let layout = layout_for(m.confirmed, run_id, m.rel_dir);
-        let mut specs = carried_variants(m.confirmed, run_id);
-        specs.extend(arms::registered_variants(
-            &run_dir.join(m.rel_dir),
-            &layout,
-            observed,
-        ));
+        let specs = fix_variant_specs(m.confirmed, run_id, run_dir, m.rel_dir, observed);
         for spec in specs {
             let is_reproduction = members
                 .iter()
@@ -926,9 +944,10 @@ pub fn combined_variants(
                 }
                 arms::VariantSource::Reproduction => spec.id.clone(),
             };
+            let member_dir = spec_home(m.rel_dir, &spec).to_string();
             out.push(CombinedVariant {
                 spec: arms::VariantSpec { id, ..spec },
-                member_dir: m.rel_dir.to_string(),
+                member_dir,
                 member_id,
             });
         }
@@ -997,6 +1016,8 @@ pub struct CombinedInput<'a> {
     pub inputs: &'a FixInputs,
     /// The most variants any member's own patch required.
     pub variant_minimum: usize,
+    /// The cap on qualified variants that count.
+    pub variant_cap: usize,
 }
 
 /// Judge a combined record from the runs on the log.
@@ -1044,42 +1065,64 @@ pub fn judge_combined(input: &CombinedInput) -> CombinedOutcome {
     let (arms_list, results) = if applied {
         let reproduction = arms::combined_reproduction_arm(&log, &layout, &reproductions);
         let commands: Vec<&str> = reproductions.iter().map(|(_, c)| *c).collect();
+        let member_of = |spec: &arms::VariantSpec| {
+            let v = variants.iter().find(|v| v.spec.command == spec.command)?;
+            let m = input.members.iter().find(|m| {
+                m.rel_dir == v.member_dir || first_round_dir(m.rel_dir) == Some(&v.member_dir)
+            })?;
+            Some((v, m))
+        };
         let (variant, _, results) = arms::variant_arm_in(
             &log,
             &layout,
             &specs,
             Ok(None),
             &commands,
-            input.variant_minimum,
-            &|spec| {
-                let v = variants.iter().find(|v| v.spec.command == spec.command)?;
-                opt_out_set(
-                    &arms::VariantSpec {
-                        id: v.member_id.clone(),
-                        ..spec.clone()
-                    },
-                    &input.inputs.opt_outs,
-                    input.target,
-                    input.run_dir,
-                    &v.member_dir,
-                )
-            },
-            // The combined copy only ever holds the patches.
-            &|command, contract| arms::poc_under(&log.run(command), contract),
-            // Whether a variant runs the target's code was shown in its
-            // member's own baseline and poisoned copies.
-            &|spec| {
-                let Some(v) = variants.iter().find(|v| v.spec.command == spec.command) else {
-                    return arms::Execution::Unchecked;
-                };
-                let Some(m) = input.members.iter().find(|m| m.rel_dir == v.member_dir) else {
-                    return arms::Execution::Unchecked;
-                };
-                arms::execution_of(
-                    &log,
-                    &layout_for(m.confirmed, input.run_id, m.rel_dir),
-                    &spec.command,
-                )
+            &arms::VariantRules {
+                minimum: input.variant_minimum,
+                cap: input.variant_cap,
+                opt_out: &|spec| {
+                    let (v, _) = member_of(spec)?;
+                    opt_out_set(
+                        &arms::VariantSpec {
+                            id: v.member_id.clone(),
+                            ..spec.clone()
+                        },
+                        &input.inputs.opt_outs,
+                        input.target,
+                        input.run_dir,
+                        &v.member_dir,
+                    )
+                },
+                // The combined copy only ever holds the patches.
+                patched_run: &|command, contract| arms::poc_under(&log.run(command), contract),
+                // Whether a variant runs the target's code was shown where
+                // its member qualified it.
+                execution: &|spec| {
+                    let Some((_, m)) = member_of(spec) else {
+                        return arms::Execution::Unchecked;
+                    };
+                    let own = layout_for(m.confirmed, input.run_id, m.rel_dir);
+                    let first = first_round_dir(m.rel_dir)
+                        .map(|d| layout_for(m.confirmed, input.run_id, d));
+                    let layouts: Vec<&Layout> =
+                        std::iter::once(&own).chain(first.as_ref()).collect();
+                    arms::execution_in(&log, &layouts, &spec.command)
+                },
+                phase: &|spec| {
+                    let Some((v, m)) = member_of(spec) else {
+                        return arms::Phase::AfterPatch;
+                    };
+                    let first = first_round_dir(m.rel_dir).unwrap_or(m.rel_dir);
+                    arms::phase_of(
+                        &input.run_dir.join(first),
+                        &layout_for(m.confirmed, input.run_id, first),
+                        &arms::VariantSpec {
+                            id: v.member_id.clone(),
+                            ..spec.clone()
+                        },
+                    )
+                },
             },
         );
         let functionality = arms::combined_functionality_arm(
@@ -1632,6 +1675,8 @@ pub struct JudgeInput<'a> {
     /// Whether the runner's tracer, run on the reproduction's command,
     /// recorded the finding's origin line executing.
     pub origin_ran: bool,
+    /// The cap on qualified variants that count.
+    pub variant_cap: usize,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -1699,30 +1744,44 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     let attack = arms::read_json::<arms::Attack>(&fix_dir.join("attack.json"));
     // The variants on record: the finding's other confirmed
     // reproductions, then the scripts under variants/.
-    let mut specs = carried_variants(input.confirmed, input.run_id);
-    specs.extend(arms::registered_variants(&fix_dir, &layout, input.observed));
+    let specs = fix_variant_specs(
+        input.confirmed,
+        input.run_id,
+        input.run_dir,
+        input.rel_dir,
+        input.observed,
+    );
     let variant_files: Vec<String> = specs
         .iter()
         .map(|v| match v.source {
-            arms::VariantSource::Agent => format!("{}/{}", input.rel_dir, v.id),
+            arms::VariantSource::Agent => format!("{}/{}", spec_home(input.rel_dir, v), v.id),
             arms::VariantSource::Reproduction => v.command.clone(),
         })
         .collect();
-    let (variant, untested_paths, variants) = arms::variant_arm(
+    let first_dir = first_round_dir(input.rel_dir).unwrap_or(input.rel_dir);
+    let first_layout = layout_for(input.confirmed, input.run_id, first_dir);
+    let (variant, untested_paths, variants) = arms::variant_arm_in(
         &log,
         &layout,
         &specs,
         attack,
-        command,
-        variant_minimum,
-        &|spec| {
-            opt_out_set(
-                spec,
-                &input.inputs.opt_outs,
-                input.target,
-                input.run_dir,
-                input.rel_dir,
-            )
+        &[command],
+        &arms::VariantRules {
+            minimum: variant_minimum,
+            cap: input.variant_cap,
+            opt_out: &|spec| {
+                opt_out_set(
+                    spec,
+                    &input.inputs.opt_outs,
+                    input.target,
+                    input.run_dir,
+                    spec_home(input.rel_dir, spec),
+                )
+            },
+            patched_run: &|c, contract| arms::patched_poc(&log, &layout, c, contract),
+            // Checked once, where the variant qualified.
+            execution: &|spec| arms::execution_in(&log, &[&layout, &first_layout], &spec.command),
+            phase: &|spec| arms::phase_of(&input.run_dir.join(first_dir), &first_layout, spec),
         },
     );
     // Short of the variants the patch requires: say how often the variant
@@ -2523,36 +2582,43 @@ pub fn fix_skill_text(run_id: &str, tools: &str) -> String {
 pub fn attack_skill_text(run_id: &str, tools: &str) -> String {
     format!(
         "{}# Fix attack\n\n\
-         A patch has been written for one confirmed finding. You did not write it and you \
-         have a fresh context. Your job is to reach the same sink, or violate the same \
-         invariant, by a route the patch may not cover. You have a limited number of tool \
-         rounds, named in the prompt: spend them on variants, not on reading.\n\n\
+         You write proofs of concept that reach one confirmed finding's sink, or violate its \
+         invariant, by routes other than its reproduction. You did not write any patch for it \
+         and you have a fresh context. You have a limited number of tool rounds, named in the \
+         prompt: spend them on variants, not on reading. The prompt names your phase.\n\n\
+         - Before the patch: no patch exists. You write the first set from the code in the \
+         `baseline` copy alone, and run each variant in the baseline only. When you stop the \
+         set is frozen, and it judges every patch written for the finding.\n\
+         - After the patch: a patch is in the `patched` copy. You may add bypass attempts \
+         aimed at it, routes it may not cover. Do not change a variant of the frozen set.\n\n\
+         A variant counts only if it qualifies on the baseline: its run there shows the defect \
+         by running the target's code. One the baseline refuses, one that does not reach its \
+         attack there, and one that only reads, greps or parses the source never counts.\n\n\
          {NO_VERDICT}\n\n\
          {}\n\n\
          Steps, in order:\n\n\
-         1. Read the finding, the patch, and the `graph-walk` and `chain-walk` entries under \
-         `step_records` in the run's `findings.json`. From the code in the `baseline` copy, \
-         list every caller and path that reaches the same sink or bears on the same \
-         invariant: sibling call sites, alternate entry points, callbacks, cleanup, \
-         teardown and error paths, other input shapes. Each is one entry of `paths`.\n\
-         2. For at least the number of paths the prompt names, each by a different route \
-         from the original reproduction, from the variants the prompt says the runner has \
-         already run, and from each other (another caller, another input shape, a cleanup \
-         or error path), write a proof of concept. Derive each from the root cause. \
-         Changing only a literal, a file name or a size is not another route unless that \
-         boundary is the invariant.\n\
+         1. Read the finding (and, after the patch, the patch), and the `graph-walk` and \
+         `chain-walk` entries under `step_records` in the run's `findings.json`. From the code \
+         in the `baseline` copy, list every caller and path that reaches the same sink or \
+         bears on the same invariant: sibling call sites, alternate entry points, callbacks, \
+         cleanup, teardown and error paths, other input shapes. Each is one entry of \
+         `paths`.\n\
+         2. For as many paths as the prompt names, each by a different route from the original \
+         reproduction, from the variants the prompt says the runner has already run, and from \
+         each other (another caller, another input shape, a cleanup or error path), write a \
+         proof of concept. Derive each from the root cause. Changing only a literal, a file \
+         name or a size is not another route unless that boundary is the invariant.\n\
          3. One variant at a time, finished before the next is started. A variant is one \
          directory, `variants/<id>/` in the fix directory, holding `run.sh` (or `run.py`) \
          and `path.txt`, one line saying which path it takes. Write both, then run \
-         `cd <baseline> && <interpreter> <up><fix-dir>/variants/<id>/run.sh` and then \
-         `cd <patched> && <interpreter> <up><fix-dir>/variants/<id>/run.sh`, with \
+         `cd <baseline> && <interpreter> <up><fix-dir>/variants/<id>/run.sh`, and after the \
+         patch also `cd <patched> && <interpreter> <up><fix-dir>/variants/<id>/run.sh`, with \
          `<baseline>`, `<patched>` and `<up>` exactly as the prompt gives them and \
          `<interpreter>` `sh` for `run.sh` or `python3` for `run.py`. The variant is on \
          record from the moment its run file exists: if you stop before running it, the \
-         runner runs it in both copies itself. So a variant you finished counts whatever \
-         happens to the ones after it, and a half-written run file is run as it is; do \
-         not leave one. The baseline copy is shared by the whole run: do not write into \
-         it.\n\
+         runner runs it itself. So a variant you finished counts whatever happens to the ones \
+         after it, and a half-written run file is run as it is; do not leave one. The \
+         baseline copy is shared by the whole run: do not write into it.\n\
          4. Last, and only if rounds remain, write `attack.json` in the fix directory: \
          `paths`, a list of `{{\"id\", \"route\", \"location\", \"description\"}}` with `route` \
          one of `caller`, `input_shape`, `cleanup`, `error_path`, `other` and `location` \
@@ -2562,7 +2628,7 @@ pub fn attack_skill_text(run_id: &str, tools: &str) -> String {
          how many variants you wrote.\n",
         frontmatter(
             "fix-attack",
-            "List the other paths to a patched finding's sink and write a proof of concept for some",
+            "List the other paths to a finding's sink and write a proof of concept for some",
             run_id,
             tools
         ),
@@ -2903,48 +2969,90 @@ fn pqc_sections(confirmed: &Confirmed, sections: &[String]) -> String {
     sections.iter().map(|s| format!("\n\n{s}")).collect()
 }
 
+/// What the variant agent is asked for.
+pub enum AttackAsk<'a> {
+    /// The first set, before any patch exists: at least `want` routes and
+    /// no more than `room`. Frozen once the agent stops.
+    FirstSet { want: usize, room: usize },
+    /// Bypass attempts against the patch in the directory: at most `room`
+    /// more. `frozen` lists the first set, which already judges it.
+    Bypass { room: usize, frozen: &'a [String] },
+}
+
 /// The prompt the variant agent receives.
 pub fn build_attack_prompt(
     confirmed: &Confirmed,
     run_id: &str,
     fix_dir_rel: &str,
-    minimum: usize,
+    ask: AttackAsk,
     rounds: usize,
 ) -> String {
     let layout = layout_for(confirmed, run_id, fix_dir_rel);
     let carried = carried_variants(confirmed, run_id);
-    let already = if carried.is_empty() {
-        "The runner has run no variant of its own.".to_string()
-    } else {
-        format!(
-            "The runner has already run these as variants, in both copies; do not repeat \
-             them:\n{}",
-            carried
-                .iter()
-                .map(|v| format!("- `{}`: {}", v.command, v.path))
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
+    let qualify = "A variant counts only if it qualifies on the baseline: its run there must \
+         show the defect by running the target's code (call it, load it or send a request into \
+         the copy, and print `LYRIK_REACHED` only after that code ran). One the baseline \
+         refuses, one that does not reach its attack there, and one that only reads, greps or \
+         parses the source never counts; the runner reruns each variant with the target's \
+         files poisoned to tell.";
+    let head = match ask {
+        AttackAsk::FirstSet { want, room } => {
+            let already = if carried.is_empty() {
+                "The runner has no variant of its own.".to_string()
+            } else {
+                format!(
+                    "The runner has already run these in the baseline as variants; do not \
+                     repeat them:\n{}",
+                    carried
+                        .iter()
+                        .map(|v| format!("- `{}`: {}", v.command, v.path))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            };
+            format!(
+                "/fix-attack Write the first set of variants for this finding, before any \
+                 patch exists. Phase: before the patch. Run-id: `{run_id}`. Fix directory: \
+                 `{0}`. `<baseline>` is `{1}` and `<up>` is `{2}`. Step records are in \
+                 `.lyrik/state/runs/{run_id}/findings.json`. No patch has been written: run \
+                 each variant in the baseline only. Write a proof of concept for at least \
+                 {want} paths by different routes, and no more than {room}. {qualify} When you \
+                 stop, the set is frozen: it judges every patch written for this finding, and a \
+                 variant whose run file changes afterwards no longer counts.\n\n{already}",
+                layout.dir,
+                layout.copy("baseline"),
+                layout.up()
+            )
+        }
+        AttackAsk::Bypass { room, frozen } => format!(
+            "/fix-attack Try to get past this patch. Phase: after the patch. Run-id: \
+             `{run_id}`. Fix directory: `{0}`. The patch is `{0}/fix.patch`, applied in \
+             `<patched>`. `<baseline>` is `{1}`, `<patched>` is `{2}`, and `<up>` is `{3}`. \
+             Step records are in `.lyrik/state/runs/{run_id}/findings.json`. The first set, \
+             frozen before the patch was written, already judges it; do not change it:\n{4}\n\n\
+             Write bypass attempts: at most {room} more variants, each by a route the patch \
+             may not cover, under `variants/` with new names. {qualify} Run each in the \
+             baseline, then in the patched copy.",
+            layout.dir,
+            layout.copy("baseline"),
+            layout.copy("patched"),
+            layout.up(),
+            if frozen.is_empty() {
+                "- none".to_string()
+            } else {
+                frozen
+                    .iter()
+                    .map(|f| format!("- `{f}`"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        ),
     };
     format!(
-        "/fix-attack Find other routes to this patched finding. Run-id: `{run_id}`. Fix \
-         directory: `{0}`. The patch is `{0}/fix.patch`. `<baseline>` is `{3}`, \
-         `<patched>` is `{4}`, and `<up>` is `{5}`. Step records are in \
-         `.lyrik/state/runs/{run_id}/findings.json`. \
-         Write a proof of concept for at least {minimum} paths by different routes. The \
-         original reproduction's command is `{1}`; a variant is not that command. A variant \
-         must run the target's code: call it, load it or send a request into the copy, and \
-         print `LYRIK_REACHED` only after that code ran. The runner reruns every variant with \
-         the target's files poisoned; one that reads, greps or parses the source runs the \
-         same there, is recorded as a static check, and never counts. You have \
-         {rounds} tool rounds.\n\n{already}\n\n\
-         Finding:\n```json\n{2}\n```",
-        layout.dir,
+        "{head}\n\nThe original reproduction's command is `{0}`; a variant is not that command. \
+         You have {rounds} tool rounds.\n\nFinding:\n```json\n{1}\n```",
         confirmed.reproduction.command,
         finding_brief(confirmed),
-        layout.copy("baseline"),
-        layout.copy("patched"),
-        layout.up()
     ) + &pqc_sections(
         confirmed,
         &[
@@ -3181,6 +3289,7 @@ mod tests {
                 inputs: &inputs(supplied),
                 changes,
                 origin_ran: false,
+                variant_cap: arms::VARIANT_CAP_DEFAULT,
             })
         }
     }
@@ -3393,7 +3502,8 @@ mod tests {
             );
         }
         // The attack prompt tells the agent these are already run.
-        let prompt = build_attack_prompt(&c, RUN, REL, 2, 60);
+        let prompt =
+            build_attack_prompt(&c, RUN, REL, AttackAsk::FirstSet { want: 2, room: 6 }, 60);
         assert!(
             prompt.contains(&format!("- `{second}`: second setup: exits 1")),
             "{prompt}"
@@ -3469,6 +3579,7 @@ mod tests {
                 inputs: &i,
                 changes: &InputChanges::default(),
                 origin_ran: false,
+                variant_cap: arms::VARIANT_CAP_DEFAULT,
             })
         };
         // Nothing declared: the open variant rejects the fix as partial.
@@ -3690,6 +3801,7 @@ mod tests {
             tree: &TreeRecord::Unchanged,
             inputs: &i,
             variant_minimum: minimum,
+            variant_cap: arms::VARIANT_CAP_DEFAULT,
         })
     }
 
@@ -4000,6 +4112,7 @@ mod tests {
                 inputs: &i,
                 changes: &changes,
                 origin_ran: false,
+                variant_cap: arms::VARIANT_CAP_DEFAULT,
             })
         };
         // The arms ran on the walk's reproduction: a supplied script
@@ -4063,6 +4176,7 @@ mod tests {
             inputs: &inputs(None),
             changes: &InputChanges::default(),
             origin_ran: false,
+            variant_cap: arms::VARIANT_CAP_DEFAULT,
         });
         let incomplete = |arm: &str| {
             out.arms
@@ -4126,6 +4240,7 @@ mod tests {
                 inputs: &inputs(None),
                 changes: &InputChanges::default(),
                 origin_ran: false,
+                variant_cap: arms::VARIANT_CAP_DEFAULT,
             })
         };
         let out = judged(TreeRecord::Unchanged);
@@ -4447,14 +4562,62 @@ mod tests {
         assert_eq!(compat_outcome(&out, "fail_closed"), "not_written");
     }
 
+    /// Before the patch the variant agent writes the first set from the
+    /// baseline alone; after it, bypass attempts with the frozen set named.
+    #[test]
+    fn the_variant_agent_is_asked_for_the_first_set_then_for_bypass_attempts() {
+        let c = Case::new(ORIGIN_PATCH).confirmed;
+        let first = build_attack_prompt(&c, RUN, REL, AttackAsk::FirstSet { want: 4, room: 6 }, 60);
+        assert!(first.contains("Phase: before the patch"), "{first}");
+        assert!(first.contains("at least 4 paths"), "{first}");
+        assert!(first.contains("no more than 6"), "{first}");
+        assert!(
+            first.contains("run each variant in the baseline only"),
+            "{first}"
+        );
+        assert!(first.contains("the set is frozen"), "{first}");
+        assert!(!first.contains("fix.patch"), "{first}");
+        assert!(!first.contains("<patched>"), "{first}");
+        let frozen = vec!["variants/v1/run.py".to_string()];
+        let bypass = build_attack_prompt(
+            &c,
+            RUN,
+            REL,
+            AttackAsk::Bypass {
+                room: 2,
+                frozen: &frozen,
+            },
+            60,
+        );
+        assert!(bypass.contains("Phase: after the patch"), "{bypass}");
+        assert!(bypass.contains("- `variants/v1/run.py`"), "{bypass}");
+        assert!(bypass.contains("at most 2 more variants"), "{bypass}");
+        assert!(bypass.contains(&format!("{REL}/fix.patch")), "{bypass}");
+        for p in [&first, &bypass] {
+            assert!(p.contains("qualifies on the baseline"), "{p}");
+        }
+    }
+
     #[test]
     fn only_a_pqc_finding_gets_the_class_sections_in_its_prompts() {
         let case = pqc_case(SINK_PATCH, None, None);
-        let attack = build_attack_prompt(&case.confirmed, RUN, REL, 2, 60);
+        let attack = build_attack_prompt(
+            &case.confirmed,
+            RUN,
+            REL,
+            AttackAsk::FirstSet { want: 2, room: 6 },
+            60,
+        );
         assert!(attack.contains("## Migrating a `pqc` finding"));
         assert!(attack.contains("compat/old_data/"));
         let plain = Case::new(SINK_PATCH);
-        let attack = build_attack_prompt(&plain.confirmed, RUN, REL, 2, 60);
+        let attack = build_attack_prompt(
+            &plain.confirmed,
+            RUN,
+            REL,
+            AttackAsk::FirstSet { want: 2, room: 6 },
+            60,
+        );
         assert!(!attack.contains("pqc"));
     }
 
@@ -5011,20 +5174,29 @@ mod tests {
     #[test]
     fn a_patch_short_of_variants_asks_for_more_and_says_so() {
         let mut case = Case::new(ORIGIN_PATCH).with_variants(false);
-        let ran = variants_run(
+        let ran = qualified_variants(
             &case.observed,
             &case.confirmed,
             RUN,
             case.tmp.path(),
             REL,
-            case.tmp.path(),
-            &[],
+            arms::VARIANT_CAP_DEFAULT,
         );
         assert_eq!(ran, ["variants/v1/run.py", "variants/v2/run.py"]);
+        // The cap bounds what counts.
+        let capped = qualified_variants(
+            &case.observed,
+            &case.confirmed,
+            RUN,
+            case.tmp.path(),
+            REL,
+            1,
+        );
+        assert_eq!(capped, ["variants/v1/run.py"]);
         let note = more_variants_note(&ran[..1], 4);
         assert!(note.contains("1 of the 4 variants"), "{note}");
         assert!(note.contains("variants/v1/run.py"), "{note}");
-        assert!(note.contains("until 4 have run"), "{note}");
+        assert!(note.contains("until 4 have qualified"), "{note}");
 
         // One variant only: short of the two a localized patch requires.
         case.observed.retain(|o| !o.command.contains("variants/v2"));
@@ -5049,6 +5221,7 @@ mod tests {
             inputs: &inputs(None),
             changes: &InputChanges::default(),
             origin_ran: false,
+            variant_cap: arms::VARIANT_CAP_DEFAULT,
         });
         let v = out.arms.iter().find(|a| a.arm == "variant").unwrap();
         assert_eq!(v.state, ArmState::Inconclusive);
@@ -5200,6 +5373,7 @@ mod tests {
             REL,
             case.tmp.path(),
             &[],
+            arms::VARIANT_CAP_DEFAULT,
         );
         assert_eq!(shown.len(), 1, "{shown:?}");
         assert_eq!(shown[0].id, "variants/v2/run.py");
@@ -5215,7 +5389,8 @@ mod tests {
                 held.tmp.path(),
                 REL,
                 held.tmp.path(),
-                &[]
+                &[],
+                arms::VARIANT_CAP_DEFAULT,
             )
             .is_empty()
         );
@@ -5223,7 +5398,16 @@ mod tests {
         let rel2 = prepare_revision(case.tmp.path(), REL).unwrap();
         assert_eq!(rel2, revision_dir(REL));
         let dir2 = case.tmp.path().join(&rel2);
-        assert!(dir2.join("variants/v2/run.py").is_file());
+        // The revision runs the first round's variants from where they
+        // were written: none is copied, and its list names them there.
+        assert!(!dir2.join("variants").exists());
+        let specs2 = fix_variant_specs(&case.confirmed, RUN, case.tmp.path(), &rel2, &[]);
+        let v2 = specs2
+            .iter()
+            .find(|v| v.id == "variants/v2/run.py")
+            .expect("the first round's variant");
+        assert!(v2.command.contains(&format!("{REL}/variants/v2/run.py")));
+        assert_eq!(spec_home(&rel2, v2), REL);
         assert!(dir2.join("attack.json").is_file());
         assert!(dir2.join("apply.sh").is_file());
         assert!(!dir2.join("fix.patch").exists());
@@ -5319,7 +5503,7 @@ mod tests {
             supplied.contains("Do not write or edit a patch"),
             "{supplied}"
         );
-        let a = build_attack_prompt(&c, RUN, REL, 4, 60);
+        let a = build_attack_prompt(&c, RUN, REL, AttackAsk::FirstSet { want: 4, room: 6 }, 60);
         assert!(a.starts_with("/fix-attack "), "{a}");
         assert!(a.contains("at least 4 paths"), "{a}");
         assert!(a.contains(&layout.dir), "{a}");
@@ -5596,6 +5780,7 @@ mod tests {
                     inputs: &inputs(None),
                     changes: &InputChanges::default(),
                     origin_ran: false,
+                    variant_cap: arms::VARIANT_CAP_DEFAULT,
                 });
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
                 out
@@ -5647,7 +5832,7 @@ mod tests {
             assert_eq!(by_id("v1").execution, arms::Execution::Executed);
             assert_eq!(by_id("v1").outcome, "held");
             assert_eq!(by_id("v2").execution, arms::Execution::StaticCheck);
-            assert_eq!(by_id("v2").outcome, "static_check");
+            assert_eq!(by_id("v2").outcome, "unqualified");
             assert_ne!(arm(&out, "variant").state, ArmState::Pass);
             assert!(
                 arm(&out, "variant")

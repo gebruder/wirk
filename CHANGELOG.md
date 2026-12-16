@@ -12,6 +12,13 @@ tagged.
 
 ### Changed
 
+- A Lyrik variant counts only if it qualifies on the baseline: its executed
+  run there shows the defect. The `fix-attack` agent writes the first set
+  before the patch exists, and that set is frozen and judges the first patch
+  and the revision alike; bypass attempts written after it qualify the same
+  way. At most `fix_variant_cap` qualified variants count per fix record
+  (default 6), and each is checked against the poisoned copy once
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - A Lyrik variant counts only when its harness runs the target's code: the
   runner reruns each variant in a copy with the target's files poisoned, and
   one that runs the same there is recorded as a `static_check`, never held or

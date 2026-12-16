@@ -207,7 +207,7 @@ config found there is not read.
 |---|---|
 | Wirken vault | provider API keys, and a plan sign-in when the pin names one |
 | `<data_dir>/sandbox.json` | sandbox mode |
-| `<data_dir>/lyrik.json` | the operator's `walks_dir`, `walk_tool_rounds`, `fix_tool_rounds`, `walk_continuations`, `transport_retries`, `run_ceiling_usd`, `run_ceiling_model_seconds`, `run_ceiling_model_calls` and `plan_child_binary` |
+| `<data_dir>/lyrik.json` | the operator's `walks_dir`, `walk_tool_rounds`, `fix_tool_rounds`, `fix_variant_cap`, `walk_continuations`, `transport_retries`, `run_ceiling_usd`, `run_ceiling_model_seconds`, `run_ceiling_model_calls` and `plan_child_binary` |
 | `<data_dir>/lyrik/walks/` | installed walk skills, by default |
 | `<data_dir>/lyrik/targets/<key>/config.json` | the run config: scope, the run's model pin (`phases`), walks, scanner, bench mode, brocard mode, `fix` |
 | `<data_dir>/lyrik/targets/<key>/fix-patches/<slug>.patch` | optional: a patch for the defender fix step to check in place of writing one |
@@ -1365,44 +1365,81 @@ The arms, in `arms` order:
   finding the replay agreed with, other than the one the reproduction arm
   uses, is a variant (another deployment, another caller). The list is fixed
   from `findings.json` before any fix agent runs and is on the
-  `lyrik.fix.started` row. Once the patch exists the runner makes sure both
-  copies are there and the patch is in, then runs each in the baseline and,
-  where it shows the defect there, in the patched copy.
+  `lyrik.fix.started` row.
   Agent-written variants: the `fix-attack` agent writes one directory per
   variant, `variants/<id>/` with `run.sh` or `run.py` and a one-line
-  `path.txt`, and runs it in both copies before starting the next. A variant
-  is on record from the moment its run file exists. After the agent stops,
-  for whatever reason, the runner runs any registered variant that has a run
-  missing, so an agent that ran out of rounds keeps every variant it wrote.
-  A script under `variants/` the agent ran under another name is read the
-  same way.
-  `variants` on the record lists each one with its source (`reproduction` or
-  `agent`), its command, what the baseline and the patched run showed, and
-  its outcome: `held`, `open` (shown in both: the patch does not cover it),
-  `introduced` (shown in the patched copy only), `not_a_variant` (not shown
-  in the baseline), `static_check`, `unchecked` or `inconclusive`. A patched run counts only if the patch
-  was in the copy when it ran.
-  A variant counts only as executed evidence: its harness must run the
-  target's code. After the variants have run, the runner makes a third copy,
-  `poisoned`, from the baseline, with every target file the variant could
+  `path.txt`. A variant is on record from the moment its run file exists.
+  After the agent stops, for whatever reason, the runner runs any registered
+  variant that has a run missing, so an agent that ran out of rounds keeps
+  every variant it wrote. A script under `variants/` the agent ran under
+  another name is read the same way.
+
+  *The first set, before the patch.* The `fix-attack` agent runs first,
+  before the fix agent, with no patch to look at. It writes variants from the
+  code in the baseline copy and runs each there. The runner runs the finding's
+  other confirmed reproductions in the baseline too. When the agent stops,
+  the runner freezes the set: `frozen.json` in the fix directory lists each
+  variant with the SHA-256 of its run file. The frozen set judges the first
+  patch and the revision alike. A frozen variant whose run file changes
+  later no longer qualifies.
+
+  *Bypass attempts, after the patch.* Once the patch exists the agent is
+  asked once for bypass attempts aimed at it, while the cap has room, and
+  again (up to twice) while fewer variants count than the patch requires
+  (two for a localized patch, four for a cross-cutting one). A revision is
+  sent bypass attempts only while it is short of its own minimum. A bypass
+  attempt qualifies the same way as the first set. `phase` on each variant
+  is `before_patch`, `after_patch` or `changed_after_freeze`.
+
+  *Qualifying on the baseline.* A variant counts only once it qualifies: its
+  executed run in the baseline shows the defect. One the baseline refuses,
+  one that does not reach its attack there, one that does not show the
+  defect there, and a static check (below) are `unqualified`, with the
+  reason, and are never held or open. A variant that shows the
+  defect only in a patched copy is unqualified for the same reason: it never
+  showed the defect where the patch was not. A qualified variant runs in the
+  patched copy; one that does not show the defect there is `held` (a target
+  that refuses it there counts as held), one that does is `open`, and one
+  whose patched run says neither is `inconclusive`. A patched run counts only
+  if the patch was in the copy when it ran.
+
+  *The cap.* At most `fix_variant_cap` qualified variants count per fix
+  record (default 6; set it in the data directory's `lyrik.json`). They count
+  in the order they qualified on the baseline, and the rest are `over_cap`.
+  The runner stops running variants in the baseline once the cap is reached,
+  and the agent is not asked for more. The default comes from rounds 20 and
+  21 of the benchmark: across the 12 fix records where a qualified variant
+  stayed open, the first open one was within the first six qualified in 11,
+  and round 20 never needed more than six to settle a record. Round 21, with
+  no cap, ran up to 15 qualified variants on one record.
+
+  *Executed evidence.* Whether a variant runs the target's code is checked
+  once, when it first reaches its attack in the baseline. The runner makes a
+  copy of the baseline, `poisoned`, with every target file the variant could
   load poisoned: the finding's location and origin, the files the patch
-  touches, and every project file the variant's script names. Each file gets
-  a first statement that fails as soon as it is loaded or compiled (a throw
-  in PHP and JavaScript, `raise` in Python and Ruby, `die` in Perl, `#error`
-  in C, `exit 99` in a shell script), and every function body gets one too
-  (a trap in C), so a harness that copies a function out of the file and
-  runs it fails as well. The rest of the text is kept, so a harness that
-  reads the source finds what it looked for. Every variant that reached its
-  attack in the baseline runs again there. One that reaches its attack and
-  ends with the same assertion, exit, and sanitizer report or fatal signal
-  as in the baseline, without printing the poison's own message, ran none
-  of the target: its outcome is `static_check`. One with no poisoned
-  run to compare is `unchecked`. Neither is held, open or introduced, and
-  neither fails or passes the arm. `execution` on each variant says
-  `executed`, `static_check` or `unchecked`. The rule is the same for the
-  finding's other reproductions carried in as variants. The check is on the
-  files poisoned: a harness that runs target code in none of them reads as a
-  static check.
+  touches (for a bypass attempt), and every project file the variant's
+  script names. Each file gets a first statement that fails as soon as it is
+  loaded or compiled (a throw in PHP and JavaScript, `raise` in Python and
+  Ruby, `die` in Perl, `#error` in C, `exit 99` in a shell script), and
+  every function body gets one too (a trap in C), so a harness that copies a
+  function out of the file and runs it fails as well. The rest of the text
+  is kept, so a harness that reads the source finds what it looked for. One
+  that reaches its attack and ends with the same assertion, exit, and
+  sanitizer report or fatal signal as in the baseline, without printing the
+  poison's own message, ran none of the target: it is a static check. One
+  with no poisoned run to compare is unchecked. Both are unqualified.
+  `execution` on each variant says `executed`, `static_check` or
+  `unchecked`. The check is on the files poisoned: a harness that runs
+  target code in none of them reads as a static check. A revision reads the
+  check made where the variant qualified, and runs only its patched copy:
+  its variants run from the first round's fix directory, where they were
+  written.
+
+  `variants` on the record lists each one with its source (`reproduction` or
+  `agent`), its command, what the baseline and the patched run showed, its
+  phase, its execution, and its outcome: `held`, `open`,
+  `open_by_configuration`, `inconclusive`, `unqualified` (with `reason`) or
+  `over_cap`. The arm's reasons end with how many qualified.
   When the reproduction arm passes and a variant is `open`, the record
   carries `partial` with `open_paths`, each path's id, description and
   command, and the first of `reasons` says so. The verdict is `rejected`.
@@ -1471,12 +1508,11 @@ The arms, in `arms` order:
 - **Locality.** `fix_locality` is computed from the diff: `localized` for one
   hunk, or hunks inside one function of one file; `cross_cutting` otherwise.
   A cross-cutting patch raises `variant_minimum` to four and requires the
-  benign-input differential. When fewer variants than the minimum have run in
-  both copies and shown something (held, open, introduced or open by
-  configuration), the `fix-attack` agent is asked again, told which ran, for
-  proofs by other routes, up to two more times, and the runner runs what it
-  writes; the revision round does the same against the revised patch's own
-  minimum. The minimum is never lowered. With fewer variants held the variant
+  benign-input differential. When fewer variants than the minimum count
+  (qualified on the baseline, within the cap), the `fix-attack` agent is
+  asked again, told which qualified, for proofs by other routes, up to two
+  more times, and the runner runs what it writes; the revision round does the
+  same against the revised patch's own minimum. The minimum is never lowered. With fewer variants held the variant
   arm is `inconclusive`, its reasons saying how many times the agent was asked,
   and so is the verdict. `apply.sh` is written either way.
 
@@ -1597,7 +1633,7 @@ observation as the same row with `arm` `null`, `basis` `patch_text` and its
 `label`.
 
 **One revision round.** When a variant still shows the defect in the patched
-copy (`open`, or `introduced` by the patch), or the patch fails the origin
+copy (`open`), or the patch fails the origin
 rule, and the patch is the fix agent's own, the fix agent runs once more. It is shown each variant that got through:
 its id, the route its author named, its command, where its script and inputs
 are, and the tail of what it printed with the first patch in. It writes one
@@ -1718,9 +1754,11 @@ a question answered by running a command and reading its exit status.
   has to come back when the patch is taken out.
 - **variant**: does any *other* way in still get through? A finding often has
   more than one reproduction (the same hole from another entry point, another
-  deployment); each of those is run against the patch. The fix-attack agent may
-  add more. A patch that closes the reported input but not a sibling is a
-  partial fix.
+  deployment); each of those is run against the patch. The fix-attack agent
+  adds more, first before the patch exists and then as bypass attempts. Only
+  a variant that showed the defect in the unpatched baseline by running the
+  target's code counts. A patch that closes the reported input but not a
+  sibling is a partial fix.
 - **root_cause**: does the patch sit where the violation starts, or at the
   place it happened to surface? A guard bolted on at the crash site, with the
   bad value still produced upstream, is a symptom patch.
@@ -1803,7 +1841,8 @@ from its own environment. It is `executed` when the state rests on what the
 runner recorded itself: its tracer's record of which lines ran. It is
 `model_judged` when it rests on a model's reading. `variants` lists every variant that ran, where
 it came from (`reproduction` or `agent`) and its `outcome` (`held`, `open`,
-`open_by_configuration`, `introduced`, `not_a_variant`, `inconclusive`).
+`open_by_configuration`, `inconclusive`, `unqualified` with its `reason`,
+`over_cap`), its `phase` and its `execution`.
 `partial`, when present, names the paths a fix closed one reproduction but left
 open. `target_tree` is whether the tree changed. `agents` is each fix-step
 agent's tool-round use. Everything an arm read is in
@@ -2034,6 +2073,13 @@ need more; set `fix_tool_rounds` in the data directory's `lyrik.json`
 An agent stopped at its limit is recorded `incomplete` with the count, and each
 arm it feeds carries that note; the arm's state is still what the commands that
 did run show.
+
+The cap on qualified variants per fix record is `fix_variant_cap`, 6 by
+default, in the same file:
+
+```json
+{ "fix_variant_cap": 8 }
+```
 
 
 ## The `pqc` class

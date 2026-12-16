@@ -56,6 +56,11 @@ pub struct OperatorSettings {
     /// calls one of them may make before it is stopped. Absent, 60. A
     /// target's `.lyrik/config.json` does not set this.
     pub fix_tool_rounds: Option<u32>,
+    /// The most qualified variants that count on one fix record; once
+    /// that many have qualified the variant agent is not asked for more.
+    /// Absent or zero, [`super::lyrik_fix_arms::VARIANT_CAP_DEFAULT`]. A
+    /// target's `.lyrik/config.json` does not set this.
+    pub fix_variant_cap: Option<u32>,
     /// How many continuation turns a walk gets after a reply that was
     /// cut off at the output token limit. Absent,
     /// [`WALK_CONTINUATIONS_DEFAULT`]; zero means none. A target's
@@ -143,6 +148,15 @@ impl OperatorSettings {
         match self.fix_tool_rounds {
             Some(n) if n > 0 => n as usize,
             _ => super::lyrik_fix::FIX_TOOL_ROUNDS_DEFAULT,
+        }
+    }
+
+    /// The cap on qualified variants per fix record: the operator's, else
+    /// the default. Zero is read as the default.
+    pub fn fix_variant_cap(&self) -> usize {
+        match self.fix_variant_cap {
+            Some(n) if n > 0 => n as usize,
+            _ => super::lyrik_fix_arms::VARIANT_CAP_DEFAULT,
         }
     }
 }
@@ -1681,6 +1695,18 @@ mod tests {
 
     /// The fix step's round limit is the operator's: `lyrik.json` in
     /// the data directory sets it, and nothing in a target does.
+    #[test]
+    fn the_fix_variant_cap_is_the_operator_s_or_six() {
+        let read = |json: &str| {
+            serde_json::from_str::<OperatorSettings>(json)
+                .unwrap()
+                .fix_variant_cap()
+        };
+        assert_eq!(read("{}"), 6);
+        assert_eq!(read(r#"{"fix_variant_cap": 3}"#), 3);
+        assert_eq!(read(r#"{"fix_variant_cap": 0}"#), 6);
+    }
+
     #[test]
     fn fix_tool_rounds_come_from_the_data_directory_only() {
         let data = tempfile::tempdir().unwrap();

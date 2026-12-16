@@ -2963,8 +2963,9 @@ async fn dispatch_via_agent_runtime(
                 .collect::<Vec<_>>()
                 .join("\n"),
             // The operator's, from the data directory. The target's
-            // own configuration does not set it.
+            // own configuration does not set them.
             super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.fix_tool_rounds(),
+            super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.fix_variant_cap(),
             terminal.clone(),
             audit,
         )
@@ -3723,6 +3724,8 @@ struct FixAgentCtx {
         Option<Arc<super::stdin_approval::OneAtATime<super::stdin_approval::StdinApprovalGate>>>,
     /// Tool rounds each agent gets.
     max_rounds: usize,
+    /// The most qualified variants that count on one fix record.
+    variant_cap: usize,
     /// The plan the operator approved for the finding being worked on.
     plan: Option<Arc<super::stdin_approval::PlanGrant>>,
 }
@@ -3882,74 +3885,106 @@ impl FixRunner {
         }
     }
 
-    /// Run again, in a copy of the baseline whose target files fail as soon
-    /// as they are loaded, each of `specs` that reached its attack in the
-    /// baseline: a harness that runs the target's code cannot run the same
-    /// way there, one that only reads the source can. `files` are poisoned
-    /// with every target file a variant's own script names.
-    async fn run_poisoned(
-        &mut self,
-        target: &Path,
-        layout: &lyrik_fix_arms::Layout,
-        specs: &[lyrik_fix_arms::VariantSpec],
-        files: &[String],
-    ) {
-        let observed = self.observed();
-        let log = lyrik_fix_arms::Log(&observed);
-        let reached: Vec<&lyrik_fix_arms::VariantSpec> = specs
-            .iter()
-            .filter(|s| {
-                matches!(
-                    log.run(&layout.in_copy("baseline", &s.command)),
-                    lyrik_fix_arms::Run::Done { reached: true, .. }
-                )
-            })
-            .collect();
-        if reached.is_empty() {
-            return;
-        }
-        let root = target.join(layout.copy("baseline"));
-        let mut poison: Vec<String> = files.to_vec();
-        for spec in &reached {
-            if let Some(script) = spec.command.split_whitespace().last()
-                && let Ok(text) = std::fs::read_to_string(target.join(script))
-            {
-                poison.extend(lyrik_fix_arms::files_named_by(&text, &root));
+    /// Make sure the baseline copy exists and carries every harness a
+    /// variant names: all the first set needs, before any patch.
+    async fn prepare_baseline(&mut self, layout: &lyrik_fix_arms::Layout, revision: &str) -> bool {
+        let mut steps = vec![layout.extract_baseline(revision)];
+        steps.extend(layout.carry_into("baseline"));
+        for step in steps {
+            if !self.exec(&step).await.is_some_and(|r| r.success) {
+                return false;
             }
         }
-        if lyrik_fix_arms::make_poisoned(&root, &target.join(layout.copy("poisoned")), &poison)
-            .is_err()
-        {
-            return;
-        }
-        for spec in reached {
-            self.run_once(&layout.in_copy("poisoned", &spec.command))
-                .await;
-        }
+        true
     }
 
-    /// Run each of `specs` in the baseline copy and, when it shows the
-    /// defect there, in the patched copy. A command the log already
-    /// holds a run of is not run again.
-    async fn run_variants(
+    /// Qualify `specs` on the baseline, in order, until `cap` of `all`
+    /// count: each runs once in the baseline copy and, if it reached its
+    /// attack there, once in a copy of the baseline whose target files
+    /// fail as soon as they are loaded (`files`, with every target file
+    /// its script names), where a harness that runs the target's code
+    /// cannot run the same way and one that only reads the source can.
+    /// `home` is the layout the specs were written under; `layouts` are
+    /// where a poisoned run may already be.
+    #[allow(clippy::too_many_arguments)]
+    async fn qualify(
         &mut self,
-        layout: &lyrik_fix_arms::Layout,
+        target: &Path,
+        home: &lyrik_fix_arms::Layout,
+        layouts: &[&lyrik_fix_arms::Layout],
+        all: &[lyrik_fix_arms::VariantSpec],
         specs: &[lyrik_fix_arms::VariantSpec],
+        files: &[String],
+        cap: usize,
     ) {
+        let mut poisoned_made = false;
         for spec in specs {
             let observed = self.observed();
             let log = lyrik_fix_arms::Log(&observed);
-            let baseline = layout.in_copy("baseline", &spec.command);
-            let patched = layout.in_copy("patched", &spec.command);
+            if lyrik_fix_arms::counted(&log, layouts, all, cap).len() >= cap {
+                return;
+            }
+            let baseline = home.in_copy("baseline", &spec.command);
             if log.runs(&baseline).is_empty() && self.exec(&baseline).await.is_none() {
                 continue;
             }
             let observed = self.observed();
             let log = lyrik_fix_arms::Log(&observed);
-            let shown = lyrik_fix_arms::poc(&log.run(&baseline)) == lyrik_fix_arms::Poc::Shown;
-            if shown && log.runs(&patched).is_empty() {
-                self.exec(&patched).await;
+            let reached = matches!(
+                log.run(&baseline),
+                lyrik_fix_arms::Run::Done { reached: true, .. }
+            );
+            if !reached
+                || lyrik_fix_arms::execution_in(&log, layouts, &spec.command)
+                    != lyrik_fix_arms::Execution::Unchecked
+            {
+                continue;
             }
+            // One poisoned copy for this call, made when first needed,
+            // with every file the specs' scripts name.
+            if !poisoned_made {
+                let root = target.join(home.copy("baseline"));
+                let mut poison: Vec<String> = files.to_vec();
+                for s in specs {
+                    if let Some(script) = s.command.split_whitespace().last()
+                        && let Ok(text) = std::fs::read_to_string(target.join(script))
+                    {
+                        poison.extend(lyrik_fix_arms::files_named_by(&text, &root));
+                    }
+                }
+                if lyrik_fix_arms::make_poisoned(
+                    &root,
+                    &target.join(home.copy("poisoned")),
+                    &poison,
+                )
+                .is_err()
+                {
+                    return;
+                }
+                poisoned_made = true;
+            }
+            self.exec(&home.in_copy("poisoned", &spec.command)).await;
+        }
+    }
+
+    /// Run in `layout`'s patched copy each of `specs` that counts: it
+    /// qualified on the baseline and is within the cap. A command the
+    /// log already holds a run of is not run again.
+    async fn run_patched(
+        &mut self,
+        layout: &lyrik_fix_arms::Layout,
+        layouts: &[&lyrik_fix_arms::Layout],
+        specs: &[lyrik_fix_arms::VariantSpec],
+        cap: usize,
+    ) {
+        let observed = self.observed();
+        let log = lyrik_fix_arms::Log(&observed);
+        let commands: Vec<String> = lyrik_fix_arms::counted(&log, layouts, specs, cap)
+            .into_iter()
+            .map(|s| layout.in_copy("patched", &s.command))
+            .collect();
+        for command in commands {
+            self.run_once(&command).await;
         }
     }
 }
@@ -3992,6 +4027,7 @@ async fn dispatch_fixes(
     inputs: &lyrik_fix::FixInputs,
     project_sections: String,
     fix_tool_rounds: usize,
+    variant_cap: usize,
     terminal: Option<
         Arc<super::stdin_approval::OneAtATime<super::stdin_approval::StdinApprovalGate>>,
     >,
@@ -4105,6 +4141,7 @@ async fn dispatch_fixes(
         walks_staged_dir,
         terminal,
         max_rounds: fix_tool_rounds,
+        variant_cap,
         plan: None,
     };
     // Each supplied reproduction, run once by the runner in the
@@ -4327,11 +4364,90 @@ async fn dispatch_fixes(
             let mut revised: Option<(String, Vec<lyrik_fix::ShownVariant>)> = None;
             let mut revision_steps = Vec::new();
             let rounds = ctx_t.max_rounds;
+            let cap = ctx_t.variant_cap;
+            let layout = lyrik_fix::layout_for(&c, &run_id_t, &rel_dir);
+            let mut runner = FixRunner::new(&ctx_t).ok();
+            // The first set, before any patch exists: the finding's other
+            // confirmed reproductions, then what the variant agent writes
+            // from the baseline alone. Each qualifies on the baseline or
+            // not, once; the set is then frozen and judges the first patch
+            // and the revision alike.
+            let first_files = lyrik_fix::poison_files(&c, &Default::default());
+            let want = cap.min(lyrik_fix_arms::VARIANT_MIN_CROSS_CUTTING);
+            let specs_now = |r: &FixRunner, rel: &str| {
+                lyrik_fix::fix_variant_specs(&c, &run_id_t, &run_dir_t, rel, &r.observed())
+            };
+            let mut baseline_ready = false;
+            if let Some(r) = runner.as_mut()
+                && r.prepare_baseline(&layout, &revision).await
+            {
+                baseline_ready = true;
+                let carried = lyrik_fix::carried_variants(&c, &run_id_t);
+                r.qualify(
+                    &target_t,
+                    &layout,
+                    &[&layout],
+                    &carried,
+                    &carried,
+                    &first_files,
+                    cap,
+                )
+                .await;
+            }
+            for ask in 0..=lyrik_fix::MORE_VARIANT_ASKS {
+                let have = match runner.as_ref() {
+                    Some(r) => lyrik_fix::qualified_variants(
+                        &r.observed(),
+                        &c,
+                        &run_id_t,
+                        &run_dir_t,
+                        &rel_dir,
+                        cap,
+                    ),
+                    None => Vec::new(),
+                };
+                if (ask > 0 && have.len() >= want) || have.len() >= cap || !baseline_ready {
+                    break;
+                }
+                let mut prompt = lyrik_fix::build_attack_prompt(
+                    &c,
+                    &run_id_t,
+                    &rel_dir,
+                    lyrik_fix::AttackAsk::FirstSet {
+                        want,
+                        room: cap - have.len(),
+                    },
+                    rounds,
+                );
+                if ask > 0 {
+                    prompt += &lyrik_fix::more_variants_note(&have, want);
+                }
+                steps.push((
+                    "fix-attack",
+                    fix_agent_turn(&ctx_t, "fix-attack", prompt).await,
+                ));
+                if let Some(r) = runner.as_mut() {
+                    let all = specs_now(r, &rel_dir);
+                    r.qualify(
+                        &target_t,
+                        &layout,
+                        &[&layout],
+                        &all,
+                        &all,
+                        &first_files,
+                        cap,
+                    )
+                    .await;
+                }
+            }
+            let frozen: Vec<String> = lyrik_fix_arms::freeze(&fix_dir, &layout)
+                .map(|f| f.variants.into_iter().map(|v| v.id).collect())
+                .unwrap_or_default();
             let prompt = lyrik_fix::build_fix_prompt(
                 &c, &run_id_t, &revision, &rel_dir, supplied, rounds, &brief,
             );
             steps.push(("fix", fix_agent_turn(&ctx_t, "fix", prompt).await));
-            // The other two agents have a patch to look at or do not run.
+            // The other agents have a patch to look at or do not run.
             let shape = std::fs::read_to_string(fix_dir.join("fix.patch"))
                 .map(|t| lyrik_fix_arms::parse_patch(&t))
                 .unwrap_or_default();
@@ -4342,81 +4458,55 @@ async fn dispatch_fixes(
                 } else {
                     lyrik_fix_arms::VARIANT_MIN_LOCALIZED
                 };
-                // The runner's own variants: every other confirmed
-                // reproduction of the finding, in both copies. It
-                // makes sure of the copies and the patch itself, so
-                // these run whatever the fix agent got done.
-                let layout = lyrik_fix::layout_for(&c, &run_id_t, &rel_dir);
-                let mut runner = FixRunner::new(&ctx_t).ok();
-                if let Some(runner) = runner.as_mut()
-                    && runner.prepare(&layout, &revision).await
+                let files = lyrik_fix::poison_files(&c, &shape);
+                // The counted variants against the patch, then bypass
+                // attempts aimed at it while the cap has room: one ask,
+                // and more, a bounded number of times, while fewer than
+                // the patch requires count.
+                if let Some(r) = runner.as_mut()
+                    && r.prepare(&layout, &revision).await
                 {
-                    let carried = lyrik_fix::carried_variants(&c, &run_id_t);
-                    runner.run_variants(&layout, &carried).await;
+                    let all = specs_now(r, &rel_dir);
+                    r.run_patched(&layout, &[&layout], &all, cap).await;
                 }
-                let prompt =
-                    lyrik_fix::build_attack_prompt(&c, &run_id_t, &rel_dir, minimum, rounds);
-                steps.push((
-                    "fix-attack",
-                    fix_agent_turn(&ctx_t, "fix-attack", prompt).await,
-                ));
-                // Whatever the variant agent wrote and did not run, the
-                // runner runs: a variant is on record once its script is.
-                if let Some(runner) = runner.as_mut()
-                    && runner.prepare(&layout, &revision).await
-                {
-                    let registered =
-                        lyrik_fix_arms::registered_variants(&fix_dir, &layout, &runner.observed());
-                    runner.run_variants(&layout, &registered).await;
-                }
-                // Fewer variants ran than the patch requires: the variant
-                // agent is asked for more, by other routes, a bounded
-                // number of times. The count is never lowered.
-                for _ in 0..lyrik_fix::MORE_VARIANT_ASKS {
+                for ask in 0..=lyrik_fix::MORE_VARIANT_ASKS {
                     let Some(r) = runner.as_ref() else { break };
-                    let ran = lyrik_fix::variants_run(
+                    let have = lyrik_fix::qualified_variants(
                         &r.observed(),
                         &c,
                         &run_id_t,
                         &run_dir_t,
                         &rel_dir,
-                        &target_t,
-                        &opt_outs_t,
+                        cap,
                     );
-                    if ran.len() >= minimum {
+                    if have.len() >= cap || (ask > 0 && have.len() >= minimum) {
                         break;
                     }
-                    let prompt =
-                        lyrik_fix::build_attack_prompt(&c, &run_id_t, &rel_dir, minimum, rounds)
-                            + &lyrik_fix::more_variants_note(&ran, minimum);
+                    let mut prompt = lyrik_fix::build_attack_prompt(
+                        &c,
+                        &run_id_t,
+                        &rel_dir,
+                        lyrik_fix::AttackAsk::Bypass {
+                            room: cap - have.len(),
+                            frozen: &frozen,
+                        },
+                        rounds,
+                    );
+                    if ask > 0 {
+                        prompt += &lyrik_fix::more_variants_note(&have, minimum);
+                    }
                     steps.push((
                         "fix-attack",
                         fix_agent_turn(&ctx_t, "fix-attack", prompt).await,
                     ));
-                    if let Some(runner) = runner.as_mut()
-                        && runner.prepare(&layout, &revision).await
+                    if let Some(r) = runner.as_mut()
+                        && r.prepare(&layout, &revision).await
                     {
-                        let registered = lyrik_fix_arms::registered_variants(
-                            &fix_dir,
-                            &layout,
-                            &runner.observed(),
-                        );
-                        runner.run_variants(&layout, &registered).await;
+                        let all = specs_now(r, &rel_dir);
+                        r.qualify(&target_t, &layout, &[&layout], &all, &all, &files, cap)
+                            .await;
+                        r.run_patched(&layout, &[&layout], &all, cap).await;
                     }
-                }
-                // Each variant, run again with the target's files poisoned:
-                // only one whose harness runs the target's code counts.
-                let poison_files = lyrik_fix::poison_files(&c, &shape);
-                if let Some(runner) = runner.as_mut() {
-                    let mut specs = lyrik_fix::carried_variants(&c, &run_id_t);
-                    specs.extend(lyrik_fix_arms::registered_variants(
-                        &fix_dir,
-                        &layout,
-                        &runner.observed(),
-                    ));
-                    runner
-                        .run_poisoned(&target_t, &layout, &specs, &poison_files)
-                        .await;
                 }
                 // A `pqc` finding's compat checks, which the variant
                 // agent wrote and the runner runs: the writer in the
@@ -4444,10 +4534,10 @@ async fn dispatch_fixes(
                     fix_agent_turn(&ctx_t, "fix-recheck", prompt).await,
                 ));
                 // One revision round, driven by the variant arm: when a
-                // variant still shows the defect with the patch in, the
-                // fix agent is shown it and writes one revised patch,
-                // which the same variants and every arm judge again. A
-                // supplied patch is not revised.
+                // counted variant still shows the defect with the patch
+                // in, the fix agent is shown it and writes one revised
+                // patch, which the same variants and every arm judge
+                // again. A supplied patch is not revised.
                 let shown = match runner.as_ref() {
                     Some(r) if !supplied => lyrik_fix::shown_variants(
                         &r.observed(),
@@ -4457,6 +4547,7 @@ async fn dispatch_fixes(
                         &rel_dir,
                         &target_t,
                         &opt_outs_t,
+                        cap,
                     ),
                     _ => Vec::new(),
                 };
@@ -4491,80 +4582,72 @@ async fn dispatch_fixes(
                         origin_missed,
                     );
                     revision_steps.push(("fix", fix_agent_turn(&ctx_t, "fix", prompt).await));
-                    if let Some(runner) = runner.as_mut()
-                        && runner.prepare(&layout2, &revision).await
+                    // The same counted variants, from where they were
+                    // written and qualified, against the revised patch.
+                    if let Some(r) = runner.as_mut()
+                        && r.prepare(&layout2, &revision).await
                     {
-                        let mut specs = lyrik_fix::carried_variants(&c, &run_id_t);
-                        specs.extend(lyrik_fix_arms::registered_variants(
-                            &run_dir_t.join(&rel2),
-                            &layout2,
-                            &runner.observed(),
-                        ));
-                        runner.run_variants(&layout2, &specs).await;
+                        let all = specs_now(r, &rel2);
+                        r.run_patched(&layout2, &[&layout2, &layout], &all, cap)
+                            .await;
                     }
                     // The revised patch's own minimum: a revision that
                     // became cross-cutting needs more variants, asked for
-                    // as in the first round.
-                    let minimum2 =
-                        match std::fs::read_to_string(run_dir_t.join(&rel2).join("fix.patch"))
-                            .map(|t| lyrik_fix_arms::parse_patch(&t).locality())
-                        {
-                            Ok(lyrik_fix_arms::Locality::CrossCutting) => {
-                                lyrik_fix_arms::VARIANT_MIN_CROSS_CUTTING
-                            }
-                            _ => lyrik_fix_arms::VARIANT_MIN_LOCALIZED,
-                        };
+                    // as bypass attempts while the cap has room.
+                    let shape2 = std::fs::read_to_string(run_dir_t.join(&rel2).join("fix.patch"))
+                        .map(|t| lyrik_fix_arms::parse_patch(&t))
+                        .unwrap_or_default();
+                    let minimum2 = match shape2.locality() {
+                        lyrik_fix_arms::Locality::CrossCutting => {
+                            lyrik_fix_arms::VARIANT_MIN_CROSS_CUTTING
+                        }
+                        _ => lyrik_fix_arms::VARIANT_MIN_LOCALIZED,
+                    };
+                    let files2 = lyrik_fix::poison_files(&c, &shape2);
                     for _ in 0..lyrik_fix::MORE_VARIANT_ASKS {
                         let Some(r) = runner.as_ref() else { break };
-                        let ran = lyrik_fix::variants_run(
+                        let have = lyrik_fix::qualified_variants(
                             &r.observed(),
                             &c,
                             &run_id_t,
                             &run_dir_t,
                             &rel2,
-                            &target_t,
-                            &opt_outs_t,
+                            cap,
                         );
-                        if ran.len() >= minimum2 {
+                        if have.len() >= minimum2 || have.len() >= cap {
                             break;
                         }
-                        let prompt =
-                            lyrik_fix::build_attack_prompt(&c, &run_id_t, &rel2, minimum2, rounds)
-                                + &lyrik_fix::more_variants_note(&ran, minimum2);
+                        let prompt = lyrik_fix::build_attack_prompt(
+                            &c,
+                            &run_id_t,
+                            &rel2,
+                            lyrik_fix::AttackAsk::Bypass {
+                                room: cap - have.len(),
+                                frozen: &frozen,
+                            },
+                            rounds,
+                        ) + &lyrik_fix::more_variants_note(&have, minimum2);
                         revision_steps.push((
                             "fix-attack",
                             fix_agent_turn(&ctx_t, "fix-attack", prompt).await,
                         ));
-                        if let Some(runner) = runner.as_mut()
-                            && runner.prepare(&layout2, &revision).await
+                        if let Some(r) = runner.as_mut()
+                            && r.prepare(&layout2, &revision).await
                         {
-                            let registered = lyrik_fix_arms::registered_variants(
-                                &run_dir_t.join(&rel2),
-                                &layout2,
-                                &runner.observed(),
-                            );
-                            runner.run_variants(&layout2, &registered).await;
-                        }
-                    }
-                    if let Some(runner) = runner.as_mut() {
-                        let shape2 =
-                            std::fs::read_to_string(run_dir_t.join(&rel2).join("fix.patch"))
-                                .map(|t| lyrik_fix_arms::parse_patch(&t))
-                                .unwrap_or_default();
-                        let mut specs = lyrik_fix::carried_variants(&c, &run_id_t);
-                        specs.extend(lyrik_fix_arms::registered_variants(
-                            &run_dir_t.join(&rel2),
-                            &layout2,
-                            &runner.observed(),
-                        ));
-                        runner
-                            .run_poisoned(
+                            let all = specs_now(r, &rel2);
+                            r.qualify(
                                 &target_t,
                                 &layout2,
-                                &specs,
-                                &lyrik_fix::poison_files(&c, &shape2),
+                                &[&layout2, &layout],
+                                &all,
+                                &all,
+                                &files2,
+                                cap,
                             )
                             .await;
+                            r.run_patched(&layout2, &[&layout2, &layout], &all, cap)
+                                .await;
+                        }
                     }
                     let prompt = lyrik_fix::build_recheck_prompt(
                         &c,
@@ -4754,6 +4837,7 @@ async fn dispatch_fixes(
             inputs,
             changes: &changes,
             origin_ran,
+            variant_cap,
         });
         // The revision, when there was one, is judged with every arm in
         // its own fix directory and carries the first patch's record.
@@ -4785,6 +4869,7 @@ async fn dispatch_fixes(
                     inputs,
                     changes: &changes,
                     origin_ran,
+                    variant_cap,
                 });
                 lyrik_fix::with_revision(second, &out, shown)
             }
@@ -4945,6 +5030,7 @@ async fn dispatch_fixes(
                 .map(|i| outcomes[*i].variant_minimum)
                 .max()
                 .unwrap_or(lyrik_fix_arms::VARIANT_MIN_CROSS_CUTTING),
+            variant_cap,
         });
         audit.emit(
             "lyrik.fix.combined",
