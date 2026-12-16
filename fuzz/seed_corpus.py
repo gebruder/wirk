@@ -218,6 +218,13 @@ def proxy_bodies() -> int:
             {"role": "tool", "tool_call_id": "d", "content": [{"type": "text", "text": "y"}]},
         ]}, {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
             {"id": "d", "function": {"name": "c", "arguments": ""}}]}}]}),
+        # A tool call index in the quadrillions: one call, not room for
+        # that many (the case the fuzzer found).
+        "openai-stream-huge-index": case(0, openai_request, sse([
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 33333333333333330, "id": "c3",
+                 "function": {"name": "cat", "arguments": "{}"}}]}}]},
+        ]) + b"data: [DONE]\n\n"),
         "not-json": case(0, b"{\"model\":", b"data: {\"choices\":[{\"delta\":"),
         "empty": case(1, b"", b""),
         "wrong-types": case(1, {"model": 1, "system": 7, "messages": [
