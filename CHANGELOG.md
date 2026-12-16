@@ -45,6 +45,10 @@ tagged.
 
 ### Fixed
 
+- `sessions export` of a proxied OpenAI stream takes each tool call index the
+  provider sends as one call, in the order it first appears, rather than
+  making room for that many calls: a stream with a very large index no longer
+  runs the export out of memory.
 - A Lyrik fix's revert check compares only the files the patched copy was made
   from: a path `export-ignore` keeps out of the revision's archive, such as
   openssl's `fuzz/corpora`, no longer fails the reproduction arm

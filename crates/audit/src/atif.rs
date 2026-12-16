@@ -715,6 +715,10 @@ fn response_turn(shape: ProxyShape, body: &[u8]) -> Option<Turn> {
     };
     // Anthropic numbers content blocks, text and tool calls together.
     let mut block_call: HashMap<u64, usize> = HashMap::new();
+    // The index an OpenAI stream gives a tool call is the provider's word:
+    // each distinct index is a call, kept in the order it first appears,
+    // so a large index makes one call and not that many.
+    let mut openai_call: HashMap<u64, usize> = HashMap::new();
     for event in &events {
         match shape {
             ProxyShape::OpenaiChat => {
@@ -728,7 +732,16 @@ fn response_turn(shape: ProxyShape, body: &[u8]) -> Option<Turn> {
                     }
                 }
                 for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                    let index = slot(&mut calls, call["index"].as_u64().unwrap_or(0) as usize);
+                    let said_index = call["index"].as_u64().unwrap_or(0);
+                    let index = match openai_call.get(&said_index) {
+                        Some(i) => *i,
+                        None => {
+                            let next = calls.len();
+                            let i = slot(&mut calls, next);
+                            openai_call.insert(said_index, i);
+                            i
+                        }
+                    };
                     if let Some(id) = call["id"].as_str() {
                         calls[index].0 = id.to_string();
                     }
@@ -1535,6 +1548,30 @@ mod tests {
         name: "wirken",
         version: "0.0.0-test",
     };
+
+    /// A streamed OpenAI tool call is numbered by where it first appears:
+    /// the index the provider sends picks out the call, and an index in
+    /// the quadrillions makes one call, not room for that many. The
+    /// fuzzer's `proxy_bodies` case held one such index.
+    #[test]
+    fn a_streamed_tool_call_index_is_the_providers_word_not_a_size() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":33333333333333330,",
+            "\"id\":\"c2\",\"function\":{\"name\":\"cat\",\"arguments\":\"{\\\"f\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",",
+            "\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":33333333333333330,",
+            "\"function\":{\"arguments\":\"1}\"}}]}}]}\n\n",
+        );
+        let Some(Turn::Assistant { calls, .. }) =
+            response_turn(ProxyShape::OpenaiChat, body.as_bytes())
+        else {
+            panic!("an assistant turn");
+        };
+        let ids: Vec<&str> = calls.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, ["c2", "c1"]);
+        assert_eq!(calls[0].2, serde_json::json!({"f": 1}));
+    }
 
     /// Rows for one session from their serialized form, numbered from
     /// one.
