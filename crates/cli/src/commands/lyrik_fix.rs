@@ -297,6 +297,10 @@ pub struct FixOutcome {
     pub label: Option<String>,
     /// How many arms ended in each state.
     pub arm_tally: ArmTally,
+    /// Each arm that did not run, and why: a `candidate_fix` passed
+    /// every arm that ran, and these are the ones that did not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<NotRunArm>,
     /// `supplied` for a patch read from the run's inputs, `generated`
     /// for one the fix agent wrote.
     pub patch_source: PatchSource,
@@ -380,6 +384,8 @@ pub struct FirstRound {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub arm_tally: ArmTally,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<NotRunArm>,
     pub arms: Vec<ArmResult>,
     pub reasons: Vec<String>,
     pub labels: Vec<&'static str>,
@@ -499,6 +505,7 @@ pub fn with_revision(
             verdict: first.verdict,
             label: first.label.clone(),
             arm_tally: first.arm_tally,
+            not_run: first.not_run.clone(),
             arms: first.arms.clone(),
             reasons: first.reasons.clone(),
             labels: first.labels.clone(),
@@ -606,6 +613,9 @@ pub struct CombinedOutcome {
     /// On a `candidate_fix` only, with the arm tally.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Each arm that did not run, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<NotRunArm>,
     pub arm_tally: ArmTally,
     pub reasons: Vec<String>,
     /// Whether every member patch applied to the one copy, in order.
@@ -994,7 +1004,9 @@ pub fn judge_combined(input: &CombinedInput) -> CombinedOutcome {
         shared: input.shared.to_string(),
         dir: input.rel_dir.to_string(),
         verdict,
-        label: (verdict == Verdict::CandidateFix).then(|| candidate_label(&arm_tally)),
+        label: (verdict == Verdict::CandidateFix)
+            .then(|| candidate_label(&arm_tally, &not_run_arms(&arms_list))),
+        not_run: not_run_arms(&arms_list),
         arm_tally,
         reasons,
         patches_apply_together: applied,
@@ -1056,15 +1068,50 @@ impl ArmTally {
     }
 }
 
-/// The candidate label. There is no form of it without the tally.
-pub fn candidate_label(tally: &ArmTally) -> String {
-    format!(
+/// The candidate label. There is no form of it without the tally, and
+/// none that leaves out an arm that did not run: each is named, with
+/// why.
+pub fn candidate_label(tally: &ArmTally, not_run: &[NotRunArm]) -> String {
+    let mut label = format!(
         "{CANDIDATE_LABEL}: {} of {} arms passed, {} inconclusive, {} not_run",
         tally.pass,
         tally.total(),
         tally.inconclusive,
         tally.not_run
-    )
+    );
+    if !not_run.is_empty() {
+        let named: Vec<String> = not_run
+            .iter()
+            .map(|a| {
+                if a.reasons.is_empty() {
+                    a.arm.to_string()
+                } else {
+                    format!("{} ({})", a.arm, a.reasons.join("; "))
+                }
+            })
+            .collect();
+        label.push_str(&format!("; not run: {}", named.join(", ")));
+    }
+    label
+}
+
+/// An arm that did not run, and why: on every record that has one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NotRunArm {
+    pub arm: &'static str,
+    pub reasons: Vec<String>,
+}
+
+/// The arms of `arms_list` that did not run.
+pub fn not_run_arms(arms_list: &[ArmResult]) -> Vec<NotRunArm> {
+    arms_list
+        .iter()
+        .filter(|a| a.state == ArmState::NotRun)
+        .map(|a| NotRunArm {
+            arm: a.arm,
+            reasons: a.reasons.clone(),
+        })
+        .collect()
 }
 
 /// The digests of the run inputs a fix record rested on.
@@ -1790,7 +1837,9 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
         stable_id: input.confirmed.stable_id.clone(),
         dir: input.rel_dir.to_string(),
         verdict,
-        label: (verdict == Verdict::CandidateFix).then(|| candidate_label(&arm_tally)),
+        label: (verdict == Verdict::CandidateFix)
+            .then(|| candidate_label(&arm_tally, &not_run_arms(&arms_list))),
+        not_run: not_run_arms(&arms_list),
         arm_tally,
         patch_source: if supplied.is_some() {
             PatchSource::Supplied
@@ -2923,11 +2972,23 @@ mod tests {
     fn a_fix_no_arm_failed_is_a_candidate_fix_with_every_arm_listed() {
         let out = Case::new(ORIGIN_PATCH).with_variants(false).judge();
         assert_eq!(out.verdict, Verdict::CandidateFix, "{:?}", out.reasons);
-        // The label never stands without the tally.
-        assert_eq!(
-            out.label.as_deref(),
-            Some("candidate fix: 3 of 5 arms passed, 0 inconclusive, 2 not_run")
+        // The label never stands without the tally, nor without the arms
+        // that did not run, each with why.
+        let label = out.label.as_deref().unwrap();
+        assert!(
+            label.starts_with(
+                "candidate fix: 3 of 5 arms passed, 0 inconclusive, 2 not_run; not run: "
+            ),
+            "{label}"
         );
+        assert!(label.contains("relocation ("), "{label}");
+        assert!(
+            label.contains("functionality (no test suite ran"),
+            "{label}"
+        );
+        let not_run: Vec<&str> = out.not_run.iter().map(|a| a.arm).collect();
+        assert_eq!(not_run, ["relocation", "functionality"]);
+        assert!(out.not_run[1].reasons[0].starts_with("no test suite ran"));
         assert_eq!(
             out.arm_tally,
             ArmTally {

@@ -1440,9 +1440,14 @@ reason `candidate_fix` is never shown without the arm tally. `label` reads
 `candidate fix: 3 of 5 arms passed, 2 inconclusive, 0 not_run` (the label of
 `unbounded_length::b.sh:3` in the `toy-slotcopy` run quoted under
 [Reading a fix record](#reading-a-fix-record)), and
-`arm_tally` holds the counts. A fix whose `functionality` arm is
-`inconclusive` or `not_run` carries the label `functionality_unverified`
-and is counted as such in the summary.
+`arm_tally` holds the counts. An arm that did not run is named, with why,
+both in `not_run` on the record (`{"arm", "reasons"}`) and at the end of the
+label: `candidate fix: 3 of 5 arms passed, 0 inconclusive, 2 not_run; not
+run: relocation (...), functionality (no test suite ran: the run's config
+names no test command and the re-walk named none)`. A `candidate_fix` passed
+every arm that ran, and these are the arms that did not. A fix whose
+`functionality` arm is `inconclusive` or `not_run` carries the label
+`functionality_unverified` and is counted as such in the summary.
 
 **Target tree.** `target_tree` on the record is `unchanged`, `changed` or
 `unknown` with the reason. It compares a digest of every tracked file as it

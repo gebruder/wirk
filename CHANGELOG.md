@@ -21,6 +21,9 @@ tagged.
   shown the variant, its route and what it printed, and writes one revised
   patch, which every arm judges again; the record keeps the first round's
   ([lyrik.md](docs/lyrik.md#defender-fix-step)).
+- A Lyrik fix record names each arm that did not run, with why, in `not_run`
+  and in its label; with no test suite the functionality arm says that none
+  ran ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 
 ### Fixed
 

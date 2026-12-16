@@ -2187,7 +2187,11 @@ pub fn functionality_arm(
     // (a) The suite, then coverage of the patched files.
     let mut suite_ok = false;
     match &suite {
-        None => reasons.push("no test suite command".into()),
+        None => reasons.push(
+            "no test suite ran: the run's config names no test command and the re-walk \
+             named none"
+                .into(),
+        ),
         Some(cmd) if names_a_copy(cmd) => {
             reasons.push("the test suite command names a copy".into())
         }
