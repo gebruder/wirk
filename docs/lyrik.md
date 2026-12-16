@@ -1527,7 +1527,22 @@ edits. The fix record carries the label `patch_text_rejected` or
 `rejections.jsonl` as `{"kind": "fix", "stable_id", "arm", "basis",
 "reason", "patch", "patch_source"}`, and each rejecting patch-text
 observation as the same row with `arm` `null`, `basis` `patch_text` and its
-`label`. A rejected fix is not retried.
+`label`.
+
+**One revision round.** When a variant still shows the defect in the patched
+copy (`open`, or `introduced` by the patch), and the patch is the fix agent's
+own, the fix agent runs once more. It is shown each variant that got through:
+its id, the route its author named, its command, where its script and inputs
+are, and the tail of what it printed with the first patch in. It writes one
+revised patch, whole, against the scanned revision, in a fix directory of its
+own beside the first, `staging/fix/<slug>-revision/`, with its own patched
+copy and the first round's variants and `attack.json`. The runner runs those
+variants against it, the `fix-recheck` agent runs again, and every arm judges
+the revision. The fix record is the revision's, with the first patch's record
+under `revision.first` (its verdict, arms, reasons, labels and patch) and the
+variants it was shown under `revision.shown`. There is no further round, and a
+supplied patch is not revised. The run's audit chain carries
+`lyrik.fix.revised`.
 
 **What is left for a maintainer.** Under `staging/fix/<slug>/`: `fix.patch`,
 `apply.sh` to run from the project root, `variants/` and `attack.json`,

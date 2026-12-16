@@ -17,6 +17,10 @@ tagged.
   patches at the origin or says why the origin cannot change, citing the code;
   the root-cause arm still judges the result
   ([lyrik.md](docs/lyrik.md#defender-fix-step)).
+- When a variant still shows the defect with a Lyrik fix in, the fix agent is
+  shown the variant, its route and what it printed, and writes one revised
+  patch, which every arm judges again; the record keeps the first round's
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 
 ### Fixed
 

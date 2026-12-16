@@ -4247,6 +4247,8 @@ async fn dispatch_fixes(
         let ctx_t = ctx.clone();
         let run_id_t = run_id.clone();
         let functionality_t = inputs.functionality.clone();
+        let opt_outs_t = inputs.opt_outs.clone();
+        let (run_dir_t, target_t) = (run_dir.to_path_buf(), target.to_path_buf());
         let h = tokio::spawn(async move {
             let _permit = sem_handle.acquire_owned().await.expect("semaphore closed");
             let mut ctx_t = ctx_t;
@@ -4276,6 +4278,8 @@ async fn dispatch_fixes(
                 };
             }
             let mut steps = Vec::with_capacity(lyrik_fix::FIX_SKILLS.len());
+            let mut revised: Option<(String, Vec<lyrik_fix::ShownVariant>)> = None;
+            let mut revision_steps = Vec::new();
             let rounds = ctx_t.max_rounds;
             let prompt = lyrik_fix::build_fix_prompt(
                 &c, &run_id_t, &revision, &rel_dir, supplied, rounds, &brief,
@@ -4344,6 +4348,59 @@ async fn dispatch_fixes(
                     "fix-recheck",
                     fix_agent_turn(&ctx_t, "fix-recheck", prompt).await,
                 ));
+                // One revision round, driven by the variant arm: when a
+                // variant still shows the defect with the patch in, the
+                // fix agent is shown it and writes one revised patch,
+                // which the same variants and every arm judge again. A
+                // supplied patch is not revised.
+                let shown = match runner.as_ref() {
+                    Some(r) if !supplied => lyrik_fix::shown_variants(
+                        &r.observed(),
+                        &c,
+                        &run_id_t,
+                        &run_dir_t,
+                        &rel_dir,
+                        &target_t,
+                        &opt_outs_t,
+                    ),
+                    _ => Vec::new(),
+                };
+                if !shown.is_empty()
+                    && let Ok(rel2) = lyrik_fix::prepare_revision(&run_dir_t, &rel_dir)
+                {
+                    let layout2 = lyrik_fix::layout_for(&c, &run_id_t, &rel2);
+                    if c.host_copies {
+                        let _ = lyrik_fix::make_host_copies(&target_t, &layout2, &revision);
+                    }
+                    let prompt = lyrik_fix::build_revision_prompt(
+                        &c, &run_id_t, &revision, &rel_dir, &rel2, rounds, &brief, &shown,
+                    );
+                    revision_steps.push(("fix", fix_agent_turn(&ctx_t, "fix", prompt).await));
+                    if let Some(runner) = runner.as_mut()
+                        && runner.prepare(&layout2, &revision).await
+                    {
+                        let mut specs = lyrik_fix::carried_variants(&c, &run_id_t);
+                        specs.extend(lyrik_fix_arms::registered_variants(
+                            &run_dir_t.join(&rel2),
+                            &layout2,
+                            &runner.observed(),
+                        ));
+                        runner.run_variants(&layout2, &specs).await;
+                    }
+                    let prompt = lyrik_fix::build_recheck_prompt(
+                        &c,
+                        &run_id_t,
+                        &rel2,
+                        &functionality_t,
+                        cross,
+                        rounds,
+                    );
+                    revision_steps.push((
+                        "fix-recheck",
+                        fix_agent_turn(&ctx_t, "fix-recheck", prompt).await,
+                    ));
+                    revised = Some((rel2, shown));
+                }
             }
             // The grant ends with the finding: it was only ever in memory.
             let plan_used = ctx_t.plan.as_ref().map(|p| p.used()).unwrap_or_default();
@@ -4356,23 +4413,35 @@ async fn dispatch_fixes(
                 plan_decision,
                 plan_used,
                 origin_traced,
+                revised,
+                revision_steps,
             )
         });
         handles.push(h);
     }
     let mut finished = Vec::new();
     for h in handles {
-        let (c, rel_dir, revision, steps, plan_commands, plan_decision, plan_used, origin_traced) =
-            match h.await {
-                Ok(r) => r,
-                Err(e) => {
-                    audit.emit(
+        let (
+            c,
+            rel_dir,
+            revision,
+            steps,
+            plan_commands,
+            plan_decision,
+            plan_used,
+            origin_traced,
+            revised,
+            revision_steps,
+        ) = match h.await {
+            Ok(r) => r,
+            Err(e) => {
+                audit.emit(
                     "lyrik.fix.completed",
                     serde_json::json!({ "status": "transient_failure", "reason": format!("join: {e}") }),
                 )?;
-                    continue;
-                }
-            };
+                continue;
+            }
+        };
         // The plan, the operator's answer, and what ran under the grant.
         // Each such command also has its own `permission_approved` row
         // on the session log, approved by `lyrik-fix-plan`.
@@ -4386,48 +4455,60 @@ async fn dispatch_fixes(
                 "ran_under_grant": plan_used,
             }),
         )?;
-        let mut agents = Vec::with_capacity(steps.len());
-        for (step, turn) in steps {
-            // Stopped at the round limit is `incomplete`, with the
-            // count: not a transient failure. A turn that ended on its
-            // own is `turn_ended`: that it ended, and nothing about
-            // what the agent got done.
-            let status = if turn.exhausted {
-                "incomplete"
-            } else if turn.error.is_some() {
-                "transient_failure"
-            } else {
-                "turn_ended"
+        let mut record_agents =
+            |steps: Vec<(&str, FixTurn)>, dir: &str| -> Result<Vec<lyrik_fix::AgentRounds>> {
+                let mut agents = Vec::with_capacity(steps.len());
+                for (step, turn) in steps {
+                    // Stopped at the round limit is `incomplete`, with the
+                    // count: not a transient failure. A turn that ended on
+                    // its own is `turn_ended`: that it ended, and nothing
+                    // about what the agent got done.
+                    let status = if turn.exhausted {
+                        "incomplete"
+                    } else if turn.error.is_some() {
+                        "transient_failure"
+                    } else {
+                        "turn_ended"
+                    };
+                    let reason = if turn.exhausted {
+                        Some(format!(
+                            "stopped at the limit of {} tool rounds before finishing",
+                            turn.limit
+                        ))
+                    } else {
+                        turn.error.clone()
+                    };
+                    audit.emit(
+                        "lyrik.fix.completed",
+                        serde_json::json!({
+                            "stable_id": c.stable_id,
+                            "dir": dir,
+                            "step": step,
+                            "status": status,
+                            "reason": reason,
+                            "skipped": turn.denials,
+                            "rounds": turn.rounds,
+                            "round_limit": turn.limit,
+                        }),
+                    )?;
+                    agents.push(lyrik_fix::AgentRounds {
+                        step: step.to_string(),
+                        rounds: turn.rounds,
+                        round_limit: turn.limit,
+                        incomplete: turn.exhausted,
+                    });
+                }
+                Ok(agents)
             };
-            let reason = if turn.exhausted {
-                Some(format!(
-                    "stopped at the limit of {} tool rounds before finishing",
-                    turn.limit
-                ))
-            } else {
-                turn.error.clone()
-            };
-            audit.emit(
-                "lyrik.fix.completed",
-                serde_json::json!({
-                    "stable_id": c.stable_id,
-                    "dir": rel_dir,
-                    "step": step,
-                    "status": status,
-                    "reason": reason,
-                    "skipped": turn.denials,
-                    "rounds": turn.rounds,
-                    "round_limit": turn.limit,
-                }),
-            )?;
-            agents.push(lyrik_fix::AgentRounds {
-                step: step.to_string(),
-                rounds: turn.rounds,
-                round_limit: turn.limit,
-                incomplete: turn.exhausted,
-            });
-        }
-        finished.push((c, rel_dir, revision, agents, origin_traced));
+        let agents = record_agents(steps, &rel_dir)?;
+        let revised = match revised {
+            Some((rel2, shown)) => {
+                let agents2 = record_agents(revision_steps, &rel2)?;
+                Some((rel2, shown, agents2))
+            }
+            None => None,
+        };
+        finished.push((c, rel_dir, revision, agents, origin_traced, revised));
     }
     // A fix may not touch the target tree. The tracked files as they
     // are now against the fingerprint taken at run start: the same
@@ -4477,7 +4558,7 @@ async fn dispatch_fixes(
     let mut outcomes = Vec::with_capacity(finished.len());
     let mut judged: Vec<(lyrik_fix::Confirmed, String, String)> =
         Vec::with_capacity(finished.len());
-    for (c, rel_dir, revision, agents, origin_ran) in finished {
+    for (c, rel_dir, revision, agents, origin_ran, revised) in finished {
         let layout = lyrik_fix_arms::Layout::new(&run_id, &rel_dir);
         lyrik_fix::save_observed(&run_dir.join(&rel_dir), &layout, &observed)?;
         let out = lyrik_fix::judge(&lyrik_fix::JudgeInput {
@@ -4495,6 +4576,41 @@ async fn dispatch_fixes(
             changes: &changes,
             origin_ran,
         });
+        // The revision, when there was one, is judged with every arm in
+        // its own fix directory and carries the first patch's record.
+        let out = match revised {
+            Some((rel2, shown, agents2)) => {
+                let layout2 = lyrik_fix_arms::Layout::new(&run_id, &rel2);
+                lyrik_fix::save_observed(&run_dir.join(&rel2), &layout2, &observed)?;
+                audit.emit(
+                    "lyrik.fix.revised",
+                    serde_json::json!({
+                        "stable_id": out.stable_id,
+                        "first_dir": out.dir,
+                        "first_verdict": out.verdict,
+                        "dir": rel2,
+                        "shown": shown.iter().map(|v| v.id.clone()).collect::<Vec<_>>(),
+                    }),
+                )?;
+                let second = lyrik_fix::judge(&lyrik_fix::JudgeInput {
+                    run_dir,
+                    rel_dir: &rel2,
+                    run_id: &run_id,
+                    confirmed: &c,
+                    revision: &revision,
+                    observed: &observed,
+                    target: &target,
+                    tree: &tree,
+                    agents: &agents2,
+                    fix_model: &llm_config.model,
+                    inputs,
+                    changes: &changes,
+                    origin_ran,
+                });
+                lyrik_fix::with_revision(second, &out, shown)
+            }
+            None => out,
+        };
         audit.emit(
             "lyrik.fix.verdict",
             serde_json::json!({
@@ -4514,10 +4630,14 @@ async fn dispatch_fixes(
                 "agents": out.agents,
                 "class_open_sites": out.class_open_sites.count,
                 "untested_paths": out.untested_paths.len(),
+                "revised": out.revision.is_some(),
             }),
         )?;
+        // A combined fix takes the patch the record stands on: the
+        // revision's, when there was one.
+        let final_dir = out.dir.clone();
         outcomes.push(out);
-        judged.push((c, rel_dir, revision));
+        judged.push((c, final_dir, revision));
     }
     // Findings that share an origin or an invariant and whose own
     // patches were each rejected as partial: the patches together, in

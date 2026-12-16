@@ -32,8 +32,10 @@
 //! passed, is a `candidate_fix`: never "fixed", never "verified". Each record lists
 //! every arm, its state and whether it rests on executed commands or a
 //! model's reading. A failed arm rejects the fix, and the rejection is
-//! written to `rejections.jsonl` with the arm and the reason. A
-//! rejected fix is not retried.
+//! written to `rejections.jsonl` with the arm and the reason. A fix a
+//! variant got through is revised once: the fix agent is shown the
+//! variant and writes one revised patch, which every arm judges again.
+//! There is no further round.
 //!
 //! Nothing is written into the target tree. Every command goes through
 //! the same `exec` gate as a walk's: the operator is asked before each
@@ -355,6 +357,156 @@ pub struct FixOutcome {
     /// statement that it is a stopgap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pqc: Option<PqcFix>,
+    /// Set when this record is a revision's: the first patch's record,
+    /// and the variants that still showed the defect with it in, as the
+    /// fix agent was shown them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+}
+
+/// The one revision round: what the first patch's arms showed, and the
+/// variants that got through it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Revision {
+    pub first: FirstRound,
+    pub shown: Vec<ShownVariant>,
+}
+
+/// The first patch's record, before the revision.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FirstRound {
+    pub dir: String,
+    pub verdict: Verdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub arm_tally: ArmTally,
+    pub arms: Vec<ArmResult>,
+    pub reasons: Vec<String>,
+    pub labels: Vec<&'static str>,
+    pub patch: PatchInfo,
+}
+
+/// A variant that showed the defect in the patched copy, as the fix
+/// agent is shown it for the revision.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ShownVariant {
+    pub id: String,
+    /// The route it takes, in its author's words.
+    pub path: String,
+    /// The command, from the project root.
+    pub command: String,
+    /// `open` (shown in both copies) or `introduced` (shown in the
+    /// patched copy only).
+    pub outcome: &'static str,
+    /// The tail of what it printed in the patched copy.
+    pub patched_output: String,
+}
+
+/// The fix directory of a finding's revision, beside its own: a sibling,
+/// so its patched copy sits as deep as the shared baseline.
+pub fn revision_dir(rel_dir: &str) -> String {
+    format!("{rel_dir}-revision")
+}
+
+/// The most of a variant's patched-copy output the fix agent is shown.
+const SHOWN_OUTPUT_BYTES: usize = 2_000;
+
+/// The variants on record for a finding's fix directory that showed the
+/// defect in the patched copy: open, or introduced by the patch. A
+/// variant open only by an operator's declared opt-out is not one.
+#[allow(clippy::too_many_arguments)]
+pub fn shown_variants(
+    observed: &[Observed],
+    confirmed: &Confirmed,
+    run_id: &str,
+    run_dir: &Path,
+    rel_dir: &str,
+    target: &Path,
+    opt_outs: &[String],
+) -> Vec<ShownVariant> {
+    let layout = layout_for(confirmed, run_id, rel_dir);
+    let log = arms::Log(observed);
+    let mut specs = carried_variants(confirmed, run_id);
+    specs.extend(arms::registered_variants(
+        &run_dir.join(rel_dir),
+        &layout,
+        observed,
+    ));
+    let (_, _, results) = arms::variant_arm(
+        &log,
+        &layout,
+        &specs,
+        Ok(None),
+        confirmed.reproduction.command.trim(),
+        0,
+        &|spec| opt_out_set(spec, opt_outs, target, run_dir, rel_dir),
+    );
+    results
+        .into_iter()
+        .filter(|v| matches!(v.outcome, "open" | "introduced"))
+        .map(|v| {
+            let output = match log.run(&layout.in_copy("patched", &v.command)) {
+                arms::Run::Done { output, .. } => output,
+                _ => String::new(),
+            };
+            let mut start = output.len().saturating_sub(SHOWN_OUTPUT_BYTES);
+            while !output.is_char_boundary(start) {
+                start += 1;
+            }
+            ShownVariant {
+                id: v.id,
+                path: v.path,
+                command: v.command,
+                outcome: v.outcome,
+                patched_output: output.get(start..).unwrap_or_default().to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Make the revision's fix directory: the apply script, and the first
+/// round's variants and attack list, so the same variants run against
+/// the revised patch.
+pub fn prepare_revision(run_dir: &Path, rel_dir: &str) -> Result<String> {
+    let rel = revision_dir(rel_dir);
+    let (from, to) = (run_dir.join(rel_dir), run_dir.join(&rel));
+    if to.exists() {
+        std::fs::remove_dir_all(&to).with_context(|| format!("clear {}", to.display()))?;
+    }
+    std::fs::create_dir_all(&to).with_context(|| format!("create {}", to.display()))?;
+    write_apply_script(&to)?;
+    if from.join("variants").is_dir() {
+        super::lyrik_replay::copy_tree(&from.join("variants"), &to.join("variants"))
+            .with_context(|| format!("copy the variants into {}", to.display()))?;
+    }
+    if from.join("attack.json").is_file() {
+        std::fs::copy(from.join("attack.json"), to.join("attack.json"))
+            .with_context(|| format!("copy attack.json into {}", to.display()))?;
+    }
+    Ok(rel)
+}
+
+/// The revision's record: the second patch's arms, with the first
+/// patch's record and the variants that got through it.
+pub fn with_revision(
+    mut second: FixOutcome,
+    first: &FixOutcome,
+    shown: Vec<ShownVariant>,
+) -> FixOutcome {
+    second.revision = Some(Revision {
+        first: FirstRound {
+            dir: first.dir.clone(),
+            verdict: first.verdict,
+            label: first.label.clone(),
+            arm_tally: first.arm_tally,
+            arms: first.arms.clone(),
+            reasons: first.reasons.clone(),
+            labels: first.labels.clone(),
+            patch: first.patch.clone(),
+        },
+        shown,
+    });
+    second
 }
 
 /// The `pqc` part of a fix record.
@@ -1702,6 +1854,7 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
             stopgap: super::lyrik_pqc::patch_adds_p384_fallback(&patch_text_raw)
                 .then_some(super::lyrik_pqc::STOPGAP),
         }),
+        revision: None,
     }
 }
 
@@ -2389,6 +2542,48 @@ pub fn build_fix_prompt(
         finding_brief(confirmed),
         serde_json::to_string_pretty(&confirmed.reproduction).unwrap_or_default()
     ) + &pqc_sections(confirmed, &[super::lyrik_pqc::fix_section()])
+}
+
+/// The prompt for the one revision round: the fix prompt for the
+/// revision's fix directory, with the first patch and each variant that
+/// got through it, its command, the route it takes and what it printed
+/// with the first patch in.
+#[allow(clippy::too_many_arguments)]
+pub fn build_revision_prompt(
+    confirmed: &Confirmed,
+    run_id: &str,
+    revision: &str,
+    first_rel: &str,
+    rel_dir: &str,
+    rounds: usize,
+    brief: &arms::RootCauseBrief,
+    shown: &[ShownVariant],
+) -> String {
+    let base = build_fix_prompt(confirmed, run_id, revision, rel_dir, false, rounds, brief);
+    let variants: String = shown
+        .iter()
+        .map(|v| {
+            format!(
+                "\n\n- `{}` ({}): {}\n  Command, from the project root: `{}`\n  Its \
+                 script and inputs are under `.lyrik/state/runs/{run_id}/{first_rel}/{}` when it \
+                 is a variant script. With the first patch in it printed:\n```\n{}\n```",
+                v.id,
+                v.outcome,
+                v.path,
+                v.command,
+                v.id.rsplit_once('/').map(|(d, _)| d).unwrap_or(&v.id),
+                v.patched_output.trim_end()
+            )
+        })
+        .collect();
+    format!(
+        "{base}\n\nRevision. This is the one revision round. The first patch, \
+         `.lyrik/state/runs/{run_id}/{first_rel}/fix.patch`, was judged, and these variants \
+         still showed the defect with it in:{variants}\n\n\
+         Write the revised patch whole, against the scanned revision and not on top of the \
+         first, to `fix.patch` in this fix directory, then run the commands above. It is \
+         judged with every arm again, these variants included. There is no further round."
+    )
 }
 
 /// The root-cause analysis as the fix agent reads it: the origin, the
@@ -4515,6 +4710,86 @@ mod tests {
         let out = case.judge();
         assert!(out.origin_kept.is_none());
         assert!(out.labels.contains(&"origin_statement_unreadable"));
+    }
+
+    /// A variant that still shows the defect with the patch in sends the
+    /// fix back for one revision: the variant, its route, command and
+    /// what it printed are shown to the fix agent; the revision's fix
+    /// directory is a sibling, so its copy sits as deep as the baseline,
+    /// and holds the same variants; its record carries the first's.
+    #[test]
+    fn a_variant_that_gets_through_drives_one_revision() {
+        let case = Case::new(ORIGIN_PATCH).with_variants(true);
+        let shown = shown_variants(
+            &case.observed,
+            &case.confirmed,
+            RUN,
+            case.tmp.path(),
+            REL,
+            case.tmp.path(),
+            &[],
+        );
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].id, "variants/v2/run.py");
+        assert_eq!(shown[0].outcome, "open");
+        assert_eq!(shown[0].path, "p2");
+        assert!(shown[0].patched_output.contains("decode_len"), "{shown:?}");
+        let held = Case::new(ORIGIN_PATCH).with_variants(false);
+        assert!(
+            shown_variants(
+                &held.observed,
+                &held.confirmed,
+                RUN,
+                held.tmp.path(),
+                REL,
+                held.tmp.path(),
+                &[]
+            )
+            .is_empty()
+        );
+
+        let rel2 = prepare_revision(case.tmp.path(), REL).unwrap();
+        assert_eq!(rel2, revision_dir(REL));
+        let dir2 = case.tmp.path().join(&rel2);
+        assert!(dir2.join("variants/v2/run.py").is_file());
+        assert!(dir2.join("attack.json").is_file());
+        assert!(dir2.join("apply.sh").is_file());
+        assert!(!dir2.join("fix.patch").exists());
+        let depth = |p: String| p.split('/').count();
+        let layout2 = Layout::new(RUN, &rel2);
+        assert_eq!(
+            depth(layout2.copy("patched")),
+            depth(layout2.copy("baseline"))
+        );
+
+        let brief = arms::root_cause_brief(&case.confirmed.finding, "", false);
+        let p = build_revision_prompt(&case.confirmed, RUN, REV, REL, &rel2, 60, &brief, &shown);
+        assert!(p.starts_with("/fix "), "{p}");
+        assert!(p.contains("one revision round"), "{p}");
+        assert!(p.contains(&format!("{REL}/fix.patch")), "{p}");
+        assert!(p.contains("`variants/v2/run.py` (open): p2"), "{p}");
+        assert!(p.contains(&shown[0].command), "{p}");
+        assert!(p.contains("There is no further round"), "{p}");
+        let (commands, _) =
+            reproduction_commands(&Layout::for_reproduction(RUN, &rel2, REPRO), REPRO, REV);
+        for c in &commands {
+            assert!(p.contains(c.as_str()), "{c}");
+        }
+
+        let first = case.judge();
+        assert_eq!(first.verdict, Verdict::Rejected);
+        let second = held.judge();
+        let out = with_revision(second, &first, shown);
+        let r = out.revision.as_ref().unwrap();
+        assert_eq!(r.first.verdict, Verdict::Rejected);
+        assert!(
+            r.first
+                .arms
+                .iter()
+                .any(|a| a.arm == "variant" && a.state == ArmState::Fail)
+        );
+        assert_eq!(r.shown.len(), 1);
+        assert_eq!(out.verdict, Verdict::CandidateFix);
     }
 
     #[test]

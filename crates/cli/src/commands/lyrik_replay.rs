@@ -414,7 +414,7 @@ pub fn copy_harness(walk_dir: &Path, repro_file: &str) -> std::io::Result<Option
 
 /// Copy a directory tree: directories and regular files with their
 /// permissions, symlinks as symlinks, nothing else.
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())?;
     for entry in std::fs::read_dir(from)? {
