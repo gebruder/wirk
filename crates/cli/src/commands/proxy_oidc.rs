@@ -716,12 +716,12 @@ pub(crate) mod tests {
     /// JWT is refused, and the issuer is not asked again for each.
     #[tokio::test]
     async fn an_unreachable_issuer_with_no_pinned_keys_refuses_every_jwt() {
-        // A port nothing listens on.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // A port nothing listens on, held for the test: bound and never
+        // listening, so a connection to it is refused, and no other test
+        // can take it and answer.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
         let verifier = verifier(&format!("http://127.0.0.1:{port}"));
         let tmp = tempfile::tempdir().unwrap();
         let store = ProxyTokenStore::open(&tmp.path().join("t.db")).unwrap();
