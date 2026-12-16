@@ -4593,6 +4593,11 @@ async fn dispatch_fixes(
                             .ok()
                             .flatten()
                             .as_ref(),
+                        lyrik_fix_arms::origin_text(
+                            &target_t.join(layout.copy("baseline")),
+                            &brief,
+                        )
+                        .as_deref(),
                     ) == Some(false);
                 if (!shown.is_empty() || origin_missed)
                     && let Ok(rel2) = lyrik_fix::prepare_revision(&run_dir_t, &rel_dir)

@@ -627,6 +627,9 @@ pub struct Hunk {
     pub len: u32,
     /// The enclosing-function text after the second `@@`.
     pub function: String,
+    /// The old-side lines the hunk changes: each removed line, and for
+    /// each added line the old line it follows.
+    pub changed: Vec<u32>,
 }
 
 /// What a patch touches, read from its text.
@@ -647,7 +650,27 @@ pub fn parse_patch(text: &str) -> PatchShape {
     let mut shape = PatchShape::default();
     let mut old: Option<String> = None;
     let mut current: Option<String> = None;
+    // The old-side line the next hunk body line stands at.
+    let mut at: u32 = 0;
     for line in text.lines() {
+        if let Some(h) = shape.hunks.last_mut()
+            && current.is_some()
+            && !line.starts_with("@@")
+            && !line.starts_with("--- ")
+            && !line.starts_with("+++ ")
+        {
+            if line.starts_with('-') {
+                h.changed.push(at);
+                at += 1;
+                continue;
+            } else if line.starts_with('+') {
+                h.changed.push(at.saturating_sub(1));
+                continue;
+            } else if line.starts_with(' ') || line.is_empty() {
+                at += 1;
+                continue;
+            }
+        }
         if let Some(p) = line.strip_prefix("--- ") {
             old = Some(strip_prefix_ab(p).to_string());
         } else if let Some(p) = line.strip_prefix("+++ ") {
@@ -671,11 +694,13 @@ pub fn parse_patch(text: &str) -> PatchShape {
                 .split_once(" @@")
                 .map(|(_, f)| f.trim().to_string())
                 .unwrap_or_default();
+            at = start;
             shape.hunks.push(Hunk {
                 file: file.clone(),
                 start,
                 len,
                 function,
+                changed: Vec::new(),
             });
         }
     }
@@ -706,6 +731,15 @@ impl PatchShape {
     }
 
     /// Whether a hunk's old-side range covers `line` of `file`.
+    /// Whether a hunk in `file` changes a line within `lo..=hi`.
+    pub fn changes_within(&self, file: &str, lo: u32, hi: u32) -> bool {
+        let file = strip_prefix_ab(file).trim_start_matches("./");
+        self.hunks.iter().any(|h| {
+            h.file.trim_start_matches("./") == file
+                && h.changed.iter().any(|l| (lo..=hi).contains(l))
+        })
+    }
+
     pub fn touches(&self, file: &str, line: u32) -> bool {
         let file = strip_prefix_ab(file).trim_start_matches("./");
         self.hunks.iter().any(|h| {
@@ -2492,10 +2526,30 @@ pub fn origin_addressed(
     shape: &PatchShape,
     brief: &RootCauseBrief,
     kept: Option<&OriginKept>,
+    origin_text: Option<&str>,
 ) -> Option<bool> {
     let origin = brief.origin.as_ref()?;
     let stated = kept.is_some_and(|k| !k.cites.is_empty() && k.cites.iter().all(|c| c.found));
-    Some(shape.touches(&origin.file, origin.line_start) || stated)
+    let line = origin.line_start;
+    // The function holding the origin line, innermost first: a patch
+    // anywhere in it addresses an origin given as its declaration.
+    let function = origin_text.and_then(|t| {
+        super::lyrik_lifetime::functions(&super::lyrik_lifetime::mask(t))
+            .into_iter()
+            .filter(|f| f.start <= line as usize && line as usize <= f.end)
+            .min_by_key(|f| f.end - f.start)
+    });
+    let at_origin = match function {
+        Some(f) => shape.changes_within(&origin.file, f.start as u32, f.end as u32),
+        None => shape.touches(&origin.file, line),
+    };
+    Some(at_origin || stated)
+}
+
+/// The origin's file as the baseline copy at `baseline` holds it.
+pub fn origin_text(baseline: &Path, brief: &RootCauseBrief) -> Option<String> {
+    let origin = brief.origin.as_ref()?;
+    std::fs::read_to_string(baseline.join(&origin.file)).ok()
 }
 
 /// The root-cause arm: the patched location against the origin. A
@@ -4359,6 +4413,68 @@ pub(crate) mod tests {
         );
         assert!(qualifies(&log, &[&second, &first], &v));
         assert!(!qualifies(&log, &[&second], &v));
+    }
+
+    /// An origin given as a function's declaration line is addressed by a
+    /// change anywhere inside that function, and by none outside it. Where
+    /// no function holds the origin line, the line itself must change.
+    #[test]
+    fn an_origin_on_a_declaration_line_is_addressed_inside_its_function() {
+        let text = "<?php\n\
+                    class FOGPage extends FOGBase\n\
+                    {\n\
+                    \x20   public function clearAES(): void\n\
+                    \x20   {\n\
+                    \x20       global $id;\n\
+                    \x20       $this->obj->set('pub_key', '');\n\
+                    \x20   }\n\
+                    \x20   public function other()\n\
+                    \x20   {\n\
+                    \x20       return 1;\n\
+                    \x20   }\n\
+                    }\n\
+                    $top = 1;\n";
+        let brief = |line: u32| RootCauseBrief {
+            origin: Some(Site {
+                file: "fog/page.php".into(),
+                line_start: line,
+                function: None,
+            }),
+            ..root_cause_brief(&serde_json::json!({}), "", false)
+        };
+        let patch = |at: u32, added: &str| {
+            parse_patch(&format!(
+                "--- a/fog/page.php\n+++ b/fog/page.php\n@@ -{at},2 +{at},3 @@\n context\n+{added}\n context\n"
+            ))
+        };
+        // A guard two lines into clearAES, whose declaration is line 4.
+        let inside = patch(5, "self::checkAuthAndCSRF();");
+        assert!(!inside.touches("fog/page.php", 4));
+        assert_eq!(
+            origin_addressed(&inside, &brief(4), None, Some(text)),
+            Some(true)
+        );
+        // The same change against the old line test, with no text to read.
+        assert_eq!(
+            origin_addressed(&inside, &brief(4), None, None),
+            Some(false)
+        );
+        // A change in another function does not address it.
+        let elsewhere = patch(10, "return 2;");
+        assert_eq!(
+            origin_addressed(&elsewhere, &brief(4), None, Some(text)),
+            Some(false)
+        );
+        // An origin no function holds: only the line itself.
+        let top = patch(13, "$top = 2;");
+        assert_eq!(
+            origin_addressed(&top, &brief(14), None, Some(text)),
+            Some(true)
+        );
+        assert_eq!(
+            origin_addressed(&inside, &brief(14), None, Some(text)),
+            Some(false)
+        );
     }
 
     #[test]

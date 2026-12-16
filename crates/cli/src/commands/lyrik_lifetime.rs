@@ -305,10 +305,17 @@ pub(super) fn functions(masked: &str) -> Vec<Function> {
                 '{' => {
                     if depth == 0 {
                         let h = header.trim_end();
-                        if h.ends_with(')')
-                            && let Some(name) = header_name(h)
-                        {
-                            current = Some((name, header_start.unwrap_or(line), line));
+                        if ends_in_parameters(h) {
+                            if let Some(name) = header_name(h).filter(|n| !is_control(n)) {
+                                current = Some((name, header_start.unwrap_or(line), line));
+                            }
+                        } else if is_container(h) {
+                            // A class, interface, trait or namespace body,
+                            // or an extern block: the functions in it are
+                            // found as at the top.
+                            header.clear();
+                            header_start = None;
+                            continue;
                         }
                     }
                     depth += 1;
@@ -346,6 +353,37 @@ pub(super) fn functions(masked: &str) -> Vec<Function> {
         }
     }
     out
+}
+
+/// Whether a header ends in its parameter list: `)`, or `)` and a
+/// declared return type (`): int`, `): ?Foo`).
+fn ends_in_parameters(h: &str) -> bool {
+    let Some(close) = h.rfind(')') else {
+        return false;
+    };
+    let rest = h.get(close + 1..).unwrap_or_default().trim();
+    rest.is_empty()
+        || rest.strip_prefix(':').is_some_and(|t| {
+            !t.trim().is_empty()
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " _?|\\<>,.".contains(c))
+        })
+}
+
+/// A header that opens a body of definitions, not code.
+fn is_container(h: &str) -> bool {
+    h.trim_start().starts_with("extern")
+        || h.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|w| matches!(w, "class" | "interface" | "trait" | "namespace"))
+}
+
+/// A block a control statement opens, or an anonymous function, which is
+/// not a definition.
+fn is_control(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "elseif" | "for" | "foreach" | "while" | "switch" | "catch" | "function" | "do"
+    )
 }
 
 /// The function name in a definition header: the identifier before the
@@ -4564,6 +4602,19 @@ static void later(struct child *child, struct parent *parent)
 
     /// Every function is found, the ones after the branches included,
     /// so a store late in such a file is a site.
+    #[test]
+    fn methods_in_a_class_and_functions_in_an_extern_block_are_found() {
+        let php = "<?php\nclass A extends B\n{\n    public function f($x): ?int\n    {\n        if ($x) {\n            return 1;\n        }\n    }\n    private function g()\n    {\n    }\n}\nif ($top) {\n    $y = 1;\n}\n";
+        let found: Vec<(String, usize, usize)> = functions(&mask(php))
+            .into_iter()
+            .map(|f| (f.name, f.start, f.end))
+            .collect();
+        assert_eq!(found, [("f".to_string(), 4, 9), ("g".to_string(), 10, 12)]);
+        let c = "extern \"C\" {\nint h(void)\n{\n    return 0;\n}\n}\nstruct s {\n    int a;\n};\n";
+        let found: Vec<String> = functions(&mask(c)).into_iter().map(|f| f.name).collect();
+        assert_eq!(found, ["h"]);
+    }
+
     #[test]
     fn functions_after_conditional_branches_that_each_open_a_brace_are_found() {
         let funcs = functions(&mask(BRANCHED));

@@ -1236,6 +1236,13 @@ asks (`revision.origin_rule` on the record). A patch that does the same again is
 `origin_rule`. Like the patch text, the rule is its own basis, apart from the
 arms: where the origin lies is the walks' reading, so it fails no arm. A
 supplied patch, and a finding with no origin, are outside the rule.
+A patch touches the origin when it changes a line of the function that holds
+the origin line, as the runner's lexical function finder reads the origin's
+file in the baseline copy (the innermost function whose span holds the line,
+a method in a class included). An origin given as a function's declaration
+line is addressed by a guard anywhere in that function's body. Where no
+function holds the origin line, the patch must change that line, or a line
+its hunk's context covers.
 
 **Any patch.** The arms take a patch and return a verdict. To check a patch
 Lyrik did not write (a maintainer's, an upstream fix), put it at

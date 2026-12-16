@@ -1915,7 +1915,12 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     let origin_addressed = if supplied.is_some() || shape.hunks.is_empty() {
         None
     } else {
-        arms::origin_addressed(&shape, &brief, origin_kept.as_ref())
+        arms::origin_addressed(
+            &shape,
+            &brief,
+            origin_kept.as_ref(),
+            arms::origin_text(&input.target.join(layout.copy("baseline")), &brief).as_deref(),
+        )
     };
     let origin_rejects = origin_addressed == Some(false);
     if origin_rejects {

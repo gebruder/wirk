@@ -12,6 +12,11 @@ tagged.
 
 ### Changed
 
+- Lyrik's origin rule counts a patch as addressing the origin when it changes
+  a line of the function that holds the origin line, so an origin given as a
+  function's declaration line is addressed by a change inside that function;
+  where no function holds the line, the line itself must change
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - Lyrik's functionality arm runs the target's own tests where it has a full
   build (CMake or a Perl `Configure`): the tests that cover the patched
   files, or the whole suite, on a baseline build and a patched build,
