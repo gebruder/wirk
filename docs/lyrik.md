@@ -1207,6 +1207,24 @@ rejects a fix by itself. The one rejection that rests on no run is the
 patch text (below), the runner's own reading of the diff, recorded under
 its own basis and never as an arm.
 
+**Root cause before the patch.** Before the fix agent runs, the runner makes
+the root-cause analysis for the finding and hands it over: the `origin` the
+walks recorded (`file:line` and function), their reasoning (the finding's
+`invariant`, `boundary`, `trust_check` and `summary`), and the evidence behind
+the origin, as the runner states it: `traced` when its tracer recorded the
+origin line executing while the confirmed reproduction ran, `named_in_output`
+when that reproduction's output names the origin's file or function, and
+`asserted_only` otherwise. The agent patches at the origin, or writes
+`origin.json` in the fix directory with `origin_unchanged`, why the origin
+cannot change, and `cites`, each `{"file", "line"}` of the code that shows it,
+and patches where the code shows. The fix record carries what was handed over
+as `root_cause_brief`, and the statement, when there is one, as `origin_kept`
+with each cite checked by the runner (`found`: the target holds the file with
+that line) and the label `origin_kept_stated` (`origin_statement_unreadable`
+for a file that does not parse). The root-cause arm judges the patch against
+the origin as before; a statement changes nothing it decides. The analysis is
+on the run's audit chain as `lyrik.fix.root_cause`.
+
 **Any patch.** The arms take a patch and return a verdict. To check a patch
 Lyrik did not write (a maintainer's, an upstream fix), put it at
 `fix-patches/<slug>.patch` in the target's inputs directory, where `<slug>` is the

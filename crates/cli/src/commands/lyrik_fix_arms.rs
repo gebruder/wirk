@@ -1694,6 +1694,143 @@ pub fn root_cause_claim(
     }
 }
 
+/// What stands behind a finding's origin before any patch is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefEvidence {
+    /// The runner's tracer recorded the origin line executing when the
+    /// confirmed reproduction ran.
+    Traced,
+    /// The confirmed reproduction's output names the origin's file or
+    /// function. The output is the code's own: in band.
+    NamedInOutput,
+    /// No run shows the origin: it rests on the walks' reading.
+    AssertedOnly,
+}
+
+/// The root-cause analysis as the fix agent is given it, before it
+/// writes a patch: where the walks place the origin, what they wrote
+/// about it, and what stands behind it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RootCauseBrief {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Site>,
+    /// The finding's own words on the violation and where it starts:
+    /// its invariant, boundary, trust check and summary.
+    pub reasoning: Vec<String>,
+    pub evidence: BriefEvidence,
+    /// The evidence in the runner's words.
+    pub evidence_detail: String,
+}
+
+/// The finding's fields that carry the walks' reasoning about the
+/// origin, in the order they are given.
+const REASONING_FIELDS: [&str; 4] = ["invariant", "boundary", "trust_check", "summary"];
+
+/// The root-cause analysis for `finding`, before any patch: its origin,
+/// the reasoning the walks recorded, and the evidence, from the runner's
+/// trace of the confirmed reproduction (`origin_traced`) and that
+/// reproduction's recorded output.
+pub fn root_cause_brief(
+    finding: &Value,
+    reproduction_output: &str,
+    origin_traced: bool,
+) -> RootCauseBrief {
+    let origin = site(finding, "origin");
+    let reasoning = REASONING_FIELDS
+        .iter()
+        .filter_map(|k| {
+            let text = finding.get(*k)?.as_str()?.trim();
+            (!text.is_empty()).then(|| format!("{k}: {text}"))
+        })
+        .collect();
+    let at = |o: &Site| format!("{}:{}", o.file, o.line_start);
+    let (evidence, evidence_detail) = match &origin {
+        None => (
+            BriefEvidence::AssertedOnly,
+            "the finding records no origin".to_string(),
+        ),
+        Some(o) if origin_traced => (
+            BriefEvidence::Traced,
+            format!(
+                "the runner's tracer recorded {} executing when the confirmed reproduction ran",
+                at(o)
+            ),
+        ),
+        Some(o)
+            if reproduction_output.contains(&o.file)
+                || o.function
+                    .as_deref()
+                    .is_some_and(|f| f.len() >= 4 && reproduction_output.contains(f)) =>
+        {
+            (
+                BriefEvidence::NamedInOutput,
+                format!(
+                    "the confirmed reproduction's output names the origin's file or function; \
+                     that output is the code's own, so it can name {} whether or not it ran",
+                    at(o)
+                ),
+            )
+        }
+        Some(o) => (
+            BriefEvidence::AssertedOnly,
+            format!(
+                "no run shows {} executing: the origin rests on the walks' reading of the code",
+                at(o)
+            ),
+        ),
+    };
+    RootCauseBrief {
+        origin,
+        reasoning,
+        evidence,
+        evidence_detail,
+    }
+}
+
+/// The file a fix agent writes when the origin cannot change, beside
+/// `fix.patch`.
+pub const ORIGIN_KEPT_FILE: &str = "origin.json";
+
+/// One place a fix agent cites, and whether it is there to cite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cite {
+    pub file: String,
+    pub line: u32,
+    /// Whether the target holds the file with that many lines. Set by
+    /// the runner, never read from the agent.
+    #[serde(default)]
+    pub found: bool,
+}
+
+/// Why a fix agent left the origin as it is, and the code it cites.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OriginKept {
+    #[serde(rename = "origin_unchanged")]
+    pub why: String,
+    #[serde(default)]
+    pub cites: Vec<Cite>,
+}
+
+/// The agent's `origin.json` in `fix_dir`, with each cite checked
+/// against `target`: the file is there and has the line. A file that
+/// does not parse is the error.
+pub fn origin_kept(fix_dir: &Path, target: &Path) -> Result<Option<OriginKept>, String> {
+    let Some(mut kept) = read_json::<OriginKept>(&fix_dir.join(ORIGIN_KEPT_FILE))? else {
+        return Ok(None);
+    };
+    for c in &mut kept.cites {
+        let plain = Path::new(&c.file)
+            .components()
+            .all(|p| matches!(p, std::path::Component::Normal(_)));
+        c.found = plain
+            && c.line > 0
+            && std::fs::read_to_string(target.join(&c.file))
+                .is_ok_and(|t| t.lines().count() >= c.line as usize);
+    }
+    Ok(Some(kept))
+}
+
 /// The root-cause arm: the patched location against the origin. A
 /// patch on the sink alone, with the origin elsewhere, is a symptom
 /// patch. Where the origin lies is a walk's reading, so that alone is

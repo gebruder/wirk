@@ -10,6 +10,14 @@ tagged.
 
 ## [Unreleased]
 
+### Changed
+
+- The Lyrik fix agent is given the root-cause analysis before it writes a
+  patch: the origin, the walks' reasoning and the evidence behind it. It
+  patches at the origin or says why the origin cannot change, citing the code;
+  the root-cause arm still judges the result
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
+
 ### Fixed
 
 - A Lyrik reproduction whose command sets `LYRIK_REACHED` itself, or whose

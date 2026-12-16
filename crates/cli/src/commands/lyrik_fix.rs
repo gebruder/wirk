@@ -7,7 +7,10 @@
 //! command that shows the defect.
 //!
 //! Three agents run per finding, each with a fresh context, and none of
-//! them decides anything. The `fix` agent writes `fix.patch` for the
+//! them decides anything. Before any of them runs, the runner makes the
+//! root-cause analysis (the origin, the walks' reasoning, the evidence
+//! behind it) and hands it to the `fix` agent, which writes `fix.patch`
+//! at that origin, or says why it cannot change, for the
 //! invariant the finding names, unless a patch was supplied for the
 //! finding under `.lyrik/fix-patches/`, and runs the reproduction in
 //! two copies of the scanned revision. The runner then runs, itself,
@@ -309,6 +312,13 @@ pub struct FixOutcome {
     pub fix_locality: Option<Locality>,
     /// Variants by different paths the variant arm required.
     pub variant_minimum: usize,
+    /// The root-cause analysis the fix agent was given before it wrote
+    /// the patch: the origin, the walks' reasoning, the evidence.
+    pub root_cause_brief: arms::RootCauseBrief,
+    /// Why the fix agent left the origin as it is, when it said so, with
+    /// each place it cites checked against the target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_kept: Option<arms::OriginKept>,
     pub root_cause_claim: RootCauseClaim,
     /// Every variant on record and what its runs showed.
     pub variants: Vec<arms::VariantResult>,
@@ -1320,6 +1330,12 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     let left_reverted = reproduction.left_reverted;
     let mut claim =
         arms::root_cause_claim(&input.confirmed.finding, &reproduction, input.origin_ran);
+    let brief = arms::root_cause_brief(
+        &input.confirmed.finding,
+        &input.confirmed.reproduction.observed,
+        input.origin_ran,
+    );
+    let origin_kept = arms::origin_kept(&fix_dir, input.target);
     let attack = arms::read_json::<arms::Attack>(&fix_dir.join("attack.json"));
     // The variants on record: the finding's other confirmed
     // reproductions, then the scripts under variants/.
@@ -1434,6 +1450,18 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     if claim.suspect {
         labels.push("root_cause_suspect");
     }
+    let origin_kept = match origin_kept {
+        Ok(kept) => {
+            if kept.is_some() {
+                labels.push("origin_kept_stated");
+            }
+            kept
+        }
+        Err(_) => {
+            labels.push("origin_statement_unreadable");
+            None
+        }
+    };
     // Anything short of a pass, on a fix the arm did not reject.
     if matches!(
         functionality.state,
@@ -1627,6 +1655,8 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
         arms: arms_list,
         fix_locality: locality,
         variant_minimum,
+        root_cause_brief: brief,
+        origin_kept,
         root_cause_claim: claim,
         open_by_configuration: variants
             .iter()
@@ -2032,9 +2062,10 @@ fn poc_contract() -> String {
 pub fn fix_skill_text(run_id: &str, tools: &str) -> String {
     format!(
         "{}# Fix\n\n\
-         You are given one confirmed finding, the invariant it names, where the walks place \
-         the origin of the violation, and the reproduction that showed it. Produce a patch \
-         that restores the invariant, then run the commands the prompt lists.\n\n\
+         You are given one confirmed finding, the invariant it names, the root-cause \
+         analysis the runner made before you (where the violation starts, the reasoning, \
+         and what evidence stands behind it), and the reproduction that showed it. Produce \
+         a patch that restores the invariant, then run the commands the prompt lists.\n\n\
          {NO_VERDICT}\n\n\
          The patch targets the invariant at its origin, not the input and not the place the \
          failure surfaces. A check that rejects the one reproduction's bytes, a guard at the \
@@ -2042,9 +2073,11 @@ pub fn fix_skill_text(run_id: &str, tools: &str) -> String {
          that fails, is not a fix: the property named as the invariant must hold for every \
          input and every caller the code path admits. Keep the patch to that mechanism: no \
          refactors, no renames, no new dependency, no edits to tests, no changes to code the \
-         invariant does not touch. If the finding's root-cause claim looks wrong against the \
-         code you read, say so in `notes.md` in the fix directory and patch what the code \
-         shows.\n\n\
+         invariant does not touch. Patch at the origin the analysis names. If the origin \
+         cannot change, write `{origin_kept}` in the fix directory with `origin_unchanged`, \
+         one or two sentences on why, and `cites`, each `{{\"file\": ..., \"line\": ...}}` \
+         a place in the code that shows it; then patch where the code shows. The \
+         root-cause arm judges the patch against the origin either way.\n\n\
          Steps, in order:\n\n\
          1. Read the code the finding and its origin point at, and the reproduction.\n\
          2. Run the commands the prompt lists as before the patch. They make the copies.\n\
@@ -2064,7 +2097,8 @@ pub fn fix_skill_text(run_id: &str, tools: &str) -> String {
             "Write a candidate fix for one confirmed finding and run its reproduction in a baseline and a patched copy",
             run_id,
             tools
-        )
+        ),
+        origin_kept = arms::ORIGIN_KEPT_FILE
     )
 }
 
@@ -2312,6 +2346,7 @@ pub fn build_fix_prompt(
     fix_dir_rel: &str,
     supplied: bool,
     rounds: usize,
+    brief: &arms::RootCauseBrief,
 ) -> String {
     let layout = Layout::for_reproduction(run_id, fix_dir_rel, &confirmed.reproduction.command)
         .with_host_copies(confirmed.host_copies);
@@ -2327,12 +2362,7 @@ pub fn build_fix_prompt(
              finding, as the property the patch restores."
                 .to_string()
         });
-    let origin = if arms::site(&confirmed.finding, "origin").is_some() {
-        "The finding's `origin` is where the walks place the start of the violation. It is \
-         their claim, not an established fact."
-    } else {
-        "The finding records no `origin`: find where the violation starts before patching."
-    };
+    let origin = root_cause_section(brief);
     let patch = if supplied {
         "A patch was supplied for this finding and is at `fix.patch` in the fix directory. \
          Do not write or edit a patch."
@@ -2343,8 +2373,9 @@ pub fn build_fix_prompt(
         reproduction_commands(&layout, &confirmed.reproduction.command, revision);
     format!(
         "/fix Write a candidate fix for this confirmed finding. Run-id: `{run_id}`. \
-         Code revision: `{revision}`. Fix directory: `{}`. {invariant} {origin} {patch} \
+         Code revision: `{revision}`. Fix directory: `{}`. {invariant} {patch} \
          You have {rounds} tool rounds; the commands below take {} of them.\n\n\
+         {origin}\n\n\
          The copies are `{}` (baseline, shared by the run) and `{}` (patched). \
          Commands, in this order, each exactly as written. The first {before_patch} before \
          the patch, the rest after it:\n\n{}\n\n\
@@ -2358,6 +2389,33 @@ pub fn build_fix_prompt(
         finding_brief(confirmed),
         serde_json::to_string_pretty(&confirmed.reproduction).unwrap_or_default()
     ) + &pqc_sections(confirmed, &[super::lyrik_pqc::fix_section()])
+}
+
+/// The root-cause analysis as the fix agent reads it: the origin, the
+/// evidence behind it and the walks' reasoning, and what to do with it.
+pub fn root_cause_section(brief: &arms::RootCauseBrief) -> String {
+    let Some(origin) = &brief.origin else {
+        return "Root cause: the analysis found no origin on the finding. Find where the \
+                violation starts before patching, and patch there."
+            .to_string();
+    };
+    let function = origin
+        .function
+        .as_deref()
+        .map(|f| format!(" (`{f}`)"))
+        .unwrap_or_default();
+    let reasoning: String = brief.reasoning.iter().map(|r| format!("\n- {r}")).collect();
+    format!(
+        "Root cause, from the analysis the runner made before this step: the violation \
+         starts at `{}:{}`{function}. Evidence: {}. The walks' reasoning:{reasoning}\n\n\
+         Patch at this origin. If it cannot change, write `{}` in the fix directory saying \
+         why and citing the code that shows it, and patch where the code shows. The \
+         root-cause arm judges the patch against this origin.",
+        origin.file,
+        origin.line_start,
+        brief.evidence_detail,
+        arms::ORIGIN_KEPT_FILE
+    )
 }
 
 /// The class sections a `pqc` finding's agent is given after its
@@ -4387,11 +4445,84 @@ mod tests {
         );
     }
 
+    /// The root-cause analysis is made before the patch and handed to the
+    /// fix agent: the origin, the walks' reasoning, and what stands
+    /// behind it, from the runner's trace of the confirmed reproduction
+    /// or its output. The agent is told to patch there, or to say why
+    /// not and cite the code.
+    #[test]
+    fn the_fix_agent_is_given_the_root_cause_before_it_patches() {
+        let c = confirmed_findings(&body()).remove(0);
+        let traced = arms::root_cause_brief(&c.finding, "", true);
+        assert_eq!(traced.evidence, arms::BriefEvidence::Traced);
+        assert!(
+            traced.evidence_detail.contains("src/len.rs:4"),
+            "{traced:?}"
+        );
+        assert_eq!(
+            traced.reasoning,
+            vec!["invariant: len is bounded", "summary: s"]
+        );
+        let named = arms::root_cause_brief(&c.finding, "panic in decode_len", false);
+        assert_eq!(named.evidence, arms::BriefEvidence::NamedInOutput);
+        let asserted = arms::root_cause_brief(&c.finding, "boom", false);
+        assert_eq!(asserted.evidence, arms::BriefEvidence::AssertedOnly);
+        let none = arms::root_cause_brief(&body()["findings"][1], "", true);
+        assert!(none.origin.is_none());
+
+        let p = build_fix_prompt(&c, RUN, REV, REL, false, 60, &traced);
+        assert!(p.contains("starts at `src/len.rs:4` (`decode_len`)"), "{p}");
+        assert!(p.contains(&traced.evidence_detail), "{p}");
+        assert!(p.contains("- invariant: len is bounded"), "{p}");
+        assert!(p.contains("Patch at this origin"), "{p}");
+        assert!(p.contains(arms::ORIGIN_KEPT_FILE), "{p}");
+        assert!(root_cause_section(&none).contains("found no origin"));
+        assert!(fix_skill_text(RUN, "exec").contains("origin_unchanged"));
+    }
+
+    /// A fix agent that leaves the origin as it is says why in
+    /// `origin.json`; the record carries the statement with each cite
+    /// checked against the target, and the root-cause arm still judges.
+    #[test]
+    fn a_stated_reason_to_keep_the_origin_is_recorded_with_its_cites_checked() {
+        let case = Case::new(SINK_PATCH);
+        let dir = case.tmp.path().join(REL);
+        std::fs::create_dir_all(case.tmp.path().join("src")).unwrap();
+        std::fs::write(case.tmp.path().join("src/len.rs"), "a\nb\nc\nd\ne\n").unwrap();
+        std::fs::write(
+            dir.join(arms::ORIGIN_KEPT_FILE),
+            r#"{"origin_unchanged": "decode_len is a public API callers rely on",
+                "cites": [{"file": "src/len.rs", "line": 4}, {"file": "src/len.rs", "line": 40},
+                          {"file": "../etc/passwd", "line": 1}]}"#,
+        )
+        .unwrap();
+        let out = case.judge();
+        let kept = out.origin_kept.as_ref().expect("recorded");
+        assert!(kept.why.contains("public API"));
+        assert_eq!(
+            kept.cites.iter().map(|c| c.found).collect::<Vec<_>>(),
+            vec![true, false, false]
+        );
+        assert!(
+            out.labels.contains(&"origin_kept_stated"),
+            "{:?}",
+            out.labels
+        );
+        assert!(out.arms.iter().any(|a| a.arm == "root_cause"));
+        assert_eq!(out.root_cause_brief.origin.as_ref().unwrap().line_start, 4);
+
+        std::fs::write(dir.join(arms::ORIGIN_KEPT_FILE), "not json").unwrap();
+        let out = case.judge();
+        assert!(out.origin_kept.is_none());
+        assert!(out.labels.contains(&"origin_statement_unreadable"));
+    }
+
     #[test]
     fn the_prompts_carry_the_exact_commands_the_arms_read() {
         let c = confirmed_findings(&body()).remove(0);
         let layout = Layout::for_reproduction(RUN, REL, REPRO);
-        let p = build_fix_prompt(&c, RUN, REV, REL, false, 60);
+        let brief = arms::root_cause_brief(&c.finding, "", false);
+        let p = build_fix_prompt(&c, RUN, REV, REL, false, 60, &brief);
         assert!(p.starts_with("/fix "), "{p}");
         assert!(p.contains("Invariant: len is bounded"), "{p}");
         assert!(p.contains("Code revision: `abc`"), "{p}");
@@ -4413,7 +4544,7 @@ mod tests {
             "one string for the patched and reverted runs"
         );
         assert!(p.contains("Write the patch to `fix.patch`"), "{p}");
-        let supplied = build_fix_prompt(&c, RUN, REV, REL, true, 60);
+        let supplied = build_fix_prompt(&c, RUN, REV, REL, true, 60, &brief);
         assert!(
             supplied.contains("Do not write or edit a patch"),
             "{supplied}"

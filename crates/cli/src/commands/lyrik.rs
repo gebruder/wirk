@@ -4233,6 +4233,16 @@ async fn dispatch_fixes(
                 audit,
             )?;
         }
+        // The root-cause analysis comes first: the runner's trace of the
+        // confirmed reproduction for the origin line, and what the walks
+        // wrote, handed to the fix agent before it writes a patch.
+        let origin_traced = origin_ran(&sandbox, &target, &run_id, &c).await;
+        let brief =
+            lyrik_fix_arms::root_cause_brief(&c.finding, &c.reproduction.observed, origin_traced);
+        audit.emit(
+            "lyrik.fix.root_cause",
+            serde_json::json!({ "stable_id": c.stable_id, "brief": brief }),
+        )?;
         let sem_handle = sem.clone();
         let ctx_t = ctx.clone();
         let run_id_t = run_id.clone();
@@ -4267,8 +4277,9 @@ async fn dispatch_fixes(
             }
             let mut steps = Vec::with_capacity(lyrik_fix::FIX_SKILLS.len());
             let rounds = ctx_t.max_rounds;
-            let prompt =
-                lyrik_fix::build_fix_prompt(&c, &run_id_t, &revision, &rel_dir, supplied, rounds);
+            let prompt = lyrik_fix::build_fix_prompt(
+                &c, &run_id_t, &revision, &rel_dir, supplied, rounds, &brief,
+            );
             steps.push(("fix", fix_agent_turn(&ctx_t, "fix", prompt).await));
             // The other two agents have a patch to look at or do not run.
             let shape = std::fs::read_to_string(fix_dir.join("fix.patch"))
@@ -4344,22 +4355,24 @@ async fn dispatch_fixes(
                 plan_commands,
                 plan_decision,
                 plan_used,
+                origin_traced,
             )
         });
         handles.push(h);
     }
     let mut finished = Vec::new();
     for h in handles {
-        let (c, rel_dir, revision, steps, plan_commands, plan_decision, plan_used) = match h.await {
-            Ok(r) => r,
-            Err(e) => {
-                audit.emit(
+        let (c, rel_dir, revision, steps, plan_commands, plan_decision, plan_used, origin_traced) =
+            match h.await {
+                Ok(r) => r,
+                Err(e) => {
+                    audit.emit(
                     "lyrik.fix.completed",
                     serde_json::json!({ "status": "transient_failure", "reason": format!("join: {e}") }),
                 )?;
-                continue;
-            }
-        };
+                    continue;
+                }
+            };
         // The plan, the operator's answer, and what ran under the grant.
         // Each such command also has its own `permission_approved` row
         // on the session log, approved by `lyrik-fix-plan`.
@@ -4414,7 +4427,7 @@ async fn dispatch_fixes(
                 incomplete: turn.exhausted,
             });
         }
-        finished.push((c, rel_dir, revision, agents));
+        finished.push((c, rel_dir, revision, agents, origin_traced));
     }
     // A fix may not touch the target tree. The tracked files as they
     // are now against the fingerprint taken at run start: the same
@@ -4464,10 +4477,9 @@ async fn dispatch_fixes(
     let mut outcomes = Vec::with_capacity(finished.len());
     let mut judged: Vec<(lyrik_fix::Confirmed, String, String)> =
         Vec::with_capacity(finished.len());
-    for (c, rel_dir, revision, agents) in finished {
+    for (c, rel_dir, revision, agents, origin_ran) in finished {
         let layout = lyrik_fix_arms::Layout::new(&run_id, &rel_dir);
         lyrik_fix::save_observed(&run_dir.join(&rel_dir), &layout, &observed)?;
-        let origin_ran = origin_ran(&sandbox, &target, &run_id, &c).await;
         let out = lyrik_fix::judge(&lyrik_fix::JudgeInput {
             run_dir,
             rel_dir: &rel_dir,
