@@ -1726,8 +1726,9 @@ the runs.
 
 ### Executed reproductions for C memory-safety findings
 
-A per-walk run reproduces each C finding (a cited `.c` or `.h` file) whose
-`framing` names a memory-safety class (`heap_overflow`, `buffer_overflow`,
+A per-walk run reproduces each C finding (a cited `.c` or `.h` file), and
+each finding in a file a C build generates code from (**code the build
+generates**, below), whose `framing` names a memory-safety class (`heap_overflow`, `buffer_overflow`,
 `out_of_bounds_read`, `use_after_free`, `double_free`, `integer_overflow`,
 `null_dereference` and the like) itself, after the walks and their replays. A
 walk's own reproduction of such a finding does not count.
@@ -1798,8 +1799,30 @@ timeout, no report, a harness that does not compile, a missing driver, or a
 run without `exec` (any mode but `gvisor` or `kata`) is not reproduced, with
 the reason.
 
+**Code the build generates.** A finding of a memory-safety class in a file
+that is not C but that a C build compiles or generates code from (a perlasm
+`.pl`, an `.S`, `.s` or `.asm`, a `.c.in` or `.h.in` template) takes the full
+build only; extraction stays C-only. A Perl `Configure` target is built a
+second time for it, in `cexec/build-asm/`, without `no-asm`, so the assembly
+the C build leaves out is assembled; a CMake build is the one build. The
+build's own rules map what it made back to the cited file: the `Makefile` of a
+Perl `Configure`, or each CMake target's `build.make`, read for the objects
+whose prerequisites lead to the file, through the sources generated from it
+(openssl's `aes-cfb-avx512.pl` makes `aes-cfb-avx512.s`, which makes
+`libcrypto-lib-aes-cfb-avx512.o`). A file none of whose objects the build
+left is not reproduced, with that reason. The driver goes through the public
+API as on any full build, names the public headers it needs in `includes`
+(`["openssl/evp.h"]`), and gets each input placed so that its last byte sits
+against an unmapped guard page: code built without the sanitizer, such as
+assembly, faults where it reads or writes past an input's end. The report
+counts when a frame of its stack is a function those objects define, or a line
+of a source generated from the file; a SEGV on the guard page after an input
+is recorded as such, `SEGV on the guard page after input 0 (READ)`, and shows
+an out-of-bounds class. `generated` lists the generated sources and objects.
+
 Each such finding in `findings.json` carries `executed_reproduction`: `status`
 (`reproduced` or `not_reproduced`), `path` (`full_build` or `extraction`),
+`generated` (for a file that is not C),
 `kind` (the sanitizer's, such as `heap-buffer-overflow`), `location` (the cited
 function's frame, `file:line`), `replay`, `reason` and `attempts` (each path
 that fell through, and why). Its `evidence` is `observed` only when reproduced,

@@ -21,6 +21,11 @@ tagged.
   directory, found at the walk's own path, so a harness that builds beside
   itself builds in the copy; the staged original stays as evidence
   ([lyrik.md](docs/lyrik.md#the-exec-envelope)).
+- A Lyrik memory-safety finding in a file a C build compiles or generates code
+  from, such as openssl's perlasm, gets an executed reproduction on the full
+  build, with the assembly kept, through the public API and with each input
+  against a guard page; the build's own rules map the objects back to the
+  cited file ([lyrik.md](docs/lyrik.md#executed-reproductions-for-c-memory-safety-findings)).
 
 ## [3.6.8] - 2026-12-15
 

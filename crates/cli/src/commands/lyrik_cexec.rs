@@ -16,6 +16,13 @@
 //!   under a `#line` marker so a sanitizer frame names the target's own
 //!   file and line.
 //!
+//! A finding in a file that is not C, but that the build compiles or
+//! generates code from (a perlasm script, assembly, a template), goes to
+//! the full build only, one that keeps the assembly a C build leaves
+//! out. The build's own rules map the objects it made back to the cited
+//! file; the driver, through the public API with each input against a
+//! guard page, counts only when the report lands in those objects.
+//!
 //! A reproduction counts only when a sanitizer report has the cited
 //! function in its stack. Anything that cannot be extracted, built or
 //! run is recorded as not reproduced, with the reason. The replay runs
@@ -187,6 +194,11 @@ pub struct Driver {
     /// callbacks: on the full build only.
     #[serde(default)]
     pub callbacks: String,
+    /// The target's public headers the call needs, by their include
+    /// path (`openssl/evp.h`): for a finding in code the build
+    /// generates, where no cited C file brings them in.
+    #[serde(default)]
+    pub includes: Vec<String>,
 }
 
 /// What a driver's call may call besides the cited function: its input,
@@ -285,6 +297,8 @@ pub fn check_api(d: &Driver, function: &str, api: &HashSet<String>) -> Result<()
     }
     if reaches {
         Ok(())
+    } else if function.is_empty() {
+        Err("the driver calls nothing of the target's API".into())
     } else {
         Err(format!(
             "the driver calls neither `{function}` nor the target's API"
@@ -326,6 +340,10 @@ pub struct Executed {
     /// code on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_options: Vec<String>,
+    /// For a file that is not C: what the full build made from it, its
+    /// generated sources and objects, by their paths in the build.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated: Vec<String>,
 }
 
 impl Executed {
@@ -344,6 +362,7 @@ impl Executed {
             replay: None,
             attempts: Vec::new(),
             build_options: Vec::new(),
+            generated: Vec::new(),
         }
     }
 
@@ -358,18 +377,47 @@ impl Executed {
     }
 }
 
-/// Whether a staged finding is a C finding of a memory-safety class.
-pub fn is_c_memory_safety(finding: &serde_json::Value) -> bool {
-    let c_file = finding
+/// The endings of files other than C that a C build compiles, or
+/// generates code from: a perlasm or other generator script, assembly,
+/// and a template the build fills in (`.c.in`, `.h.in`).
+pub const GENERATOR_ENDINGS: &[&str] = &[".pl", ".S", ".s", ".asm", ".in"];
+
+/// Whether `file` is C source or a C header.
+pub fn is_c_file(file: &str) -> bool {
+    file.ends_with(".c") || file.ends_with(".h")
+}
+
+fn cited_file(finding: &serde_json::Value) -> &str {
+    finding
         .pointer("/location/file")
         .and_then(|f| f.as_str())
-        .is_some_and(|f| f.ends_with(".c") || f.ends_with(".h"));
+        .unwrap_or_default()
+}
+
+fn memory_safety_framing(finding: &serde_json::Value) -> bool {
     let framing: Vec<&str> = match finding.get("framing") {
         Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect(),
         Some(serde_json::Value::String(s)) => vec![s.as_str()],
         _ => Vec::new(),
     };
-    c_file && framing.iter().any(|c| MEMORY_SAFETY_CLASSES.contains(c))
+    framing.iter().any(|c| MEMORY_SAFETY_CLASSES.contains(c))
+}
+
+/// Whether a staged finding is a C finding of a memory-safety class.
+pub fn is_c_memory_safety(finding: &serde_json::Value) -> bool {
+    is_c_file(cited_file(finding)) && memory_safety_framing(finding)
+}
+
+/// Whether a staged finding of a memory-safety class goes to the
+/// runner: a C finding, or one in a file of a kind a C build compiles or
+/// generates code from ([`GENERATOR_ENDINGS`]). For the second, whether
+/// the build does is read off the build itself.
+pub fn is_built_memory_safety(finding: &serde_json::Value) -> bool {
+    is_c_memory_safety(finding)
+        || (memory_safety_framing(finding)
+            && GENERATOR_ENDINGS
+                .iter()
+                .any(|e| cited_file(finding).ends_with(e)))
 }
 
 // ---------------------------------------------------------------------------
@@ -394,17 +442,31 @@ pub struct Report {
     pub freed: Vec<Frame>,
     /// UBSan's own `file:line` of the error, when it gave one.
     pub at: Option<(String, usize)>,
+    /// For a SEGV, the address it faulted on and whether the access was
+    /// a `READ` or a `WRITE`, as AddressSanitizer reports them.
+    pub address: Option<u64>,
+    pub access: Option<String>,
 }
 
-/// A path a sanitizer prints, as the target's own: the full build's
-/// copy and the runner's case directory are the sandbox's, not the
-/// target's.
+/// A path a sanitizer prints, as the target's own: the full builds'
+/// copies and the runner's case directories are the sandbox's, not the
+/// target's. A file a full build generated is named by its path in the
+/// build, as the build's own rules name it.
 fn target_path(path: &str) -> String {
-    if let Some((_, rest)) = path.split_once("/cexec/build/src/") {
-        return rest.to_string();
-    }
-    if path.contains("/cexec/case-") {
-        return path.rsplit('/').next().unwrap_or(path).to_string();
+    if let Some((_, rest)) = path.split_once("/cexec/")
+        && let Some((dir, inner)) = rest.split_once('/')
+    {
+        if dir.starts_with("build") {
+            if let Some(src) = inner.strip_prefix("src/") {
+                return src.to_string();
+            }
+            if let Some(out) = inner.strip_prefix("out/") {
+                return out.to_string();
+            }
+        }
+        if dir.starts_with("case-") {
+            return path.rsplit('/').next().unwrap_or(path).to_string();
+        }
     }
     path.strip_prefix("/workspace/").unwrap_or(path).to_string()
 }
@@ -473,7 +535,11 @@ pub fn parse_report(output: &str) -> Option<Report> {
                 if let Some(rest) = t.split(" in ").nth(1) {
                     let mut it = rest.split_whitespace();
                     let function = it.next().unwrap_or_default().to_string();
-                    if let Some((file, line)) = it.next().and_then(file_line) {
+                    // A frame in code built without line information,
+                    // such as assembly, names its function and module
+                    // only: kept, with no file.
+                    let (file, line) = it.next().and_then(file_line).unwrap_or_default();
+                    if !function.is_empty() {
                         frames.push(Frame {
                             function,
                             file,
@@ -494,11 +560,24 @@ pub fn parse_report(output: &str) -> Option<Report> {
         .position(|l| l.contains("freed by thread"))
         .map(|k| stack(start + 2 + k))
         .unwrap_or_default();
+    // "SEGV on unknown address 0x7f2a10a3f000 (pc ...", then "The signal
+    // is caused by a READ memory access."
+    let address = head
+        .split("on unknown address ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+    let access = lines.iter().skip(start + 1).take(4).find_map(|l| {
+        let rest = l.split("The signal is caused by a ").nth(1)?;
+        Some(rest.split_whitespace().next()?.to_string())
+    });
     Some(Report {
         kind,
         frames,
         freed,
         at,
+        address,
+        access,
     })
 }
 
@@ -1771,7 +1850,30 @@ fn compose(
 /// The driver's part of a harness: its inputs as arrays, `lyrik_input`,
 /// its file-scope C and its `main`.
 pub fn driver_source(d: &Driver) -> Result<String, String> {
+    driver_source_with(d, false)
+}
+
+/// The line a guarded input's placement prints, with its index and the
+/// guard page's first and past-the-end addresses.
+const GUARD_LINE: &str = "lyrik-guard";
+
+/// The driver for code the build generates: as [`driver_source`], with
+/// each input `lyrik_input` returns copied so that its last byte sits
+/// against an unmapped guard page. Code built without the sanitizer,
+/// such as assembly, then faults where it reads or writes past an
+/// input's end, and the placement prints where each guard page is.
+pub fn guarded_driver_source(d: &Driver) -> Result<String, String> {
+    driver_source_with(d, true)
+}
+
+fn driver_source_with(d: &Driver, guarded: bool) -> Result<String, String> {
     let mut out = String::from("\n/* driver */\n#line 1 \"lyrik-driver.c\"\n");
+    if guarded {
+        out.push_str(
+            "#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n\
+             #include <string.h>\n#include <unistd.h>\n#include <sys/mman.h>\n",
+        );
+    }
     let mut lens = Vec::new();
     for (i, hex) in d.inputs.iter().enumerate() {
         let clean: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1794,12 +1896,33 @@ pub fn driver_source(d: &Driver) -> Result<String, String> {
         lens.push(bytes.len());
     }
     let n = d.inputs.len();
+    let give = if guarded {
+        format!(
+            "\tstatic unsigned char *placed[{m}];\n\
+             \tif (!placed[i]) {{\n\
+             \t\tsize_t page = (size_t)sysconf(_SC_PAGESIZE);\n\
+             \t\tsize_t span = (lyrik_lens[i] + page - 1) / page * page;\n\
+             \t\tif (span == 0) span = page;\n\
+             \t\tunsigned char *m = mmap(0, span + page, PROT_READ | PROT_WRITE,\n\
+             \t\t\tMAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n\
+             \t\tif (m == MAP_FAILED || mprotect(m + span, page, PROT_NONE) != 0) {{\n\
+             \t\t\tfprintf(stderr, \"{GUARD_LINE} failed\\n\");\n\t\t\tabort();\n\t\t}}\n\
+             \t\tplaced[i] = m + span - lyrik_lens[i];\n\
+             \t\tmemcpy(placed[i], lyrik_ins[i], lyrik_lens[i]);\n\
+             \t\tfprintf(stderr, \"{GUARD_LINE} %d %p %p\\n\", i, (void *)(m + span),\n\
+             \t\t\t(void *)(m + span + page));\n\
+             \t}}\n\treturn placed[i];\n",
+            m = n.max(1)
+        )
+    } else {
+        "\treturn lyrik_ins[i];\n".to_string()
+    };
     out.push_str(&format!(
         "static const unsigned char *const lyrik_ins[{}] = {{ {} }};\n\
          static const size_t lyrik_lens[{}] = {{ {} }};\n\
          static const unsigned char *lyrik_input(int i, size_t *len) {{\n\
          \tif (i < 0 || i >= {n}) {{ *len = 0; return 0; }}\n\
-         \t*len = lyrik_lens[i];\n\treturn lyrik_ins[i];\n}}\n",
+         \t*len = lyrik_lens[i];\n{give}}}\n",
         n.max(1),
         if n == 0 {
             "0".into()
@@ -1842,7 +1965,8 @@ struct Case {
     driver_error: Option<String>,
 }
 
-/// Every C memory-safety finding the walks staged, with its driver.
+/// Every memory-safety finding the walks staged that the runner
+/// reproduces ([`is_built_memory_safety`]), with its driver.
 /// The drivers a walk staged, by the finding (or site) each names.
 fn read_drivers(walk_dir: &Path) -> HashMap<String, Result<Driver, String>> {
     let mut drivers: HashMap<String, Result<Driver, String>> = HashMap::new();
@@ -1925,7 +2049,7 @@ fn cases(staging: &Path, walks: &[String]) -> Vec<Case> {
             let Ok(f) = super::lyrik_walks::read_staged_json(&p) else {
                 continue;
             };
-            if !is_c_memory_safety(&f) {
+            if !is_built_memory_safety(&f) {
                 continue;
             }
             let id = f
@@ -2115,18 +2239,21 @@ fn header_api(preprocessed: &str, macros: &str) -> HashSet<String> {
 
 /// The full build: once per run, the target built with ASan and UBSan
 /// into the runner's directory, as static libraries. The build, or why
-/// there is none.
+/// there is none. With `asm`, a second build for code the build
+/// generates: a Perl `Configure` keeps its assembly (`no-asm` is not
+/// given), in a directory of its own; a CMake build is the one build.
 async fn full_build(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     target: &Path,
     rel: &Path,
     options: &[String],
     cache: &mut Option<Result<Build, String>>,
+    asm: bool,
 ) -> Result<Build, String> {
     if let Some(c) = cache {
         return c.clone();
     }
-    let b = rel.join("build");
+    let b = rel.join(if asm { "build-asm" } else { "build" });
     let w = format!("/workspace/{}", b.display());
     let copy = format!(
         "set -u; mkdir -p {w}/src {w}/out && cd /workspace && \
@@ -2169,9 +2296,10 @@ async fn full_build(
                 }
                 Builder::Configure => format!(
                     "{copy} && cd {w}/out && \
-                     perl ../src/Configure no-shared no-tests no-asm enable-asan enable-ubsan -d \
+                     perl ../src/Configure no-shared no-tests {no_asm}enable-asan enable-ubsan -d \
                      > ../configure.log 2>&1 && make -j8 build_libs > ../build.log 2>&1; echo built=$?; \
-                     {exports}; tail -c 300 {w}/configure.log; tail -c 300 {w}/build.log"
+                     {exports}; tail -c 300 {w}/configure.log; tail -c 300 {w}/build.log",
+                    no_asm = if asm { "" } else { "no-asm " }
                 ),
             };
             // What the build leaves for the harness to compile against.
@@ -2250,6 +2378,171 @@ fn flags_of(words: &[String], base: &str) -> String {
 
 /// The cited file's compile flags in the full build, and the libraries
 /// the build found to link.
+/// Where a case for a file that is not C is built: its directory, the
+/// options that turn the cited code on, and whether the build must keep
+/// the assembly a C build leaves out.
+struct GeneratedCase<'a> {
+    dir: &'a Path,
+    options: &'a [String],
+    asm: bool,
+}
+
+/// What a full build made from one file that is not C.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Generated {
+    /// The objects whose rules lead back to the file, by their paths in
+    /// the build.
+    objects: Vec<String>,
+    /// The files between: a generated `.s` or `.c`.
+    sources: Vec<String>,
+    /// The symbols the objects define.
+    symbols: HashSet<String>,
+}
+
+/// The rules of a makefile: each rule's targets and prerequisites, its
+/// continuation lines joined, recipes and assignments left out.
+fn make_rules(text: &str) -> Vec<(Vec<String>, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut logical = String::new();
+    for line in text.lines() {
+        if let Some(head) = line.strip_suffix('\\') {
+            logical.push_str(head);
+            logical.push(' ');
+            continue;
+        }
+        logical.push_str(line);
+        let l = std::mem::take(&mut logical);
+        if l.starts_with('\t') || l.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some((targets, prereqs)) = l.split_once(':') else {
+            continue;
+        };
+        if prereqs.starts_with('=') || targets.contains('=') || targets.trim().is_empty() {
+            continue;
+        }
+        let prereqs = prereqs.trim_start_matches(':');
+        let prereqs = prereqs.split(';').next().unwrap_or_default();
+        out.push((
+            targets.split_whitespace().map(str::to_string).collect(),
+            prereqs
+                .split_whitespace()
+                .filter(|p| *p != "|")
+                .map(str::to_string)
+                .collect(),
+        ));
+    }
+    out
+}
+
+/// Whether a target of a build rule is an object.
+fn is_object(t: &str) -> bool {
+    t.ends_with(".o") || t.ends_with(".obj")
+}
+
+/// The endings of a generated file a build compiles in turn.
+const GENERATED_SOURCES: &[&str] = &[".s", ".S", ".asm", ".c", ".h", ".inc", ".i"];
+
+/// The objects and generated sources whose rules lead back to `file`
+/// (the source's path in the target), from `rules`: a rule whose
+/// prerequisite is the file, or a source generated from it, makes a
+/// generated source or an object. A prerequisite names the file as the
+/// build does, `../src/<file>` or a path ending in `/src/<file>`.
+fn generated_from(rules: &[(Vec<String>, Vec<String>)], file: &str) -> (Vec<String>, Vec<String>) {
+    let cited = |p: &str| p == format!("../src/{file}") || p.ends_with(&format!("/src/{file}"));
+    let mut sources: Vec<String> = Vec::new();
+    let mut objects: Vec<String> = Vec::new();
+    loop {
+        let mut grew = false;
+        for (targets, prereqs) in rules {
+            if !prereqs
+                .iter()
+                .any(|p| cited(p) || sources.iter().any(|s| s == p))
+            {
+                continue;
+            }
+            for t in targets {
+                if is_object(t) {
+                    if !objects.contains(t) {
+                        objects.push(t.clone());
+                    }
+                } else if GENERATED_SOURCES.iter().any(|e| t.ends_with(e)) && !sources.contains(t) {
+                    sources.push(t.clone());
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    objects.sort();
+    sources.sort();
+    (objects, sources)
+}
+
+/// What the full build made from `file`, read off the build's own
+/// outputs: its makefile rules (a Perl `Configure`'s `Makefile`, or the
+/// `build.make` of each CMake target), the objects among them that the
+/// build left, and the symbols those objects define. `Err` says why
+/// there is nothing to map.
+async fn generated_by(
+    sandbox: &wirken_agent::sandbox::SandboxConfig,
+    target: &Path,
+    rel: &Path,
+    build: &Build,
+    file: &str,
+) -> Result<Generated, String> {
+    let out = target.join(&build.dir).join("out");
+    let makefiles: Vec<PathBuf> = match build.builder {
+        Builder::Configure => vec![out.join("Makefile")],
+        Builder::Cmake => files_named(&out, "build.make", 5_000),
+    };
+    let rules: Vec<(Vec<String>, Vec<String>)> = makefiles
+        .iter()
+        .filter_map(|m| std::fs::read_to_string(m).ok())
+        .flat_map(|t| make_rules(&t))
+        .collect();
+    let (objects, sources) = generated_from(&rules, file);
+    let objects: Vec<String> = objects
+        .into_iter()
+        .filter(|o| out.join(o).is_file())
+        .filter(|o| {
+            o.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._/+-".contains(c))
+        })
+        .collect();
+    if objects.is_empty() {
+        return Err(format!(
+            "the full build neither compiles nor generates code from {file}"
+        ));
+    }
+    let base = format!("/workspace/{}/out", build.dir.display());
+    let command = format!(
+        "cd {base} && nm --defined-only {} 2>/dev/null \
+         | awk 'NF == 3 && $2 ~ /^[TtWw]$/ {{ print $3 }}' | sort -u > generated.syms; \
+         echo mapped=$?",
+        objects.join(" ")
+    );
+    let o = exec(sandbox, target, rel, &command).await?;
+    let symbols: HashSet<String> = std::fs::read_to_string(out.join("generated.syms"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    if !o.contains("mapped=0") || symbols.is_empty() {
+        return Err(format!(
+            "the objects the full build made from {file} define no function: {}",
+            objects.join(", ")
+        ));
+    }
+    Ok(Generated {
+        objects,
+        sources,
+        symbols,
+    })
+}
+
 async fn compile_flags(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     target: &Path,
@@ -2463,6 +2756,7 @@ fn fits(kind: &str, classes: &[String]) -> bool {
     let k = kind.to_ascii_lowercase();
     let null = k == "segv" || k.contains("null pointer");
     let bounds = k.contains("buffer-overflow")
+        || k.contains("guard page")
         || k.contains("out of bounds")
         || k.contains("out-of-bounds")
         || k == "stack-overflow"
@@ -2541,6 +2835,196 @@ fn settle(
     }
 }
 
+/// The guard pages a guarded driver's placement printed: each input's
+/// index and the page's first and past-the-end addresses.
+fn guard_pages(output: &str) -> Vec<(usize, u64, u64)> {
+    let hex = |w: &str| u64::from_str_radix(w.trim_start_matches("0x"), 16).ok();
+    output
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            if w.next()? != GUARD_LINE {
+                return None;
+            }
+            Some((w.next()?.parse().ok()?, hex(w.next()?)?, hex(w.next()?)?))
+        })
+        .collect()
+}
+
+/// What one run's output shows for code the build generated from the
+/// cited file: the report's kind, where it landed and in which function.
+/// A report lands when a frame of its stack, or of the stack that freed
+/// the memory, is a function an object made from the file defines, or a
+/// line of a source generated from it. A SEGV on the guard page after an
+/// input is a read or a write past that input's end, and is named so.
+fn judge_generated(output: &str, made: &Generated) -> Result<(String, String, String), String> {
+    let Some(r) = parse_report(output) else {
+        return Err(if output.contains("lyrik-exit=124") {
+            "the harness timed out with no sanitizer report".into()
+        } else {
+            "the harness ran with no sanitizer report".into()
+        });
+    };
+    let landed = r.frames.iter().chain(&r.freed).find(|f| {
+        made.symbols.contains(&f.function) || (!f.file.is_empty() && made.sources.contains(&f.file))
+    });
+    let Some(frame) = landed else {
+        return Err(format!(
+            "a {} report, not in code the build generated: {}",
+            r.kind,
+            r.frames
+                .iter()
+                .take(3)
+                .map(|f| if f.file.is_empty() {
+                    f.function.clone()
+                } else {
+                    format!("{} {}:{}", f.function, f.file, f.line)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    };
+    let mut kind = r.kind.clone();
+    if kind == "SEGV"
+        && let Some(addr) = r.address
+        && let Some((i, _, _)) = guard_pages(output)
+            .into_iter()
+            .find(|(_, lo, hi)| *lo <= addr && addr < *hi)
+    {
+        kind = format!(
+            "SEGV on the guard page after input {i} ({})",
+            r.access.as_deref().unwrap_or("unknown access")
+        );
+    }
+    let location = if frame.file.is_empty() {
+        frame.function.clone()
+    } else {
+        format!("{}:{}", frame.file, frame.line)
+    };
+    Ok((kind, location, frame.function.clone()))
+}
+
+/// A built harness's record for code the build generated, from its two
+/// runs, under the rules of [`settle`]: the report lands in that code,
+/// is of a kind that shows a defect of the finding's classes, and the
+/// replay in a fresh container shows the same kind at the same place.
+fn settle_generated(
+    mut ex: Executed,
+    first: &str,
+    replay: &str,
+    made: &Generated,
+    classes: &[String],
+) -> Executed {
+    match judge_generated(first, made) {
+        Ok((kind, location, function)) => {
+            ex.kind = Some(kind.clone());
+            ex.location = Some(location.clone());
+            ex.function = Some(function.clone());
+            if !fits(&kind, classes) {
+                let why = format!(
+                    "a {kind} report in `{function}`, which does not show a {} defect",
+                    classes.join(" or ")
+                );
+                return ex.not_reproduced(why);
+            }
+            let why = match judge_generated(replay, made) {
+                Ok((k2, l2, _)) if k2 == kind && l2 == location => {
+                    ex.status = "reproduced".into();
+                    ex.replay = Some("agreed".into());
+                    return ex;
+                }
+                Ok((k2, l2, _)) => format!("the replay disagreed: {k2} at {l2}"),
+                Err(why) => format!("the replay disagreed: {why}"),
+            };
+            ex.replay = Some(why.clone());
+            ex.not_reproduced(why)
+        }
+        Err(why) => ex.not_reproduced(why),
+    }
+}
+
+/// Whether `inc`, a header a driver names, is a plain relative path to a
+/// header of the build's include directories.
+fn header_of_build(target: &Path, build: &Build, inc: &str) -> bool {
+    let plain = !inc.is_empty()
+        && inc
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/+-".contains(c))
+        && Path::new(inc)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    let root = target.join(&build.dir);
+    plain
+        && [root.join("out/include"), root.join("src/include")]
+            .iter()
+            .any(|d| d.join(inc).is_file())
+}
+
+/// The executed reproduction of a finding in a file that is not C: the
+/// full build that keeps the code the build generates, what it made
+/// from the file, and the driver, through the public API, built against
+/// it with guarded inputs. There is no extraction for such a file.
+#[allow(clippy::too_many_arguments)]
+async fn run_generated(
+    sandbox: &wirken_agent::sandbox::SandboxConfig,
+    target: &Path,
+    rel_dir: &Path,
+    case: &GeneratedCase<'_>,
+    cache: &mut Option<Result<Build, String>>,
+    mut ex: Executed,
+    driver: &Driver,
+    classes: &[String],
+) -> Executed {
+    let (dir, options, asm) = (case.dir, case.options, case.asm);
+    let file = ex.file.clone();
+    let build = match full_build(sandbox, target, rel_dir, options, cache, asm).await {
+        Ok(b) => b,
+        Err(why) => return ex.not_reproduced(format!("full build: {why}")),
+    };
+    let made = match generated_by(sandbox, target, rel_dir, &build, &file).await {
+        Ok(g) => g,
+        Err(why) => return ex.not_reproduced(format!("full build: {why}")),
+    };
+    ex.generated = made.sources.iter().chain(&made.objects).cloned().collect();
+    if let Err(why) = check_api(driver, "", &build.api) {
+        return ex.not_reproduced(format!("full build: {why}"));
+    }
+    if let Some(bad) = driver
+        .includes
+        .iter()
+        .find(|i| !header_of_build(target, &build, i))
+    {
+        return ex.not_reproduced(format!(
+            "full build: the driver includes `{bad}`, which is not a header of the build's \
+             include directories"
+        ));
+    }
+    let tail = match guarded_driver_source(driver) {
+        Ok(t) => t,
+        Err(why) => return ex.not_reproduced(why),
+    };
+    let src: String = driver
+        .includes
+        .iter()
+        .map(|i| format!("#include <{i}>\n"))
+        .chain(std::iter::once(tail))
+        .collect();
+    let _ = std::fs::write(target.join(dir).join("harness.c"), &src);
+    let w = format!("/workspace/{}", build.dir.display());
+    let flags = format!("-I{w}/out/include -I{w}/src/include -I{w}/out -I{w}/src");
+    let link = format!(
+        "-Wl,--start-group $(find {w}/out -name '*.a') -Wl,--end-group -lz -lpthread -ldl -lm"
+    );
+    ex.path = Some("full_build".into());
+    match build_and_run(sandbox, target, dir, &flags, &link).await {
+        Ok((first, replay)) => settle_generated(ex, &first, &replay, &made, classes),
+        Err(why) => {
+            ex.path = None;
+            ex.not_reproduced(format!("full build: {why}"))
+        }
+    }
+}
+
 /// Run every C memory-safety finding's driver and write the results to
 /// `staging/executed.json`. `exec_reason` is why exec cannot run, when it
 /// cannot: every case is then not reproduced with it.
@@ -2558,6 +3042,7 @@ pub async fn run(
         .map(|r| r.join("staging").join(CEXEC_DIR))
         .unwrap_or_else(|_| PathBuf::from(CEXEC_DIR));
     let mut build_cache: Option<Result<Build, String>> = None;
+    let mut asm_cache: Option<Result<Build, String>> = None;
     let mut out = Vec::new();
     let mut cases = cases(&staging, walks);
     cases.extend(site_cases(&staging, sites));
@@ -2565,7 +3050,8 @@ pub async fn run(
     let options = guard_options(target, &files);
     for (n, case) in cases.into_iter().enumerate() {
         let mut ex = Executed::new(&case.walk, &case.stable_id, &case.file, case.line);
-        if let Some((f, _, _)) = cited_function(target, &case.file, case.line) {
+        let c_file = is_c_file(&case.file);
+        if c_file && let Some((f, _, _)) = cited_function(target, &case.file, case.line) {
             ex.function = Some(f);
         }
         let driver = match (&case.driver, exec_reason) {
@@ -2583,6 +3069,41 @@ pub async fn run(
             }
             (Some(d), None) => d.clone(),
         };
+        if !c_file {
+            let dir = rel_dir.join(format!("case-{n:03}"));
+            if std::fs::create_dir_all(target.join(&dir)).is_err() {
+                out.push(ex.not_reproduced("the runner could not make its directory"));
+                continue;
+            }
+            // A Perl Configure's C build has no assembly: the build that
+            // keeps it serves code the build generates. A CMake build is
+            // the one build.
+            let asm = matches!(builder(target), Some(Builder::Configure));
+            let cache = if asm {
+                &mut asm_cache
+            } else {
+                &mut build_cache
+            };
+            let generated = GeneratedCase {
+                dir: &dir,
+                options: &options,
+                asm,
+            };
+            out.push(
+                run_generated(
+                    sandbox,
+                    target,
+                    &rel_dir,
+                    &generated,
+                    cache,
+                    ex,
+                    &driver,
+                    &case.classes,
+                )
+                .await,
+            );
+            continue;
+        }
         let Some((mut function, mut s, mut e)) = cited_function(target, &case.file, case.line)
         else {
             out.push(ex.not_reproduced(format!("no function holds {}:{}", case.file, case.line)));
@@ -2602,7 +3123,7 @@ pub async fn run(
         }
         // The full build, then the extraction.
         let mut attempt: Option<(&'static str, String, String, String)> = None;
-        match full_build(sandbox, target, &rel_dir, &options, &mut build_cache).await {
+        match full_build(sandbox, target, &rel_dir, &options, &mut build_cache, false).await {
             Ok(build) => match check_api(&driver, &function, &build.api) {
                 Err(why) => ex.attempts.push(format!("full build: {why}")),
                 Ok(()) => {
@@ -2774,7 +3295,15 @@ pub fn driver_section(walk_name: &str) -> String {
          exec sandbox, then again in a fresh container. The finding is reproduced only \
          when a sanitizer report of a kind that shows its class lands in the cited \
          function or a function it calls; a model, a copy of the function or your own run \
-         does not count.\n",
+         does not count.\n\
+         - A finding of such a class in a file the build compiles or generates code from \
+         that is not C (a perlasm `.pl`, an `.S`, a `.c.in` template) gets a driver too, \
+         for the full build only: `call` drives the generated code through the target's \
+         public API, and `includes` lists the public headers it needs by include path \
+         (`[\"openssl/evp.h\"]`). Each input `lyrik_input` returns ends against an \
+         unmapped guard page, so a read or write past its end faults where it happens. \
+         The finding is reproduced when the report lands in code the build generated \
+         from the cited file.\n",
         classes = MEMORY_SAFETY_CLASSES.join("`, `")
     )
 }
@@ -2800,14 +3329,15 @@ pub fn summary_line(e: &Executed) -> String {
     }
 }
 
-/// Stamp a C memory-safety finding with its executed reproduction.
+/// Stamp a memory-safety finding the runner reproduces with its executed
+/// reproduction.
 /// Its evidence is `observed` only when the runner's harness reproduced
 /// it and the replay in a fresh container agreed; otherwise `reasoned`,
 /// whatever the walks' own reproductions said. A finding merged from
 /// several takes the first reproduced record of any member, else the
 /// first record. Other findings are left as they are.
 pub fn stamp_executed(finding: &mut serde_json::Value, executed: &[Executed]) {
-    if !is_c_memory_safety(finding) {
+    if !is_built_memory_safety(finding) {
         return;
     }
     let members: Vec<(Option<String>, String)> =
@@ -2890,6 +3420,7 @@ mod tests {
             call: call.into(),
             inputs: Vec::new(),
             callbacks: String::new(),
+            includes: Vec::new(),
         }
     }
 
@@ -2987,6 +3518,7 @@ lyrik-exit=1
             call: "size_t n; const unsigned char *p = lyrik_input(0, &n); (void)p;".into(),
             inputs: vec!["0b 00 64".into(), "".into()],
             callbacks: String::new(),
+            includes: Vec::new(),
         };
         let s = driver_source(&d).unwrap();
         assert!(s.contains("lyrik_in_0[] = { 0x0b, 0x00, 0x64 }"), "{s}");
@@ -3785,5 +4317,231 @@ int resize(buffer_st *b, size_t n)
         assert!(c.contains("fast_unwind_on_malloc=0"), "{c}");
         assert!(c.contains("halt_on_error=1"));
         assert!(c.starts_with("cd /workspace/x && "));
+    }
+
+    /// A finding of a memory-safety class goes to the runner in a C file
+    /// and in a file a C build compiles or generates code from; in any
+    /// other file, or of another class, it does not.
+    #[test]
+    fn a_generator_file_finding_goes_to_the_runner() {
+        let f = |file: &str, class: &str| serde_json::json!({"location": {"file": file, "line_start": 3}, "framing": [class]});
+        assert!(is_built_memory_safety(&f("lib/a.c", "heap_overflow")));
+        for file in [
+            "crypto/aes/asm/aes-cfb-avx512.pl",
+            "crypto/x86_64cpuid.S",
+            "lib/a.s",
+            "ssl/foo.c.in",
+        ] {
+            assert!(
+                is_built_memory_safety(&f(file, "out_of_bounds_read")),
+                "{file}"
+            );
+            assert!(
+                !is_c_memory_safety(&f(file, "out_of_bounds_read")),
+                "{file}"
+            );
+        }
+        assert!(!is_built_memory_safety(&f(
+            "tools/x.py",
+            "out_of_bounds_read"
+        )));
+        assert!(!is_built_memory_safety(&f("a.pl", "injection")));
+    }
+
+    /// The build's own rules map the objects it made back to the file
+    /// they came from: a Perl Configure's Makefile (a perlasm script to
+    /// a `.s`, the `.s` to an object), and a CMake target's
+    /// `build.make` (an assembly file compiled directly). Continuation
+    /// lines, recipes and assignments are not rules.
+    #[test]
+    fn the_build_rules_map_objects_back_to_the_generator() {
+        let makefile = "\
+PERLASM_SCHEME=elf64\n\
+CFLAGS := -g\n\
+libcrypto.a: crypto/aes/libcrypto-lib-aes-cfb-avx512.o \\\n\
+    crypto/aes/libcrypto-lib-aes_cfb.o\n\
+\t$(AR) $(ARFLAGS) libcrypto.a crypto/aes/libcrypto-lib-aes-cfb-avx512.o\n\
+crypto/aes/libcrypto-lib-aes-cfb-avx512.o: crypto/aes/aes-cfb-avx512.s\n\
+\t$(CC) $(LIB_CFLAGS) -c -o $@ crypto/aes/aes-cfb-avx512.s\n\
+crypto/aes/aes-cfb-avx512.s: ../src/crypto/aes/asm/aes-cfb-avx512.pl \n\
+\tCC=\"$(CC)\" $(PERL) ../src/crypto/aes/asm/aes-cfb-avx512.pl \"$(PERLASM_SCHEME)\" $@\n\
+crypto/aes/libcrypto-lib-aes_cfb.o: ../src/crypto/aes/aes_cfb.c\n\
+\t$(CC) -c -o $@ ../src/crypto/aes/aes_cfb.c\n";
+        let rules = make_rules(makefile);
+        assert_eq!(
+            generated_from(&rules, "crypto/aes/asm/aes-cfb-avx512.pl"),
+            (
+                vec!["crypto/aes/libcrypto-lib-aes-cfb-avx512.o".to_string()],
+                vec!["crypto/aes/aes-cfb-avx512.s".to_string()]
+            )
+        );
+        assert_eq!(
+            generated_from(&rules, "crypto/aes/aes_cfb.c").0,
+            vec!["crypto/aes/libcrypto-lib-aes_cfb.o".to_string()]
+        );
+        assert_eq!(
+            generated_from(&rules, "crypto/aes/asm/other.pl"),
+            (Vec::new(), Vec::new())
+        );
+
+        let cmake = "\
+lib/CMakeFiles/z.dir/foo.S.o: lib/CMakeFiles/z.dir/flags.make\n\
+lib/CMakeFiles/z.dir/foo.S.o: /workspace/x/build/src/lib/foo.S\n\
+lib/CMakeFiles/z.dir/foo.S.o: lib/CMakeFiles/z.dir/compiler_depend.ts\n\
+\tcd /workspace/x/build/out/lib && cc -o CMakeFiles/z.dir/foo.S.o -c /workspace/x/build/src/lib/foo.S\n";
+        assert_eq!(
+            generated_from(&make_rules(cmake), "lib/foo.S").0,
+            vec!["lib/CMakeFiles/z.dir/foo.S.o".to_string()]
+        );
+    }
+
+    /// A SEGV in assembly: the frame names its function and module and no
+    /// line, and is kept; the fault's address and access are read. On the
+    /// guard page after an input it is a read past that input's end, and
+    /// lands when the function is one the cited file's objects define.
+    #[test]
+    fn a_fault_on_a_guard_page_in_generated_code_is_an_out_of_bounds_access() {
+        const SEGV: &str = "lyrik-guard 0 0x7f2a10a40000 0x7f2a10a41000\n\
+==9==ERROR: AddressSanitizer: SEGV on unknown address 0x7f2a10a40002 (pc 0x55d1 bp 0x7ffd sp 0x7ffc T0)\n\
+==9==The signal is caused by a READ memory access.\n\
+    #0 0x55d1 in ossl_aes_cfb128_vaes_enc (/workspace/r/cexec/case-000/harness+0x2d4a1)\n\
+    #1 0x55d2 in aes_cfb128_cipher /workspace/r/cexec/build-asm/src/providers/implementations/ciphers/cipher_aes_hw.c:120:5\n\
+    #2 0x55d3 in main lyrik-driver.c:9\n\
+lyrik-exit=1\n";
+        let r = parse_report(SEGV).unwrap();
+        assert_eq!(r.kind, "SEGV");
+        assert_eq!(r.address, Some(0x7f2a10a40002));
+        assert_eq!(r.access.as_deref(), Some("READ"));
+        assert_eq!(r.frames[0].function, "ossl_aes_cfb128_vaes_enc");
+        assert_eq!(r.frames[0].file, "");
+        assert_eq!(
+            r.frames[1].file,
+            "providers/implementations/ciphers/cipher_aes_hw.c"
+        );
+        assert_eq!(guard_pages(SEGV), vec![(0, 0x7f2a10a40000, 0x7f2a10a41000)]);
+
+        let made = Generated {
+            objects: vec!["crypto/aes/libcrypto-lib-aes-cfb-avx512.o".into()],
+            sources: vec!["crypto/aes/aes-cfb-avx512.s".into()],
+            symbols: ["ossl_aes_cfb128_vaes_enc", "ossl_aes_cfb128_vaes_dec"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        };
+        let (kind, location, function) = judge_generated(SEGV, &made).unwrap();
+        assert_eq!(kind, "SEGV on the guard page after input 0 (READ)");
+        assert_eq!(location, "ossl_aes_cfb128_vaes_enc");
+        assert_eq!(function, "ossl_aes_cfb128_vaes_enc");
+        let read = vec!["out_of_bounds_read".to_string()];
+        assert!(fits(&kind, &read));
+
+        // The same fault off any guard page shows a null dereference only.
+        let off = SEGV.replace("0x7f2a10a40002", "0x000000000010");
+        let (kind, _, _) = judge_generated(&off, &made).unwrap();
+        assert_eq!(kind, "SEGV");
+        assert!(!fits(&kind, &read));
+
+        // A report in code the file did not generate does not land.
+        let elsewhere = Generated {
+            symbols: ["ossl_aes_gcm_enc"].into_iter().map(String::from).collect(),
+            ..made.clone()
+        };
+        assert!(
+            judge_generated(SEGV, &elsewhere)
+                .unwrap_err()
+                .contains("not in code the build generated")
+        );
+        // A frame on a line of the generated source lands too.
+        let lined = SEGV.replace(
+            "(/workspace/r/cexec/case-000/harness+0x2d4a1)",
+            "/workspace/r/cexec/build-asm/out/crypto/aes/aes-cfb-avx512.s:512",
+        );
+        let by_line = Generated {
+            symbols: HashSet::new(),
+            ..made.clone()
+        };
+        assert_eq!(
+            judge_generated(&lined, &by_line).unwrap().1,
+            "crypto/aes/aes-cfb-avx512.s:512"
+        );
+
+        // Two runs that agree reproduce it; a replay that faults
+        // elsewhere does not.
+        let ex = Executed::new(
+            "fuzz-walk",
+            "oob::a.pl:503",
+            "crypto/aes/asm/aes-cfb-avx512.pl",
+            503,
+        );
+        let settled = settle_generated(ex.clone(), SEGV, SEGV, &made, &read);
+        assert!(settled.reproduced(), "{settled:?}");
+        assert_eq!(settled.replay.as_deref(), Some("agreed"));
+        let disagreed = settle_generated(ex, SEGV, &off, &made, &read);
+        assert!(!disagreed.reproduced());
+        assert!(disagreed.reason.unwrap().contains("the replay disagreed"));
+    }
+
+    /// The guarded driver places each input so that its last byte sits
+    /// against an unmapped page, and says where the page is. Built and
+    /// run where a C compiler is: a read one byte past the input faults
+    /// on that page, and a read of its last byte does not.
+    #[test]
+    fn a_guarded_input_ends_against_an_unmapped_page() {
+        let driver = |call: &str| Driver {
+            finding: "f".into(),
+            call: call.into(),
+            inputs: vec!["010203".into()],
+            callbacks: String::new(),
+            includes: Vec::new(),
+        };
+        let src = guarded_driver_source(&driver("")).unwrap();
+        assert!(
+            src.contains("mprotect(") && src.contains("lyrik-guard %d %p %p"),
+            "{src}"
+        );
+        assert!(!driver_source(&driver("")).unwrap().contains("mmap("));
+
+        if std::process::Command::new("cc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: no C compiler on this host");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let run = |call: &str| {
+            let c = dir.path().join("h.c");
+            std::fs::write(&c, guarded_driver_source(&driver(call)).unwrap()).unwrap();
+            let bin = dir.path().join("h");
+            let built = std::process::Command::new("cc")
+                .arg("-o")
+                .arg(&bin)
+                .arg(&c)
+                .output()
+                .unwrap();
+            assert!(
+                built.status.success(),
+                "{}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            std::process::Command::new(&bin).output().unwrap()
+        };
+        let read = "size_t n; const unsigned char *p = lyrik_input(0, &n); \
+                    volatile unsigned char x = p[n - 1 + OFF]; (void)x;";
+        let inside = run(&read.replace("OFF", "0"));
+        assert!(inside.status.success(), "{inside:?}");
+        assert_eq!(
+            guard_pages(&String::from_utf8_lossy(&inside.stderr)).len(),
+            1
+        );
+        let past = run(&read.replace("OFF", "1"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(past.status.signal(), Some(11), "{past:?}");
+        }
+        #[cfg(not(unix))]
+        assert!(!past.status.success());
     }
 }
