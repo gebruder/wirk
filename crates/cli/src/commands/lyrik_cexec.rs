@@ -1950,6 +1950,17 @@ fn driver_source_with(d: &Driver, guarded: bool) -> Result<String, String> {
     ));
     out.push_str(&d.callbacks);
     out.push_str("\nint main(void)\n{\n");
+    // The reach value, printed by the harness itself as its first act: a
+    // harness that runs at all has reached its attack, and one that never
+    // started prints nothing.
+    out.push_str(
+        "\t{\n\t\textern char *getenv(const char *);\n\
+         \t\textern long write(int, const void *, unsigned long);\n\
+         \t\tconst char *lyrik_reach = getenv(\"LYRIK_REACHED\");\n\
+         \t\tif (lyrik_reach) {\n\t\t\tunsigned long n = 0;\n\
+         \t\t\twhile (lyrik_reach[n]) n++;\n\
+         \t\t\twrite(1, lyrik_reach, n);\n\t\t\twrite(1, \"\\n\", 1);\n\t\t}\n\t}\n",
+    );
     out.push_str(&d.call);
     out.push_str("\n\treturn 0;\n}\n");
     Ok(out)
@@ -2663,10 +2674,12 @@ const SANITIZER_ENV: &str = "ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:allocat
 pub const RERUN_FILE: &str = "rerun.sh";
 
 /// A case's rerun script: run from the root of a copy of the project, it
-/// makes the harness from the copy's own source (`prepare`), prints the
-/// reach value once the harness is built and about to run, and runs it
-/// under the sanitizers, exiting with the harness's status. A build that
-/// fails prints no reach value: the run never reached its attack.
+/// makes the harness from the copy's own source (`prepare`) in a directory
+/// of its own under the case directory, one per copy (the sandbox's `/tmp`
+/// does not run programs), and runs it under the sanitizers, exiting with
+/// the harness's status. The harness prints the reach value itself as its
+/// first act, so a build that fails or a harness that never starts prints
+/// none: the run never reached its attack.
 fn rerun_script(
     stable_id: &str,
     case: &str,
@@ -2680,13 +2693,13 @@ fn rerun_script(
          # The runner's harness for {stable_id}, rebuilt from the copy it runs in.\n\
          set -u\n\
          copy=$(pwd)\n\
-         t=$(mktemp -d)\n\
+         t=/workspace/{case}/run-$(printf '%s' \"$copy\" | cksum | cut -d' ' -f1)\n\
+         rm -rf \"$t\" && mkdir -p \"$t\" || exit 2\n\
          if ! {{ {prepare} && cc {SANITIZE} -O0 -w {flags} -c \"$t/harness.c\" -o \"$t/harness.o\" \
          && cc {SANITIZE} \"$t/harness.o\" {link_first} $( [ -f /workspace/{case}/stubs.o ] && \
          echo /workspace/{case}/stubs.o ) -Wl,--allow-multiple-definition {link} -o \"$t/harness\"; }} \
          > \"$t/build.log\" 2>&1; then\n\
          \thead -5 \"$t/build.log\" >&2\n\texit 2\nfi\n\
-         echo \"$LYRIK_REACHED\"\n\
          cd \"$t\" && {SANITIZER_ENV} timeout {RUN_SECONDS} ./harness\n"
     )
 }
@@ -4889,9 +4902,20 @@ lyrik-exit=1\n";
              #include \"'\"$copy\"'/lib/vauth/gsasl.c\"|"
         ), "{script}");
         let built = script.find("-o \"$t/harness\"").unwrap();
-        let reach = script.find("echo \"$LYRIK_REACHED\"").unwrap();
         let run = script.find("./harness").unwrap();
-        assert!(built < reach && reach < run, "{script}");
+        assert!(built < run, "{script}");
+        assert!(
+            !script.contains("echo \"$LYRIK_REACHED\""),
+            "the harness prints it, not the script"
+        );
+        assert!(
+            script.contains("t=/workspace/.lyrik/state/runs/r/staging/cexec/case-000/run-"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("mktemp"),
+            "the sandbox's /tmp runs no program"
+        );
         assert!(
             script.contains("exit 2"),
             "a failed build prints no reach value"

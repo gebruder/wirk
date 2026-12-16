@@ -1906,9 +1906,11 @@ an out-of-bounds class. `generated` lists the generated sources and objects.
 harness from that copy's own source (for a C file, the harness's include of
 the cited file is pointed at the copy's; for a generated file, the build's own
 `make -n` commands remake the objects from the copy's generator and they are
-linked ahead of the libraries), prints the value of `LYRIK_REACHED` once the
-harness is built, and runs it under the sanitizers with its exit status. A
-build that fails exits 2 without the value. A finding whose executed
+linked ahead of the libraries) in a directory of its own under the case
+directory, one per copy (the sandbox's `/tmp` runs no program), and runs it
+under the sanitizers with its exit status. The harness prints the value of
+`LYRIK_REACHED` itself, as the first thing `main` does, so a build that fails
+(exit 2) or a harness that never starts prints none. A finding whose executed
 reproduction is `reproduced`, with the replay `agreed` and a `rerun`, is
 confirmed for the defender fix step with the rerun as its reproduction, so
 the arms run the runner's harness in the baseline, patched and reverted
