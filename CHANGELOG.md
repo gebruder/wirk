@@ -12,6 +12,11 @@ tagged.
 
 ### Changed
 
+- A Lyrik harness prints `LYRIK_REACHED` when it arrives at its attack and a
+  second fresh value, `LYRIK_ASSERTED`, immediately before its verdict; an
+  `exec` row records `asserted` beside `reached`. A patched run the target
+  ended between the two is held as `refused_by_target`, so a fix that refuses
+  by throwing is credited ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - A Lyrik finding the runner reproduced under a sanitizer on the full build,
   with the replay agreeing, goes to the defender fix step; its harness, rebuilt
   from each copy by a `rerun.sh` beside it, is the reproduction arm's proof of

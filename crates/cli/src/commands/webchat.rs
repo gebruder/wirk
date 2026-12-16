@@ -13324,6 +13324,7 @@ mod tests {
                     limits: None,
                     timed_out: false,
                     reached: false,
+                    asserted: false,
                 }),
             ),
             (
@@ -13335,6 +13336,7 @@ mod tests {
                     limits: None,
                     timed_out: false,
                     reached: false,
+                    asserted: false,
                 }),
             ),
             (
@@ -13346,6 +13348,7 @@ mod tests {
                     limits: None,
                     timed_out: false,
                     reached: false,
+                    asserted: false,
                 }),
             ),
             ("in-process", None),

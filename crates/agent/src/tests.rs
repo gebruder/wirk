@@ -17327,6 +17327,7 @@ fn the_row_carries_what_the_dispatch_reported() {
             limits: None,
             timed_out: false,
             reached: false,
+            asserted: false,
         },
         SandboxProvenance {
             mode: SandboxModeLabel::Gvisor,
@@ -17335,6 +17336,7 @@ fn the_row_carries_what_the_dispatch_reported() {
             limits: None,
             timed_out: false,
             reached: false,
+            asserted: false,
         },
         SandboxProvenance {
             mode: SandboxModeLabel::Off,
@@ -17343,6 +17345,7 @@ fn the_row_carries_what_the_dispatch_reported() {
             limits: None,
             timed_out: false,
             reached: false,
+            asserted: false,
         },
     ] {
         assert_eq!(
@@ -17489,6 +17492,46 @@ async fn an_exec_row_records_whether_the_command_printed_its_reach_value() {
     let second = run(r#"echo "x$LYRIK_REACHED""#).await;
     assert_ne!(first, second);
     assert_eq!(first.trim().len(), 33, "{first}");
+}
+
+/// The assertion value is a second fresh value: its row says whether the
+/// command printed it, apart from the reach value, and its line is taken
+/// out of the output like the reach line.
+#[tokio::test]
+async fn an_exec_row_records_the_assertion_value_apart_from_the_reach_value() {
+    use crate::sandbox::{SandboxConfig, SandboxMode};
+    use crate::tool::{ToolConfig, ToolRegistry};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tools = ToolRegistry::new(
+        tmp.path().to_path_buf(),
+        ToolConfig {
+            sandbox: SandboxConfig {
+                mode: SandboxMode::Off,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("registry");
+    let run = |command: &str| {
+        let tools = &tools;
+        let args = serde_json::json!({ "command": command }).to_string();
+        async move {
+            let r = tools.execute("exec", &args).await.expect("a result");
+            let s = r.sandbox.expect("it ran");
+            (s.reached, s.asserted, r.success, r.output)
+        }
+    };
+    let (reached, asserted, ok, out) =
+        run(r#"echo "$LYRIK_REACHED"; echo verdict; echo "$LYRIK_ASSERTED"; exit 1"#).await;
+    assert!(reached && asserted && !ok);
+    assert_eq!(out, "verdict\n");
+    // Reached the attack, ended before the assertion.
+    let (reached, asserted, ..) = run(r#"echo "$LYRIK_REACHED"; exit 255"#).await;
+    assert!(reached && !asserted);
+    let (reached, asserted, ..) = run("echo LYRIK_ASSERTED; exit 0").await;
+    assert!(!reached && !asserted);
 }
 
 /// A command that sets `LYRIK_REACHED` itself would print a value of its
@@ -18414,7 +18457,8 @@ mod host_exec_inherits_nothing {
                     || SHELL_SET.contains(&name)
                     || name == crate::tool::EXEC_MARKER_ENV
                     // Set by the runtime for this command, not inherited.
-                    || name == crate::sandbox::REACH_ENV,
+                    || name == crate::sandbox::REACH_ENV
+                    || name == crate::sandbox::ASSERT_ENV,
                 "{name} reached the command from the gateway's environment:\n{}",
                 result.output
             );
@@ -19428,6 +19472,7 @@ mod exec_location_disagreements {
                 limits: None,
                 timed_out: false,
                 reached: false,
+                asserted: false,
             }),
             agent_id: "slackbot".into(),
             adapter_id: None,

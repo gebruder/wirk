@@ -772,6 +772,14 @@ pub struct SandboxProvenance {
     /// the value is on no row. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reached: bool,
+    /// The command printed, on a line of its own on stdout, the value
+    /// this `exec` was given under `LYRIK_ASSERTED`: a defect-showing
+    /// harness's line immediately before it exits with its assertion's
+    /// verdict, apart from `reached`, which marks its arrival at the
+    /// attack. Taken out of `output` like the reach line. Absent when
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asserted: bool,
 }
 
 /// Non-default limits an `exec` ran under.

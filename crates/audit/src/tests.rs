@@ -3856,6 +3856,7 @@ fn every_session_event() -> Vec<SessionEvent> {
                 limits: None,
                 timed_out: false,
                 reached: false,
+                asserted: false,
             },
             agent_id: String::new(),
             adapter_id: None,

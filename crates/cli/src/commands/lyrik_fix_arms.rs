@@ -82,6 +82,10 @@ pub struct Observed {
     /// run record says. Never read from the output.
     #[serde(default)]
     pub reached: bool,
+    /// Whether the command printed its assertion value, as the result
+    /// row's run record says.
+    #[serde(default)]
+    pub asserted: bool,
 }
 
 /// The `exec` calls in `events`, in order, each with the result the
@@ -125,6 +129,7 @@ pub fn observed_execs<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
                         ran: sandbox.is_some(),
                         timed_out: sandbox.as_ref().is_some_and(|s| s.timed_out),
                         reached: sandbox.as_ref().is_some_and(|s| s.reached),
+                        asserted: sandbox.as_ref().is_some_and(|s| s.asserted),
                     });
                 }
             }
@@ -152,6 +157,8 @@ pub enum Run {
         seq: usize,
         /// Whether it printed its reach value.
         reached: bool,
+        /// Whether it printed its assertion value.
+        asserted: bool,
     },
 }
 
@@ -184,6 +191,7 @@ impl Log<'_> {
             output: first.output.clone(),
             seq: first.seq,
             reached: first.reached,
+            asserted: first.asserted,
         }
     }
 }
@@ -200,8 +208,62 @@ fn refused(o: &Observed) -> bool {
 pub enum Poc {
     Shown,
     NotShown,
+    /// It reached its attack step and the code it attacked ended the run
+    /// before the assertion: an exception, an exit, a refusal. Read only
+    /// for a command that follows the assertion contract.
+    Refused,
     Inconclusive(String),
     NotRun(String),
+}
+
+/// Whether any of `runs` printed its assertion value: the command follows
+/// the contract in which the reach value marks the attack and the
+/// assertion value the verdict, so a run that reached the attack and
+/// never asserted was ended by the target.
+pub fn asserts(runs: &[&Run]) -> bool {
+    runs.iter()
+        .any(|r| matches!(r, Run::Done { asserted: true, .. }))
+}
+
+/// What a run showed, under the assertion contract when `contract` is
+/// set: reached and asserted, its exit status decides; reached and not
+/// asserted, with a non-zero exit, the target refused the attack; reached
+/// and not asserted with a zero exit says nothing. Without the contract,
+/// as [`poc`] reads it.
+pub fn poc_under(run: &Run, contract: bool) -> Poc {
+    match run {
+        Run::Done {
+            success,
+            reached: true,
+            asserted: false,
+            ..
+        } if contract => {
+            if *success {
+                Poc::Inconclusive(format!(
+                    "it reached its attack and exited zero without printing its {ASSERTED} value"
+                ))
+            } else {
+                Poc::Refused
+            }
+        }
+        other => poc(other),
+    }
+}
+
+/// The variable whose value a harness prints immediately before it exits
+/// with its assertion's verdict.
+pub const ASSERTED: &str = wirken_agent::sandbox::ASSERT_ENV;
+
+/// A refusal where the defect must show, the baseline or the reverted
+/// copy: the attack did not get through there, so nothing is shown.
+fn refusal_where_shown(p: Poc, side: &str) -> Poc {
+    match p {
+        Poc::Refused => Poc::Inconclusive(format!(
+            "it reached its attack and the target refused it before the assertion in the {side} \
+             copy, so the defect was not shown there"
+        )),
+        other => other,
+    }
 }
 
 pub fn poc(run: &Run) -> Poc {
@@ -996,6 +1058,7 @@ fn poc_word(p: &Poc) -> String {
     match p {
         Poc::Shown => "shown".into(),
         Poc::NotShown => "not_shown".into(),
+        Poc::Refused => "refused_by_target".into(),
         Poc::Inconclusive(why) | Poc::NotRun(why) => why.clone(),
     }
 }
@@ -1125,6 +1188,7 @@ fn as_run(o: &Observed) -> Run {
             output: o.output.clone(),
             seq: o.seq,
             reached: o.reached,
+            asserted: o.asserted,
         }
     }
 }
@@ -1203,7 +1267,12 @@ pub fn reproduction_arm(log: &Log, layout: &Layout, command: &str, revision: &st
         (Some(r), Some(again)) => *again > r,
         _ => false,
     };
-    let (b, p, r) = (poc(&b_run), poc(&p_run), poc(&r_run));
+    let contract = asserts(&[&b_run, &p_run, &r_run]);
+    let (b, p, r) = (
+        refusal_where_shown(poc_under(&b_run, contract), "baseline"),
+        poc_under(&p_run, contract),
+        refusal_where_shown(poc_under(&r_run, contract), "reverted"),
+    );
     ran_any |= [&b, &p, &r].iter().any(|o| !matches!(o, Poc::NotRun(_)));
     if seq_of(&b_run).is_some() && seq_of(&b_run) < base_ready {
         reasons.push("the baseline copy was run before it was extracted".into());
@@ -1281,11 +1350,12 @@ fn patch_in_at(log: &Log, layout: &Layout, seq: usize) -> bool {
     put_in.is_some() && put_in > last(&layout.revert())
 }
 
-/// What `command` showed in the patched copy with the patch in.
-fn patched_poc(log: &Log, layout: &Layout, command: &str) -> Poc {
+/// What `command` showed in the patched copy with the patch in, under
+/// the assertion contract when `contract` is set.
+fn patched_poc(log: &Log, layout: &Layout, command: &str, contract: bool) -> Poc {
     let runs = log.runs(command);
     if runs.is_empty() {
-        return poc(&log.run(command));
+        return poc_under(&log.run(command), contract);
     }
     let with_patch: Vec<&&Observed> = runs
         .iter()
@@ -1297,7 +1367,7 @@ fn patched_poc(log: &Log, layout: &Layout, command: &str) -> Poc {
     if with_patch.iter().any(|o| o.success != first.success) {
         return Poc::Inconclusive("its runs disagree".into());
     }
-    poc(&as_run(first))
+    poc_under(&as_run(first), contract)
 }
 
 /// The variant arm: other routes to the same sink or invariant, each
@@ -1326,7 +1396,7 @@ pub fn variant_arm(
         &[reproduction_command],
         minimum,
         opt_out,
-        &|command| patched_poc(log, layout, command),
+        &|command, contract| patched_poc(log, layout, command, contract),
     )
 }
 
@@ -1343,7 +1413,7 @@ pub fn variant_arm_in(
     reproductions: &[&str],
     minimum: usize,
     opt_out: &dyn Fn(&VariantSpec) -> Option<String>,
-    patched_run: &dyn Fn(&str) -> Poc,
+    patched_run: &dyn Fn(&str, bool) -> Poc,
 ) -> (ArmResult, Vec<UntestedPath>, Vec<VariantResult>) {
     let mut reasons = Vec::new();
     let mut failed = false;
@@ -1375,8 +1445,14 @@ pub fn variant_arm_in(
             results.push(result(&unread, &unread, "inconclusive"));
             continue;
         }
-        let base = poc(&log.run(&layout.in_copy("baseline", &v.command)));
-        let patched = patched_run(&layout.in_copy("patched", &v.command));
+        let base_run = log.run(&layout.in_copy("baseline", &v.command));
+        let patched_cmd = layout.in_copy("patched", &v.command);
+        let patched_runs: Vec<Run> = log.runs(&patched_cmd).into_iter().map(as_run).collect();
+        let mut all: Vec<&Run> = patched_runs.iter().collect();
+        all.push(&base_run);
+        let contract = asserts(&all);
+        let base = refusal_where_shown(poc_under(&base_run, contract), "baseline");
+        let patched = patched_run(&patched_cmd, contract);
         ran_any |= [&base, &patched]
             .iter()
             .any(|o| !matches!(o, Poc::NotRun(_)));
@@ -1416,7 +1492,7 @@ pub fn variant_arm_in(
                 ));
                 "introduced"
             }
-            (Poc::Shown, Poc::NotShown) => {
+            (Poc::Shown, Poc::NotShown | Poc::Refused) => {
                 held.push(v);
                 "held"
             }
@@ -1429,6 +1505,13 @@ pub fn variant_arm_in(
             }
             (Poc::Inconclusive(w) | Poc::NotRun(w), _) => {
                 reasons.push(format!("variant {}: in the baseline copy: {w}", v.id));
+                "inconclusive"
+            }
+            (Poc::Refused, _) => {
+                reasons.push(format!(
+                    "variant {}: the target refused it in the baseline copy, so it shows nothing",
+                    v.id
+                ));
                 "inconclusive"
             }
             (Poc::Shown, Poc::Inconclusive(w) | Poc::NotRun(w)) => {
@@ -1867,7 +1950,7 @@ pub fn root_cause_arm(
         .as_ref()
         .is_some_and(|s| shape.touches(&s.file, s.line_start));
     let at = |s: &Site| format!("{}:{}", s.file, s.line_start);
-    if at_origin && !matches!(patched, Poc::Shown | Poc::NotShown) {
+    if at_origin && !matches!(patched, Poc::Shown | Poc::NotShown | Poc::Refused) {
         // The patch is in the right place and nothing ran on it: a copy
         // that did not build shows nothing about the patched code.
         return (
@@ -2043,12 +2126,19 @@ pub fn relocation_arm(
                 "{text} (its proof of concept shows it in the patched copy; in the baseline \
                  copy: {w}, so nothing shows it is new)"
             )),
+            (Poc::Shown, Poc::Refused) => claims.push(format!(
+                "{text} (its proof of concept shows it in the patched copy; the target refused \
+                 it in the baseline copy, so nothing shows it is new)"
+            )),
             (Poc::NotShown, _) => claims.push(format!(
                 "{text} (its proof of concept does not show it in the patched copy)"
             )),
             (Poc::Inconclusive(w) | Poc::NotRun(w), _) => {
                 claims.push(format!("{text} (its proof of concept: {w})"))
             }
+            (Poc::Refused, _) => claims.push(format!(
+                "{text} (its proof of concept was refused by the target in the patched copy)"
+            )),
         }
     }
     let fuzz = relocation.fuzz.as_ref().map(|f| {
@@ -2546,7 +2636,7 @@ pub fn compat_results(log: &Log, layout: &Layout, specs: &CompatSpecs) -> Vec<Co
         Some((writer, reader)) => {
             let wrote = log.run(&layout.in_copy("baseline", writer));
             let base = poc(&log.run(&layout.in_copy("baseline", reader)));
-            let patched = patched_poc(log, layout, &layout.in_copy("patched", reader));
+            let patched = patched_poc(log, layout, &layout.in_copy("patched", reader), false);
             let wrote_clean = matches!(wrote, Run::Done { success: true, .. });
             let (outcome, reason) = match (wrote_clean, &base, &patched) {
                 (true, Poc::NotShown, Poc::NotShown) => ("held", None),
@@ -2587,7 +2677,7 @@ pub fn compat_results(log: &Log, layout: &Layout, specs: &CompatSpecs) -> Vec<Co
         None => out.push(unwritten("fail_closed", "fail_closed/run script")),
         Some(check) => {
             let base = poc(&log.run(&layout.in_copy("baseline", check)));
-            let patched = patched_poc(log, layout, &layout.in_copy("patched", check));
+            let patched = patched_poc(log, layout, &layout.in_copy("patched", check), false);
             let (outcome, reason) = match (&base, &patched) {
                 (_, Poc::NotShown) => ("held", None),
                 (Poc::Shown, Poc::Shown) => (
@@ -2666,6 +2756,7 @@ pub(crate) mod tests {
                 ran: true,
                 timed_out: false,
                 reached: fixture_reached(output),
+                asserted: false,
             });
             self
         }
@@ -2713,6 +2804,92 @@ pub(crate) mod tests {
     /// copy is the revision's archive, which leaves out `export-ignore`
     /// paths; their absence is not a difference, an edited or missing
     /// archived file is.
+    /// Under the assertion contract, a run that reached its attack and
+    /// was ended by the target before the assertion is a refusal: held in
+    /// the patched copy, and nothing shown in the baseline. One that never
+    /// reached the attack is inconclusive. A command that never printed
+    /// its assertion value anywhere is read as before: reached and failed
+    /// is the defect shown.
+    #[test]
+    fn a_refusal_by_the_target_is_held_and_never_reaching_the_attack_is_not() {
+        let layout = Layout::new("r1", "staging/fix/f1");
+        let cmd = "python3 .lyrik/state/runs/r1/staging/fix/f1/variants/v1/run.py";
+        let spec = VariantSpec {
+            id: "variants/v1/run.py".into(),
+            source: VariantSource::Agent,
+            path: "p".into(),
+            command: cmd.into(),
+        };
+        let obs =
+            |seq: usize, command: String, success: bool, reached: bool, asserted: bool| Observed {
+                seq,
+                command,
+                success,
+                output: String::new(),
+                ran: true,
+                timed_out: false,
+                reached,
+                asserted,
+            };
+        let outcome = |base: (bool, bool, bool), patched: (bool, bool, bool)| {
+            let log = vec![
+                obs(0, layout.apply(), true, false, false),
+                obs(1, layout.in_copy("baseline", cmd), base.0, base.1, base.2),
+                obs(
+                    2,
+                    layout.in_copy("patched", cmd),
+                    patched.0,
+                    patched.1,
+                    patched.2,
+                ),
+            ];
+            let (_, _, results) = variant_arm(
+                &Log(&log),
+                &layout,
+                std::slice::from_ref(&spec),
+                Ok(None),
+                "python3 other.py",
+                1,
+                &|_| None,
+            );
+            (results[0].outcome, results[0].patched.clone())
+        };
+        // (success, reached, asserted)
+        let shown = (false, true, true);
+        assert_eq!(
+            outcome(shown, (false, true, false)),
+            ("held", "refused_by_target".to_string())
+        );
+        assert_eq!(outcome(shown, (true, true, true)).0, "held");
+        assert_eq!(outcome(shown, (false, true, true)).0, "open");
+        assert_eq!(outcome(shown, (false, false, false)).0, "inconclusive");
+        // Refused in the baseline: the attack shows nothing there.
+        assert_eq!(
+            outcome((false, true, false), (true, true, true)).0,
+            "inconclusive"
+        );
+        // No run asserted: the old reading, reached and failed is shown.
+        assert_eq!(
+            outcome((false, true, false), (false, true, false)).0,
+            "open"
+        );
+        assert_eq!(
+            poc_under(
+                &Run::Done {
+                    success: true,
+                    output: String::new(),
+                    seq: 0,
+                    reached: true,
+                    asserted: false
+                },
+                true
+            ),
+            Poc::Inconclusive(format!(
+                "it reached its attack and exited zero without printing its {ASSERTED} value"
+            ))
+        );
+    }
+
     #[test]
     fn the_revert_check_compares_the_files_the_archive_holds() {
         let git = |dir: &Path, args: &[&str]| {
@@ -2880,6 +3057,7 @@ pub(crate) mod tests {
             output: output.to_string(),
             seq: 0,
             reached,
+            asserted: false,
         };
         assert_eq!(poc(&done(false, true, "AssertionError")), Poc::Shown);
         assert_eq!(poc(&done(true, true, "ok")), Poc::NotShown);
@@ -2914,6 +3092,7 @@ pub(crate) mod tests {
                 output: output.clone(),
                 seq: 0,
                 reached: false,
+                asserted: false,
             };
             assert!(matches!(poc(&run), Poc::Inconclusive(_)), "{output:?}");
         }

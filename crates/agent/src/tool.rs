@@ -1216,6 +1216,8 @@ impl ToolRegistry {
         host_exec_env(&mut cmd);
         let reach = crate::sandbox::reach_value();
         cmd.env(crate::sandbox::REACH_ENV, &reach);
+        let assert_value = crate::sandbox::reach_value();
+        cmd.env(crate::sandbox::ASSERT_ENV, &assert_value);
         // Under `landlock`: a private temporary directory, the workspace
         // as home, and the confinement applied in the child before it
         // execs. Held until the command ends.
@@ -1322,6 +1324,7 @@ impl ToolRegistry {
                         limits: self.sandbox_config.non_default_limits(),
                         timed_out: true,
                         reached: false,
+                        asserted: false,
                     }),
                 });
             }
@@ -1345,6 +1348,7 @@ impl ToolRegistry {
         // just without the color codes and cursor moves.
         let stdout = crate::ansi::strip_control_sequences(&String::from_utf8_lossy(&output.stdout));
         let (stdout, reached) = crate::sandbox::take_reach(&stdout, &reach);
+        let (stdout, asserted) = crate::sandbox::take_reach(&stdout, &assert_value);
         let stderr = crate::ansi::strip_control_sequences(&String::from_utf8_lossy(&output.stderr));
 
         Ok(ToolResult {
@@ -1360,6 +1364,7 @@ impl ToolRegistry {
                 limits: self.sandbox_config.non_default_limits(),
                 timed_out: false,
                 reached,
+                asserted,
             }),
         })
     }

@@ -227,7 +227,10 @@ emitted:
 `container_id` is the id Docker returned, absent on the host. `timed_out`
 is present, and `true`, when the command was stopped at its time limit; it is
 set by the branch that stopped it, so a command that prints a timeout's words
-is still a command that finished. Both output
+is still a command that finished. `reached` and `asserted` are present, and
+`true`, when the command printed on a line of its own the fresh value it was
+given under `LYRIK_REACHED` or `LYRIK_ASSERTED`; the line is taken out of
+`output` (see [lyrik.md](lyrik.md#defender-fix-step)). Both output
 paths write the same `output` and `success` shape, so before this field an
 auditor reading `audit.db` could not tell a containerised `exec` from a host
 one.

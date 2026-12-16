@@ -1162,12 +1162,17 @@ fn reproduction_section(walk_name: &str) -> String {
          checked from the command's exit status and output alone. It prints the value of \
          the `{reached}` environment variable (`echo \"${reached}\"`, \
          `print(os.environ[\"{reached}\"], flush=True)`) on a line of its own on stdout, \
-         flushed, immediately before its assertion, never the variable's name or a value \
-         copied from an earlier run. It never sets `{reached}`: the runner gives every \
-         `exec` a fresh value in it and refuses a command that sets it. The printed \
-         line reaches the command's output (a test runner that hides a passing test's output \
-         needs its flag to show it). It exits non-zero when the finding holds and zero when it does \
-         not. It runs from the project root and keeps every file of its own (inputs, \
+         flushed, when it arrives at the attack, immediately before it calls the code under \
+         test with the attack input, never the variable's name or a value copied from an \
+         earlier run. Once that call returns it prints the value of `{asserted}` the same \
+         way, immediately before it exits with its assertion's verdict. It never sets \
+         either: the runner gives every `exec` a fresh value in each and refuses a command \
+         that sets `{reached}`. The printed lines reach the command's output (a test runner \
+         that hides a passing test's output needs its flag to show it). It exits non-zero \
+         when the finding holds and zero when it does not. A run that printed the first \
+         value and not the second was ended by the code it attacked (an exception, an exit, \
+         a refusal): a fix that refuses the attack is read that way, so the harness does \
+         not catch it. It runs from the project root and keeps every file of its own (inputs, \
          markers, scratch output) under this walk's `harness/` directory, named by its \
          path from the project root, or in a temporary directory it makes. A defender-mode \
          fix runs the same command in copies of the project that carry this walk's \
@@ -1186,7 +1191,8 @@ fn reproduction_section(walk_name: &str) -> String {
          module and call the cited function with the input that shows the defect, stand \
          in for an import the sandbox lacks before importing, and give the finding's \
          `location` a line inside that function.\n",
-        reached = super::lyrik_fix_arms::REACHED
+        reached = super::lyrik_fix_arms::REACHED,
+        asserted = super::lyrik_fix_arms::ASSERTED
     )
 }
 

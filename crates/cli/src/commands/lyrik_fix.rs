@@ -974,7 +974,7 @@ pub fn judge_combined(input: &CombinedInput) -> CombinedOutcome {
                 )
             },
             // The combined copy only ever holds the patches.
-            &|command| arms::poc(&log.run(command)),
+            &|command, contract| arms::poc_under(&log.run(command), contract),
         );
         let functionality = arms::combined_functionality_arm(
             &log,
@@ -1230,6 +1230,10 @@ pub fn supplied_status(run: &arms::Run) -> (SuppliedStatus, Option<String>) {
         arms::Poc::Inconclusive(why) | arms::Poc::NotRun(why) => {
             (SuppliedStatus::Inconclusive, Some(why))
         }
+        arms::Poc::Refused => (
+            SuppliedStatus::Inconclusive,
+            Some("it reached its attack and the target refused it in the baseline copy".into()),
+        ),
     }
 }
 
@@ -2294,20 +2298,23 @@ const NO_VERDICT: &str = "You decide nothing. The runner reads each command's ex
 fn poc_contract() -> String {
     format!(
         "A proof of concept follows one contract. It prints the value of the `{}` \
-         environment variable on a line of its own, flushed, immediately before its \
-         assertion: each command is given a fresh value, so print the variable, never a \
-         value seen in an earlier output; it exits non-zero when the defect shows \
-         and zero when it does not. The line goes to stdout; stderr is not read. It prints \
-         the line only once the code under test has \
-         run and returned what the assertion reads: a harness that could not build or call \
-         that code exits non-zero without printing it. The same command string runs \
-         unchanged in each copy, \
-         from the copy's root, so it must not name a copy (`baseline`, `patched`, \
-         `reverted`) and must not look at which copy it is in. A run that does not print the \
-         `{}` value is read as a harness that never reached its assertion, whatever it \
-         exited with.",
+         environment variable on a line of its own, flushed, when it arrives at the attack: \
+         immediately before it calls the code under test with the attack input. Each \
+         command is given a fresh value, so print the variable, never a value seen in an \
+         earlier output. Once that call returns, it prints the value of `{asserted}` the same \
+         way, immediately before it exits with its assertion's verdict: non-zero when the \
+         defect shows and zero when it does not. A run that printed the first and not the \
+         second was ended by the code it attacked, an exception, an exit or a refusal: with \
+         the patch in that is the patch refusing the attack, so do not catch it to report \
+         something else. Both lines go to stdout; stderr is not read. A harness that could \
+         not build or set up the attack exits non-zero without printing the first. The same \
+         command string runs unchanged in each copy, from the copy's root, so it must not \
+         name a copy (`baseline`, `patched`, `reverted`) and must not look at which copy it \
+         is in. A run that does not print the `{}` value is read as a harness that never \
+         reached its attack, whatever it exited with.",
         arms::REACHED,
-        arms::REACHED
+        arms::REACHED,
+        asserted = arms::ASSERTED
     )
 }
 
@@ -2912,6 +2919,7 @@ mod tests {
                 ran: true,
                 timed_out: false,
                 reached: super::arms::tests::fixture_reached(output),
+                asserted: false,
             });
         }
 
@@ -3413,6 +3421,7 @@ mod tests {
                 ran: true,
                 timed_out: false,
                 reached: super::arms::tests::fixture_reached(output),
+                asserted: false,
             });
         };
         add(
@@ -3698,6 +3707,7 @@ mod tests {
             output: output.to_string(),
             seq: 0,
             reached: arms::tests::fixture_reached(output),
+            asserted: false,
         };
         // Never run, refused, or timed out: no confirmation.
         for run in [arms::Run::Never, arms::Run::Refused, arms::Run::TimedOut] {
@@ -4092,6 +4102,7 @@ mod tests {
                 ran: true,
                 timed_out: false,
                 reached,
+                asserted: false,
             });
             r.output
         }
@@ -4725,6 +4736,7 @@ mod tests {
             ran: true,
             timed_out: false,
             reached: false,
+            asserted: false,
         });
         save_observed(&dir, &Layout::for_reproduction(RUN, REL, REPRO), &observed).unwrap();
         let saved: Vec<Observed> =
@@ -5095,6 +5107,7 @@ mod tests {
                     ran: true,
                     timed_out: false,
                     reached,
+                    asserted: false,
                 });
                 out.status.success()
             }

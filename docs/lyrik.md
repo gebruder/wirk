@@ -1260,12 +1260,24 @@ and `lyrik.fix.verdict` rows carry the config and patch digests. A link under
 `fix-patches/` or `fix-reproductions/` is not read.
 
 **The contract for a command that shows a defect.** It prints the value of the
-`LYRIK_REACHED` environment variable on a line of its own on stdout
-immediately before its assertion (`echo "$LYRIK_REACHED"`, or
-`print(os.environ["LYRIK_REACHED"], flush=True)`), once the
-code under test has run and returned what the assertion reads, and exits
-non-zero when the defect shows and zero when it does not. Stderr is not read
-for the line. One command string runs unchanged
+`LYRIK_REACHED` environment variable on a line of its own on stdout when it
+arrives at the attack, immediately before it calls the code under test with
+the attack input (`echo "$LYRIK_REACHED"`, or
+`print(os.environ["LYRIK_REACHED"], flush=True)`). Once that call returns it
+prints the value of `LYRIK_ASSERTED` the same way, immediately before it exits
+with its assertion's verdict: non-zero when the defect shows and zero when it
+does not. Stderr is not read for either line. Every `exec` is given a fresh
+value in each, and its result row records `asserted` beside `reached`. So
+"reached the attack, and the code under test ended the run before the
+assertion" (an exception, an exit, a refusal) is a recorded outcome of its
+own, apart from "never reached the attack". For a command any of whose runs
+printed its assertion value, a patched-copy run that reached the attack and
+was ended before the assertion with a non-zero exit is a refusal by the
+target: it holds, recorded as `refused_by_target`, established by execution.
+The same in the baseline or reverted copy shows nothing there and is
+`inconclusive`. A command none of whose runs printed the assertion value is
+read as before the second value existed: reached and non-zero is the defect
+shown. One command string runs unchanged
 in each copy; a command that names a copy is refused. Every `exec` is given a
 fresh value, and its result row records `reached` when stdout carried it on a
 line of its own; the line is taken out of the recorded output. The code under

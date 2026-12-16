@@ -1065,6 +1065,8 @@ impl DockerSandbox {
         let mut env: Vec<String> = Vec::new();
         let reach = reach_value();
         env.push(format!("{REACH_ENV}={reach}"));
+        let assert_value = reach_value();
+        env.push(format!("{ASSERT_ENV}={assert_value}"));
         // Under the relay: the credentials' variables, and the command as
         // the relay's child.
         #[cfg_attr(not(unix), allow(unused_mut))]
@@ -1132,7 +1134,7 @@ impl DockerSandbox {
         };
 
         let result = self
-            .run_container(container_config, &reach, &mut resources)
+            .run_container(container_config, (&reach, &assert_value), &mut resources)
             .await;
 
         // Tear down unconditionally. The proxy dies with its handle;
@@ -1147,7 +1149,7 @@ impl DockerSandbox {
     async fn run_container(
         &self,
         container_config: ContainerCreateBody,
-        reach: &str,
+        (reach, assert_value): (&str, &str),
         resources: &mut ExecResources,
     ) -> Result<ToolResult, AgentError> {
         let runtime = runtime_label(
@@ -1172,6 +1174,7 @@ impl DockerSandbox {
             limits: self.config.non_default_limits(),
             timed_out: false,
             reached: false,
+            asserted: false,
         };
 
         // Attached before the start, so nothing the command prints is
@@ -1268,11 +1271,13 @@ impl DockerSandbox {
         })?;
 
         let (stdout, reached) = take_reach(&stdout, reach);
+        let (stdout, asserted) = take_reach(&stdout, assert_value);
         Ok(ToolResult {
             output: exec_output(&stdout, &stderr),
             success: exit_code == 0,
             sandbox: Some(wirken_audit::SandboxProvenance {
                 reached,
+                asserted,
                 ..provenance
             }),
         })
@@ -1913,6 +1918,14 @@ pub async fn detect_gvisor() -> bool {
 /// exists only in the command's environment, from the moment it
 /// starts.
 pub const REACH_ENV: &str = "LYRIK_REACHED";
+
+/// The variable every `exec` is given a second fresh value in. A harness
+/// prints it on a line of its own immediately before it exits with its
+/// assertion's verdict; [`REACH_ENV`]'s line marks its arrival at the
+/// attack. A run that printed the first and not the second reached the
+/// attack and did not get to its assertion: the code it attacked ended
+/// it, by an exception, an exit or a refusal.
+pub const ASSERT_ENV: &str = "LYRIK_ASSERTED";
 
 /// A fresh value for [`REACH_ENV`].
 pub fn reach_value() -> String {
