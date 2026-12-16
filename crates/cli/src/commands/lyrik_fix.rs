@@ -2776,6 +2776,7 @@ pub fn reproduction_commands(
     let mut out = vec![layout.extract_baseline(revision)];
     out.extend(layout.carry_into_baseline());
     out.push(layout.extract_patched(revision));
+    out.extend(layout.carry_into("patched"));
     let before_patch = out.len();
     out.push(layout.apply());
     out.push(layout.in_copy("baseline", command));
@@ -5503,16 +5504,17 @@ mod tests {
         for command in &commands {
             assert!(p.contains(&format!("`{command}`")), "{command} in {p}");
         }
-        // Baseline, the carried harness, the patched copy: then the patch.
-        assert_eq!(before_patch, 3);
-        assert!(p.contains("The first 3 before the patch"), "{p}");
-        assert_eq!(commands.len(), 10);
+        // Baseline, the carried harness, the patched copy and the harness
+        // in it: then the patch.
+        assert_eq!(before_patch, 4);
+        assert!(p.contains("The first 4 before the patch"), "{p}");
+        assert_eq!(commands.len(), 11);
         assert_eq!(
-            commands[3], commands[9],
+            commands[4], commands[10],
             "the patch is applied again at the end"
         );
         assert_eq!(
-            commands[5], commands[8],
+            commands[6], commands[9],
             "one string for the patched and reverted runs"
         );
         assert!(p.contains("Write the patch to `fix.patch`"), "{p}");
@@ -5883,7 +5885,9 @@ mod tests {
             let carried = Layout::for_reproduction(RUN, REL, REPRO);
             assert_eq!(carried.carried, ["fuzz-walk"]);
             assert!(p.exec(&carried.extract_baseline("HEAD")));
-            assert!(p.exec(&carried.carry_into_baseline().unwrap()));
+            for c in carried.carry_into_baseline() {
+                assert!(p.exec(&c));
+            }
             // Asked for again by another finding: the copy stands as it is.
             assert!(p.exec(&carried.extract_baseline("HEAD")));
             let cmd = carried.in_copy("baseline", REPRO);

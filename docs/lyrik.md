@@ -1198,6 +1198,9 @@ them. None of them judges
 anything. The runner composes each command an arm rests on. The agents run
 them through `exec`, and the runner runs some itself, with no model, through
 the same `exec` tool, sandbox and approval prompt (it asks as `fix-runner`).
+Each command the runner composes is short enough for an approval to show in
+full: the walk harnesses a finding's copies need go in with one command per
+walk, so no command grows with the number of walks carried.
 The runner reads the exit status and output of
 exactly those commands from the run's session log. What an agent writes about
 a run is not read. No model grades a patch, its own or another's. Where a step

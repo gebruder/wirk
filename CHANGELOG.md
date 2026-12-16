@@ -12,6 +12,9 @@ tagged.
 
 ### Changed
 
+- Lyrik's fix step copies the walk harnesses into a finding's copies with one
+  command per walk, so no command it composes outgrows what an approval shows
+  in full ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - Lyrik's origin rule counts a patch as addressing the origin when it changes
   a line of the function that holds the origin line, so an origin given as a
   function's declaration line is addressed by a change inside that function;

@@ -471,26 +471,22 @@ impl Layout {
     }
 
     /// Put this finding's carried harness directories into the shared
-    /// baseline. `None` when the reproduction names no harness.
-    pub fn carry_into_baseline(&self) -> Option<String> {
-        let parts = self.carry(&self.copy("baseline"));
-        (!parts.is_empty()).then(|| parts.join(" && "))
+    /// baseline: one short command per walk, so no command grows with
+    /// the number of walks carried. Empty when the reproduction names no
+    /// harness.
+    pub fn carry_into_baseline(&self) -> Vec<String> {
+        self.carry(&self.copy("baseline"))
     }
 
-    /// Make this finding's patched copy, with the carried harness
-    /// directories in it.
+    /// Make this finding's patched copy. The carried harness directories
+    /// go in with [`Layout::carry_into`], one command per walk.
     pub fn extract_patched(&self, revision: &str) -> String {
         let p = self.copy("patched");
-        let mut out = if self.host_copies {
+        if self.host_copies {
             format!("test -d {p}")
         } else {
             format!("mkdir -p {p} && git archive --format=tar {revision} | tar -x -C {p}")
-        };
-        for part in self.carry(&p) {
-            out.push_str(" && ");
-            out.push_str(&part);
         }
-        out
     }
 
     /// Make this finding's patched copy if it is not there. The runner
@@ -506,11 +502,10 @@ impl Layout {
         )
     }
 
-    /// Put every carried harness directory into one copy. `None` when
-    /// no command names a harness.
-    pub fn carry_into(&self, side: &str) -> Option<String> {
-        let parts = self.carry(&self.copy(side));
-        (!parts.is_empty()).then(|| parts.join(" && "))
+    /// Put the carried harness directories into one copy: one short
+    /// command per walk, whatever the number of walks.
+    pub fn carry_into(&self, side: &str) -> Vec<String> {
+        self.carry(&self.copy(side))
     }
 
     /// Leave the patched copy with the patch in, whatever state it is
@@ -1736,7 +1731,7 @@ pub fn reproduction_arm(log: &Log, layout: &Layout, command: &str, revision: &st
         "extracting the baseline copy",
         &mut reasons,
     );
-    if let Some(cmd) = layout.carry_into_baseline() {
+    for cmd in layout.carry_into_baseline() {
         step(
             cmd,
             "carrying the harness into the baseline copy",
@@ -1748,6 +1743,13 @@ pub fn reproduction_arm(log: &Log, layout: &Layout, command: &str, revision: &st
         "extracting the patched copy",
         &mut reasons,
     );
+    for cmd in layout.carry_into("patched") {
+        step(
+            cmd,
+            "carrying the harness into the patched copy",
+            &mut reasons,
+        );
+    }
     let revert = step(layout.revert(), "reverting the patch", &mut reasons);
     let checked = step(
         layout.check_reverted(revision),
@@ -3843,21 +3845,26 @@ pub(crate) mod tests {
              .lyrik/state/runs/r1/staging/fix/_shared/baseline.ready; }"
         );
         assert_eq!(
-            carried.carry_into_baseline().as_deref(),
-            Some(
+            carried.carry_into_baseline(),
+            [
                 "mkdir -p .lyrik/state/runs/r1/staging/fix/_shared/baseline/.lyrik/state/runs/r1/staging/fuzz-walk \
                  && cp -R .lyrik/state/runs/r1/staging/fuzz-walk/harness \
                  .lyrik/state/runs/r1/staging/fix/_shared/baseline/.lyrik/state/runs/r1/staging/fuzz-walk/"
-            )
+            ]
         );
-        assert_eq!(other.carry_into_baseline(), None);
+        assert!(other.carry_into_baseline().is_empty());
         assert_eq!(
             carried.extract_patched(REV),
             "mkdir -p .lyrik/state/runs/r1/staging/fix/f1/patched && git archive --format=tar \
-             abc123 | tar -x -C .lyrik/state/runs/r1/staging/fix/f1/patched && mkdir -p \
-             .lyrik/state/runs/r1/staging/fix/f1/patched/.lyrik/state/runs/r1/staging/fuzz-walk \
-             && cp -R .lyrik/state/runs/r1/staging/fuzz-walk/harness \
-             .lyrik/state/runs/r1/staging/fix/f1/patched/.lyrik/state/runs/r1/staging/fuzz-walk/"
+             abc123 | tar -x -C .lyrik/state/runs/r1/staging/fix/f1/patched"
+        );
+        assert_eq!(
+            carried.carry_into("patched"),
+            [
+                "mkdir -p .lyrik/state/runs/r1/staging/fix/f1/patched/.lyrik/state/runs/r1/staging/fuzz-walk \
+                 && cp -R .lyrik/state/runs/r1/staging/fuzz-walk/harness \
+                 .lyrik/state/runs/r1/staging/fix/f1/patched/.lyrik/state/runs/r1/staging/fuzz-walk/"
+            ]
         );
         // The revert is taken in the patched copy and checked against
         // the revision's tracked files; there is no third copy.
@@ -4475,6 +4482,55 @@ pub(crate) mod tests {
             origin_addressed(&inside, &brief(14), None, Some(text)),
             Some(false)
         );
+    }
+
+    /// However many walks a finding carries, and however long its fix
+    /// directory's name, no command the runner composes to make or fill
+    /// its copies is too long for an approval to show in full.
+    #[test]
+    fn no_copy_command_grows_with_the_walks_carried() {
+        let walks = [
+            "doc-walk",
+            "sink-walk",
+            "chain-walk",
+            "graph-walk",
+            "invariant-walk",
+            "crypto-walk",
+            "differential-walk",
+            "fuzz-walk",
+        ];
+        let run = "rl22-haiku-hofv1-task-056-vuln";
+        let commands: Vec<String> = walks
+            .iter()
+            .map(|w| format!("sh .lyrik/state/runs/{run}/staging/{w}/harness/run_a_long_name.sh"))
+            .collect();
+        let slug = format!(
+            "staging/fix/out_of_bounds_read-crypto-aes-asm-{}-503",
+            "x".repeat(80)
+        );
+        let l = Layout::for_commands(run, &slug, commands.iter().map(String::as_str));
+        assert_eq!(l.carry_into("patched").len(), walks.len());
+        let mut all = vec![
+            l.extract_baseline("abc123"),
+            l.extract_patched("abc123"),
+            l.ensure_patched("abc123"),
+            l.ensure_applied(),
+        ];
+        all.extend(l.carry_into_baseline());
+        all.extend(l.carry_into("patched"));
+        for c in all {
+            let args = serde_json::json!({ "command": c }).to_string();
+            assert!(
+                wirken_adapter_core::approval_card::shown_whole(&args),
+                "{} characters: {c}",
+                args.len()
+            );
+        }
+        // The same walks joined, as the step used to run them, would not be.
+        let joined = l.carry_into("patched").join(" && ");
+        assert!(!wirken_adapter_core::approval_card::shown_whole(
+            &serde_json::json!({ "command": joined }).to_string()
+        ));
     }
 
     #[test]
