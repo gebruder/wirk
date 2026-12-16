@@ -13426,6 +13426,64 @@ mod openai_compat_stub {
         }
     }
 
+    /// A streamed tool call's index is the provider's word for which
+    /// call, not a size: an index in the quadrillions makes one call, and
+    /// calls keep the order they first appear in.
+    #[tokio::test]
+    async fn streaming_openai_takes_a_huge_tool_call_index_as_one_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stub = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let body = "\
+                data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":33333333333333330,\"id\":\"call_2\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]}}]}\n\n\
+                data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n\
+                data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}]}}]}\n\n\
+                data: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+        let client = LlmClient::new(LlmConfig {
+            provider: "custom".into(),
+            model: "some-model".into(),
+            base_url: format!("http://{addr}/v1"),
+            max_tokens: 256,
+            temperature: 0.7,
+            region: None,
+            tools_enabled: true,
+            context_window: 32_000,
+            auth: Default::default(),
+        })
+        .unwrap();
+        let messages = vec![Message {
+            role: Role::User,
+            content: "go".into(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_calls: None,
+            trimmed: false,
+        }];
+        let (tx, _rx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
+        let (response, _) = client
+            .complete_stream(&messages, &[], None, tx)
+            .await
+            .expect("stream completes");
+        let _ = stub.await;
+        match response {
+            LlmResponse::ToolCalls { calls, .. } => {
+                let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+                assert_eq!(names, ["list_files", "read_file"]);
+                assert_eq!(calls[1].arguments, r#"{"path":"a"}"#);
+            }
+            other => panic!("expected ToolCalls, got {other:?}"),
+        }
+    }
+
     /// The streaming Anthropic path: a text block and a tool_use
     /// block in one message.
     #[tokio::test]

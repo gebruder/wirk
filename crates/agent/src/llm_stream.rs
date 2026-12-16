@@ -268,6 +268,9 @@ impl LlmClient {
         let mut full_text = String::new();
         let mut reasoning = String::new();
         let mut tool_calls: Vec<PartialToolCall> = Vec::new();
+        // The provider's tool-call index to its place in `tool_calls`.
+        let mut call_slots: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
         // `usage` stays `None` until the final pre-`[DONE]` chunk
         // emits a `usage` block. When the server doesn't honor
         // `stream_options.include_usage`, this remains `None` and
@@ -336,13 +339,19 @@ impl LlmClient {
                                 delta.get("tool_calls").and_then(|t| t.as_array())
                             {
                                 for tc in tc_array {
-                                    let index =
-                                        tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0)
-                                            as usize;
-
-                                    while tool_calls.len() <= index {
-                                        tool_calls.push(PartialToolCall::default());
-                                    }
+                                    // The provider's index picks out a call;
+                                    // it is not a size. Each distinct index is
+                                    // one call, in the order it first appears.
+                                    let said =
+                                        tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+                                    let index = match call_slots.get(&said) {
+                                        Some(i) => *i,
+                                        None => {
+                                            tool_calls.push(PartialToolCall::default());
+                                            call_slots.insert(said, tool_calls.len() - 1);
+                                            tool_calls.len() - 1
+                                        }
+                                    };
 
                                     if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
                                         tool_calls[index].id = id.to_string();

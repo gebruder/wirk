@@ -45,6 +45,10 @@ tagged.
 
 ### Fixed
 
+- An agent reading a model's OpenAI-shape stream takes each tool call index
+  the provider sends as one call, in the order it first appears, rather than
+  making room for that many calls: a stream with a very large index no longer
+  runs the gateway out of memory.
 - `sessions export` of a proxied OpenAI stream takes each tool call index the
   provider sends as one call, in the order it first appears, rather than
   making room for that many calls: a stream with a very large index no longer
