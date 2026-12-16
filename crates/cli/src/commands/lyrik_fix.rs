@@ -425,6 +425,9 @@ pub struct FixOutcome {
 pub struct Revision {
     pub first: FirstRound,
     pub shown: Vec<ShownVariant>,
+    /// Set when the first patch was sent back under the origin rule.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub origin_rule: bool,
 }
 
 /// The first patch's record, before the revision.
@@ -501,6 +504,16 @@ pub fn variants_run(
         })
         .map(|v| v.id)
         .collect()
+}
+
+/// Why a patch fails the origin rule, as its record and the rejection log
+/// say it.
+pub fn origin_rule_reason(origin: &arms::Site) -> String {
+    format!(
+        "origin rule: the patch does not touch the origin {}:{} it was given, and no \
+         origin.json gives a checked reason why the origin cannot change",
+        origin.file, origin.line_start
+    )
 }
 
 /// What the variant agent is told when it is asked again: how many of the
@@ -611,6 +624,7 @@ pub fn with_revision(
     first: &FixOutcome,
     shown: Vec<ShownVariant>,
 ) -> FixOutcome {
+    let origin_rule = first.labels.contains(&"origin_not_addressed");
     second.revision = Some(Revision {
         first: FirstRound {
             dir: first.dir.clone(),
@@ -624,6 +638,7 @@ pub fn with_revision(
             patch: first.patch.clone(),
         },
         shown,
+        origin_rule,
     });
     second
 }
@@ -1794,6 +1809,17 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
             None
         }
     };
+    // The origin rule: a patch the agent wrote patches at the origin it
+    // was given, or says why the origin cannot change and cites the code.
+    let origin_addressed = if supplied.is_some() || shape.hunks.is_empty() {
+        None
+    } else {
+        arms::origin_addressed(&shape, &brief, origin_kept.as_ref())
+    };
+    let origin_rejects = origin_addressed == Some(false);
+    if origin_rejects {
+        labels.push("origin_not_addressed");
+    }
     // Anything short of a pass, on a fix the arm did not reject.
     if matches!(
         functionality.state,
@@ -1897,9 +1923,12 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
         super::lyrik_patch_text::State::Inconclusive => labels.push("patch_text_inconclusive"),
         super::lyrik_patch_text::State::Clean => {}
     }
-    let verdict = if !failed.is_empty() || text_rejects {
+    let verdict = if !failed.is_empty() || text_rejects || origin_rejects {
         for a in &failed {
             reasons.push(format!("{} arm failed: {}", a.arm, a.reasons.join("; ")));
+        }
+        if origin_rejects && let Some(o) = &brief.origin {
+            reasons.push(origin_rule_reason(o));
         }
         if text_rejects {
             reasons.push(format!(
@@ -2215,6 +2244,23 @@ pub fn log_rejections(log_path: &Path, outcomes: &[FixOutcome]) -> Result<usize>
                     Some(t) => format!("{} in {}: {t}", seen.label, seen.file),
                     None => format!("{} in {}", seen.label, seen.file),
                 },
+                "patch": o.patch.path,
+                "patch_source": o.patch_source,
+                "applied_by": "fix",
+            });
+            lines.push_str(&serde_json::to_string(&line)?);
+            lines.push('\n');
+            count += 1;
+        }
+        if o.labels.contains(&"origin_not_addressed")
+            && let Some(origin) = &o.root_cause_brief.origin
+        {
+            let line = serde_json::json!({
+                "kind": "fix",
+                "stable_id": o.stable_id,
+                "arm": serde_json::Value::Null,
+                "basis": "origin_rule",
+                "reason": origin_rule_reason(origin),
                 "patch": o.patch.path,
                 "patch_source": o.patch_source,
                 "applied_by": "fix",
@@ -2743,6 +2789,7 @@ pub fn build_revision_prompt(
     rounds: usize,
     brief: &arms::RootCauseBrief,
     shown: &[ShownVariant],
+    origin_missed: bool,
 ) -> String {
     let base = build_fix_prompt(confirmed, run_id, revision, rel_dir, false, rounds, brief);
     let variants: String = shown
@@ -2761,10 +2808,26 @@ pub fn build_revision_prompt(
             )
         })
         .collect();
+    let why = match (shown.is_empty(), origin_missed) {
+        (false, _) => format!("these variants still showed the defect with it in:{variants}"),
+        (true, _) => "no variant got through it.".to_string(),
+    };
+    let origin = match (&brief.origin, origin_missed) {
+        (Some(o), true) => format!(
+            "\n\nThe first patch does not touch the origin `{}:{}` it was given, and no `{}` \
+             with cites that check stands beside it. Patch at the origin, or write `{}` saying \
+             why it cannot change and citing the code that shows it. A revision that does \
+             neither is rejected under that rule.",
+            o.file,
+            o.line_start,
+            arms::ORIGIN_KEPT_FILE,
+            arms::ORIGIN_KEPT_FILE
+        ),
+        _ => String::new(),
+    };
     format!(
         "{base}\n\nRevision. This is the one revision round. The first patch, \
-         `.lyrik/state/runs/{run_id}/{first_rel}/fix.patch`, was judged, and these variants \
-         still showed the defect with it in:{variants}\n\n\
+         `.lyrik/state/runs/{run_id}/{first_rel}/fix.patch`, was judged, and {why}{origin}\n\n\
          Write the revised patch whole, against the scanned revision and not on top of the \
          first, to `fix.patch` in this fix directory, then run the commands above. It is \
          judged with every arm again, these variants included. There is no further round."
@@ -3028,6 +3091,20 @@ mod tests {
 
         fn judge(&self) -> FixOutcome {
             self.judge_with(false, None)
+        }
+
+        /// The fix agent says why the origin cannot change, citing a line
+        /// the target holds: the origin rule is met without touching it.
+        fn kept_origin(self) -> Self {
+            let root = self.tmp.path();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/len.rs"), "a\nb\nc\nd\ne\n").unwrap();
+            std::fs::write(
+                root.join(REL).join(arms::ORIGIN_KEPT_FILE),
+                r#"{"origin_unchanged": "decode_len is shared", "cites": [{"file": "src/len.rs", "line": 4}]}"#,
+            )
+            .unwrap();
+            self
         }
 
         /// `supplied` is the patch read at run start for this finding.
@@ -4224,7 +4301,7 @@ mod tests {
     /// `old_data` and `fail_closed` say what the patched copy showed:
     /// `None` leaves that check unwritten.
     fn pqc_case(patch: &str, old_data: Option<bool>, fail_closed: Option<bool>) -> Case {
-        let mut case = Case::new(patch).with_variants(false);
+        let mut case = Case::new(patch).with_variants(false).kept_origin();
         case.confirmed.finding["framing"] = serde_json::json!(["pqc"]);
         let layout = layout_for(&case.confirmed, RUN, REL);
         let dir = case.tmp.path().join(REL);
@@ -4299,7 +4376,10 @@ mod tests {
                 .any(|r| r.starts_with("pqc: data written"))
         );
         // Another class's fix carries no pqc record and no such reason.
-        let other = Case::new(SINK_PATCH).with_variants(false).judge();
+        let other = Case::new(SINK_PATCH)
+            .with_variants(false)
+            .kept_origin()
+            .judge();
         assert!(other.pqc.is_none());
         assert_eq!(other.verdict, Verdict::CandidateFix);
     }
@@ -4332,7 +4412,7 @@ mod tests {
     fn the_patch_text_rejects_a_fix_the_arms_would_pass() {
         let off = "--- a/src/a.rs\n+++ b/src/a.rs\n\
             @@ -8,5 +8,7 @@ fn read(b: &[u8]) {\n ctx\n+guard\n+cfg.InsecureSkipVerify = true\n ctx\n";
-        let out = Case::new(off).with_variants(false).judge();
+        let out = Case::new(off).with_variants(false).kept_origin().judge();
         assert!(out.arms.iter().all(|a| a.state != ArmState::Fail));
         assert_eq!(out.verdict, Verdict::Rejected);
         assert_eq!(out.patch_text.basis, "patch_text");
@@ -4364,7 +4444,10 @@ mod tests {
             "{SINK_PATCH}--- a/tests/a_test.rs\n+++ b/tests/a_test.rs\n@@ -1,1 +1,1 @@\n\
              -    assert_eq!(hdr, \"v1\");\n+    assert_eq!(hdr, \"v2\");\n"
         );
-        let out = Case::new(&changed).with_variants(false).judge();
+        let out = Case::new(&changed)
+            .with_variants(false)
+            .kept_origin()
+            .judge();
         assert_eq!(out.verdict, Verdict::Inconclusive);
         assert!(out.labels.contains(&"patch_text_inconclusive"));
         assert_eq!(out.patch_text.observations[0].label, "test_line_changed");
@@ -4372,9 +4455,32 @@ mod tests {
 
     #[test]
     fn a_symptom_patch_is_a_claim_until_a_variant_still_works() {
-        // The walks place the origin elsewhere; every executed run is
-        // clean. That reading alone does not reject the fix.
+        // The walks place the origin elsewhere and the agent patched the
+        // sink without saying why: the origin rule rejects it, on its own
+        // basis and in the rejection log.
         let out = Case::new(SINK_PATCH).with_variants(false).judge();
+        assert_eq!(out.verdict, Verdict::Rejected);
+        assert!(out.labels.contains(&"origin_not_addressed"));
+        assert!(
+            out.reasons.iter().any(|r| r.starts_with("origin rule:")),
+            "{:?}",
+            out.reasons
+        );
+        assert!(out.arms.iter().all(|a| a.state != ArmState::Fail));
+        let tmp = tempdir().unwrap();
+        let log = tmp.path().join("rejections.jsonl");
+        assert_eq!(log_rejections(&log, std::slice::from_ref(&out)).unwrap(), 1);
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("\"basis\":\"origin_rule\"")
+        );
+        // With the agent's checked reason, every executed run is clean,
+        // and the walks' reading alone does not reject the fix.
+        let out = Case::new(SINK_PATCH)
+            .with_variants(false)
+            .kept_origin()
+            .judge();
         assert_eq!(arm(&out, "reproduction").state, ArmState::Pass);
         let root = arm(&out, "root_cause");
         assert_eq!(root.state, ArmState::Inconclusive);
@@ -4393,7 +4499,10 @@ mod tests {
         );
         // With a variant that still works on the patched code, an
         // executed run stands behind it: rejected, on both arms.
-        let out = Case::new(SINK_PATCH).with_variants(true).judge();
+        let out = Case::new(SINK_PATCH)
+            .with_variants(true)
+            .kept_origin()
+            .judge();
         assert_eq!(out.verdict, Verdict::Rejected);
         assert!(out.labels.contains(&"symptom_patch"));
         assert_eq!(arm(&out, "root_cause").state, ArmState::Fail);
@@ -5073,7 +5182,17 @@ mod tests {
         );
 
         let brief = arms::root_cause_brief(&case.confirmed.finding, "", false);
-        let p = build_revision_prompt(&case.confirmed, RUN, REV, REL, &rel2, 60, &brief, &shown);
+        let p = build_revision_prompt(
+            &case.confirmed,
+            RUN,
+            REV,
+            REL,
+            &rel2,
+            60,
+            &brief,
+            &shown,
+            false,
+        );
         assert!(p.starts_with("/fix "), "{p}");
         assert!(p.contains("one revision round"), "{p}");
         assert!(p.contains(&format!("{REL}/fix.patch")), "{p}");
@@ -5085,6 +5204,19 @@ mod tests {
         for c in &commands {
             assert!(p.contains(c.as_str()), "{c}");
         }
+
+        // Sent back under the origin rule alone: no variant got through,
+        // and the agent is told what the rule asks.
+        let p = build_revision_prompt(&case.confirmed, RUN, REV, REL, &rel2, 60, &brief, &[], true);
+        assert!(p.contains("no variant got through it"), "{p}");
+        assert!(
+            p.contains("does not touch the origin `src/len.rs:4`"),
+            "{p}"
+        );
+        assert!(p.contains("rejected under that rule"), "{p}");
+        let sink = Case::new(SINK_PATCH).with_variants(false).judge();
+        let r = with_revision(held.judge(), &sink, Vec::new());
+        assert!(r.revision.as_ref().unwrap().origin_rule);
 
         let first = case.judge();
         assert_eq!(first.verdict, Verdict::Rejected);

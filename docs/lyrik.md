@@ -1227,6 +1227,16 @@ for a file that does not parse). The root-cause arm judges the patch against
 the origin as before; a statement changes nothing it decides. The analysis is
 on the run's audit chain as `lyrik.fix.root_cause`.
 
+**The origin rule.** A patch the fix agent wrote that neither touches the
+origin it was given nor stands beside an `origin.json` with at least one cite,
+every cite `found`, is sent back once in the revision round, told what the rule
+asks (`revision.origin_rule` on the record). A patch that does the same again is
+`rejected` with the label `origin_not_addressed` and the reason `origin rule:
+...`, written to `rejections.jsonl` with `arm` `null` and `basis`
+`origin_rule`. Like the patch text, the rule is its own basis, apart from the
+arms: where the origin lies is the walks' reading, so it fails no arm. A
+supplied patch, and a finding with no origin, are outside the rule.
+
 **Any patch.** The arms take a patch and return a verdict. To check a patch
 Lyrik did not write (a maintainer's, an upstream fix), put it at
 `fix-patches/<slug>.patch` in the target's inputs directory, where `<slug>` is the
@@ -1561,8 +1571,8 @@ observation as the same row with `arm` `null`, `basis` `patch_text` and its
 `label`.
 
 **One revision round.** When a variant still shows the defect in the patched
-copy (`open`, or `introduced` by the patch), and the patch is the fix agent's
-own, the fix agent runs once more. It is shown each variant that got through:
+copy (`open`, or `introduced` by the patch), or the patch fails the origin
+rule, and the patch is the fix agent's own, the fix agent runs once more. It is shown each variant that got through:
 its id, the route its author named, its command, where its script and inputs
 are, and the tail of what it printed with the first patch in. It writes one
 revised patch, whole, against the scanned revision, in a fix directory of its

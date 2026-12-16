@@ -1919,6 +1919,20 @@ pub fn origin_kept(fix_dir: &Path, target: &Path) -> Result<Option<OriginKept>, 
     Ok(Some(kept))
 }
 
+/// Whether a patch addresses the origin its fix agent was given: it
+/// touches the origin, or the agent wrote why the origin cannot change in
+/// `origin.json` with at least one cite, every cite found in the target.
+/// `None` when the analysis named no origin.
+pub fn origin_addressed(
+    shape: &PatchShape,
+    brief: &RootCauseBrief,
+    kept: Option<&OriginKept>,
+) -> Option<bool> {
+    let origin = brief.origin.as_ref()?;
+    let stated = kept.is_some_and(|k| !k.cites.is_empty() && k.cites.iter().all(|c| c.found));
+    Some(shape.touches(&origin.file, origin.line_start) || stated)
+}
+
 /// The root-cause arm: the patched location against the origin. A
 /// patch on the sink alone, with the origin elsewhere, is a symptom
 /// patch. Where the origin lies is a walk's reading, so that alone is

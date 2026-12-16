@@ -12,6 +12,10 @@ tagged.
 
 ### Changed
 
+- A Lyrik fix that neither touches the origin it was given nor explains, in
+  `origin.json` with cites that check, why the origin cannot change, is sent
+  back once in the revision round and rejected under the origin rule if the
+  revision does the same ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - When fewer variants have run than a Lyrik fix requires, the fix-attack agent
   is asked for more by other routes, up to twice more; a fix still short stays
   inconclusive and its variant arm says how often the agent was asked

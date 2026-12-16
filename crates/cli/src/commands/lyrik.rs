@@ -4400,7 +4400,19 @@ async fn dispatch_fixes(
                     ),
                     _ => Vec::new(),
                 };
-                if !shown.is_empty()
+                // The origin rule: a patch that neither touches the origin
+                // it was given nor says, with cites that check, why the
+                // origin cannot change, is sent back once too.
+                let origin_missed = !supplied
+                    && lyrik_fix_arms::origin_addressed(
+                        &shape,
+                        &brief,
+                        lyrik_fix_arms::origin_kept(&fix_dir, &target_t)
+                            .ok()
+                            .flatten()
+                            .as_ref(),
+                    ) == Some(false);
+                if (!shown.is_empty() || origin_missed)
                     && let Ok(rel2) = lyrik_fix::prepare_revision(&run_dir_t, &rel_dir)
                 {
                     let layout2 = lyrik_fix::layout_for(&c, &run_id_t, &rel2);
@@ -4408,7 +4420,15 @@ async fn dispatch_fixes(
                         let _ = lyrik_fix::make_host_copies(&target_t, &layout2, &revision);
                     }
                     let prompt = lyrik_fix::build_revision_prompt(
-                        &c, &run_id_t, &revision, &rel_dir, &rel2, rounds, &brief, &shown,
+                        &c,
+                        &run_id_t,
+                        &revision,
+                        &rel_dir,
+                        &rel2,
+                        rounds,
+                        &brief,
+                        &shown,
+                        origin_missed,
                     );
                     revision_steps.push(("fix", fix_agent_turn(&ctx_t, "fix", prompt).await));
                     if let Some(runner) = runner.as_mut()
