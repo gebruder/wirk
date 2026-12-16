@@ -86,6 +86,41 @@ pub struct Observed {
     /// row's run record says.
     #[serde(default)]
     pub asserted: bool,
+    /// Whether the fix step's runner composed it, not an agent.
+    #[serde(default)]
+    pub by_runner: bool,
+}
+
+/// How the runtime names a call the harness made, not a model: the fix
+/// step's runner makes its calls that way.
+pub const HARNESS_CALL_PREFIX: &str = "harness-";
+
+/// A command the fix step's runner composed that was refused before it
+/// ran, and the reason the refusal gave.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RefusedCommand {
+    pub command: String,
+    pub reason: String,
+}
+
+/// The runner's commands for `layout` (its fix directory or the shared
+/// baseline) that were refused before they ran.
+pub fn runner_refused(log: &Log, layout: &Layout) -> Vec<RefusedCommand> {
+    let baseline = layout.copy("baseline");
+    let mut out: Vec<RefusedCommand> = Vec::new();
+    for o in log.0 {
+        if o.by_runner
+            && !o.ran
+            && (o.command.contains(&layout.dir) || o.command.contains(&baseline))
+            && !out.iter().any(|r| r.command == o.command)
+        {
+            out.push(RefusedCommand {
+                command: o.command.clone(),
+                reason: o.output.trim().chars().take(400).collect(),
+            });
+        }
+    }
+    out
 }
 
 /// The `exec` calls in `events`, in order, each with the result the
@@ -130,6 +165,7 @@ pub fn observed_execs<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
                         timed_out: sandbox.as_ref().is_some_and(|s| s.timed_out),
                         reached: sandbox.as_ref().is_some_and(|s| s.reached),
                         asserted: sandbox.as_ref().is_some_and(|s| s.asserted),
+                        by_runner: call_id.starts_with(HARNESS_CALL_PREFIX),
                     });
                 }
             }
@@ -3392,6 +3428,7 @@ pub(crate) mod tests {
             timed_out: false,
             reached: false,
             asserted: false,
+            by_runner: false,
         })
     }
 
@@ -3412,6 +3449,7 @@ pub(crate) mod tests {
                 timed_out: false,
                 reached: fixture_reached(output),
                 asserted: false,
+                by_runner: false,
             });
             if let Some(t) = twin {
                 let seq = self.0.len();
@@ -3489,6 +3527,7 @@ pub(crate) mod tests {
                 timed_out: false,
                 reached,
                 asserted,
+                by_runner: false,
             };
         let outcome = |base: (bool, bool, bool), patched: (bool, bool, bool)| {
             let log = vec![
@@ -3635,6 +3674,39 @@ pub(crate) mod tests {
         assert!(sh(&check));
         std::fs::remove_file(p.join("src/a.c")).unwrap();
         assert!(!sh(&check), "a missing archived file is a difference");
+    }
+
+    /// A command the runner composed that the gate refused is on the log
+    /// as the runner's, with the refusal's reason, and is read back as
+    /// refused for its fix directory and for no other.
+    #[test]
+    fn a_runner_command_the_gate_refuses_is_recorded_with_its_reason() {
+        let l = Layout::new("r1", "staging/fix/f1");
+        let mine = format!("mkdir -p {}/x", l.copy("patched"));
+        let other = "mkdir -p .lyrik/state/runs/r1/staging/fix/f2/patched/x";
+        let refusal = "Permission denied: 'exec' requires tier3 approval, and its arguments are \
+                       longer than the 2000 characters an approval shows in full";
+        let events: Vec<SessionEvent> = serde_json::from_value(serde_json::json!([
+            {"kind": "assistant_tool_calls", "calls": [
+                {"id": "harness-1", "name": "exec", "arguments": serde_json::json!({"command": mine}).to_string()},
+                {"id": "harness-2", "name": "exec", "arguments": serde_json::json!({"command": other}).to_string()},
+                {"id": "c3", "name": "exec", "arguments": serde_json::json!({"command": mine.clone() + " && true"}).to_string()}
+            ]},
+            {"kind": "tool_result", "call_id": "harness-1", "tool_name": "exec", "output": refusal, "success": false},
+            {"kind": "tool_result", "call_id": "harness-2", "tool_name": "exec", "output": refusal, "success": false},
+            {"kind": "tool_result", "call_id": "c3", "tool_name": "exec", "output": refusal, "success": false}
+        ]))
+        .expect("session events parse");
+        let seen = observed_execs(&events);
+        assert!(seen[0].by_runner && seen[1].by_runner && !seen[2].by_runner);
+        let refused = runner_refused(&Log(&seen), &l);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].command, mine);
+        assert!(
+            refused[0]
+                .reason
+                .contains("longer than the 2000 characters")
+        );
     }
 
     #[test]
@@ -4187,6 +4259,7 @@ pub(crate) mod tests {
                     ran: true,
                     timed_out: false,
                     asserted: false,
+                    by_runner: false,
                 })
             };
             push(l.apply(), true, String::new());

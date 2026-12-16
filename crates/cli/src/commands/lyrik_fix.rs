@@ -457,6 +457,10 @@ pub struct FixOutcome {
     /// The target's own tests on a baseline build and a patched build,
     /// as the functionality arm read them.
     pub target_tests: super::lyrik_target_tests::TargetTests,
+    /// Commands the runner composed for this fix that were refused before
+    /// they ran, each with the reason.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runner_refused: Vec<arms::RefusedCommand>,
 }
 
 /// The one revision round: what the first patch's arms showed, and the
@@ -1696,6 +1700,9 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     let fix_dir = input.run_dir.join(input.rel_dir);
     let layout = layout_for(input.confirmed, input.run_id, input.rel_dir);
     let log = arms::Log(input.observed);
+    // The runner's own commands the gate or the sandbox refused: on the
+    // record with the reason, never dropped.
+    let runner_refused = arms::runner_refused(&log, &Layout::new(input.run_id, input.rel_dir));
     let mut reasons = Vec::new();
 
     let patch_bytes = std::fs::read(fix_dir.join("fix.patch")).unwrap_or_default();
@@ -2067,6 +2074,13 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     } else {
         Verdict::CandidateFix
     };
+    if let Some(first) = runner_refused.first() {
+        reasons.push(format!(
+            "{} command(s) the runner composed were refused before they ran; the first: {}",
+            runner_refused.len(),
+            first.reason
+        ));
+    }
     // Partial: the reproduction is stopped and a variant is not.
     let open_paths: Vec<OpenPath> = variants
         .iter()
@@ -2173,6 +2187,7 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
         }),
         revision: None,
         target_tests,
+        runner_refused,
     }
 }
 
@@ -2246,6 +2261,7 @@ pub fn summary(outcomes: &[FixOutcome]) -> Value {
             .flat_map(|o| o.agents.iter())
             .filter(|a| a.incomplete)
             .count(),
+        "runner_commands_refused": outcomes.iter().map(|o| o.runner_refused.len()).sum::<usize>(),
         "by_arm": arms::count_by_arm(outcomes.iter().flat_map(|o| o.arms.iter())),
     })
 }
@@ -2277,6 +2293,12 @@ pub fn summary_line(summary: &Value) -> String {
         line.push_str(&format!(
             "; {} agent(s) stopped at the tool round limit",
             n(summary, "agents_stopped_at_round_limit")
+        ));
+    }
+    if n(summary, "runner_commands_refused") > 0 {
+        line.push_str(&format!(
+            "; {} runner command(s) refused before they ran (see runner_refused on the records)",
+            n(summary, "runner_commands_refused")
         ));
     }
     if let Some(by_arm) = summary["by_arm"].as_object() {
@@ -3229,6 +3251,7 @@ mod tests {
                 timed_out: false,
                 reached: super::arms::tests::fixture_reached(output),
                 asserted: false,
+                by_runner: false,
             });
             if let Some(t) = twin {
                 let seq = self.observed.len();
@@ -3752,6 +3775,7 @@ mod tests {
                 timed_out: false,
                 reached: super::arms::tests::fixture_reached(output),
                 asserted: false,
+                by_runner: false,
             });
         };
         add(
@@ -4158,6 +4182,48 @@ mod tests {
         assert!(out.arms.iter().all(|a| a.state == ArmState::Inconclusive));
     }
 
+    /// A runner command refused before it ran is on the fix record with
+    /// its reason, in the record's reasons, and in the run's summary.
+    #[test]
+    fn a_refused_runner_command_is_on_the_record_and_the_summary() {
+        let mut case = Case::new(ORIGIN_PATCH).with_variants(false);
+        let layout = Layout::new(RUN, REL);
+        let seq = case.observed.len();
+        case.observed.push(Observed {
+            seq,
+            command: layout.carry_into("patched").join(" && ") + &format!(" && ls {}", layout.dir),
+            success: false,
+            output: "Permission denied: 'exec' requires tier3 approval, and its arguments are \
+                     longer than the 2000 characters an approval shows in full"
+                .into(),
+            ran: false,
+            timed_out: false,
+            reached: false,
+            asserted: false,
+            by_runner: true,
+        });
+        let out = case.judge();
+        assert_eq!(out.runner_refused.len(), 1);
+        assert!(out.runner_refused[0].reason.contains("2000 characters"));
+        assert!(
+            out.reasons
+                .iter()
+                .any(|r| r.starts_with("1 command(s) the runner composed were refused")),
+            "{:?}",
+            out.reasons
+        );
+        let s = summary(std::slice::from_ref(&out));
+        assert_eq!(s["runner_commands_refused"], 1);
+        assert!(summary_line(&s).contains("1 runner command(s) refused before they ran"));
+        // An agent's refused command is not the runner's.
+        let mut agent = Case::new(ORIGIN_PATCH).with_variants(false);
+        let mut row = case.observed.last().unwrap().clone();
+        row.by_runner = false;
+        row.seq = agent.observed.len();
+        agent.observed.push(row);
+        assert!(agent.judge().runner_refused.is_empty());
+    }
+
     #[test]
     fn an_agent_stopped_at_its_round_limit_is_on_the_arm_it_feeds_with_the_count() {
         let case = Case::new(ORIGIN_PATCH).with_variants(false);
@@ -4445,6 +4511,7 @@ mod tests {
                 timed_out: false,
                 reached,
                 asserted: false,
+                by_runner: false,
             });
             r.output
         }
@@ -5159,6 +5226,7 @@ mod tests {
             timed_out: false,
             reached: false,
             asserted: false,
+            by_runner: false,
         });
         save_observed(&dir, &Layout::for_reproduction(RUN, REL, REPRO), &observed).unwrap();
         let saved: Vec<Observed> =
@@ -5636,6 +5704,7 @@ mod tests {
                     timed_out: false,
                     reached,
                     asserted: false,
+                    by_runner: false,
                 });
                 out.status.success()
             }

@@ -1606,6 +1606,12 @@ each arm it feeds carries `incomplete` with the same statement: `fix` feeds
 `relocation` and `functionality`. The arm's state is still what the runs it
 did get show. `fix_summary.agents_stopped_at_round_limit` counts them.
 
+A command the runner composed that the approval gate or the sandbox refused
+before it ran is never dropped: the fix record lists it under `runner_refused`
+with the reason the refusal gave, the record's `reasons` say how many and
+give the first, and `fix_summary.runner_commands_refused` counts them across
+the run, as the run's summary line does.
+
 **Run summary.** `fix_summary.by_verdict.candidate_fix` is an object, not a
 count: `count`, `all_arms_passed`, `functionality_unverified` (candidates
 whose functionality arm did not pass) and `arms` with `passed`,
@@ -1884,7 +1890,8 @@ it came from (`reproduction` or `agent`) and its `outcome` (`held`, `open`,
 `over_cap`), its `phase` and its `execution`.
 `partial`, when present, names the paths a fix closed one reproduction but left
 open. `target_tree` is whether the tree changed. `agents` is each fix-step
-agent's tool-round use. Everything an arm read is in
+agent's tool-round use. `runner_refused`, when present, lists the runner's
+commands refused before they ran, each with its reason. Everything an arm read is in
 `staging/fix/<slug>/observed.json`, each command with its exit status.
 
 When several findings share an origin or an invariant and each one's own patch

@@ -581,6 +581,7 @@ mod tests {
             timed_out: false,
             reached: false,
             asserted: false,
+            by_runner: false,
         }
     }
 

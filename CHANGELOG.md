@@ -12,6 +12,10 @@ tagged.
 
 ### Changed
 
+- A command Lyrik's fix-step runner composed that is refused before it runs
+  is on the fix record under `runner_refused` with its reason, in the
+  record's reasons, and counted in the run's fix summary
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - Lyrik's fix step copies the walk harnesses into a finding's copies with one
   command per walk, so no command it composes outgrows what an approval shows
   in full ([lyrik.md](docs/lyrik.md#defender-fix-step)).
