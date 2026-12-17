@@ -3285,6 +3285,7 @@ mod identity_tests {
             timed_out: false,
             reached: false,
             asserted: false,
+            sanitizer_report: None,
         })));
         assert!(docker.contains("sandbox_mode=ExecOnly"), "{docker}");
         assert!(docker.contains("runtime=Docker"), "{docker}");
@@ -3301,6 +3302,7 @@ mod identity_tests {
             timed_out: false,
             reached: false,
             asserted: false,
+            sanitizer_report: None,
         })));
         assert!(gvisor.contains("sandbox_mode=Gvisor"), "{gvisor}");
         assert!(gvisor.contains("runtime=Gvisor"), "{gvisor}");
@@ -3313,6 +3315,7 @@ mod identity_tests {
             timed_out: false,
             reached: false,
             asserted: false,
+            sanitizer_report: None,
         })));
         assert!(host.contains("sandbox_mode=Off"), "{host}");
         assert!(host.contains("runtime=Host"), "{host}");
@@ -3331,6 +3334,7 @@ mod identity_tests {
             timed_out: false,
             reached: false,
             asserted: false,
+            sanitizer_report: None,
         })));
         assert!(split.contains("container=aaaaaaaaaaa\u{e9}b"), "{split}");
 
@@ -3371,6 +3375,7 @@ mod identity_tests {
                 timed_out: false,
                 reached: false,
                 asserted: false,
+                sanitizer_report: None,
             }),
         };
         let wire = serde_json::to_string(&row).expect("serializes");
@@ -3398,6 +3403,7 @@ mod identity_tests {
                 timed_out: false,
                 reached: false,
                 asserted: false,
+                sanitizer_report: None,
             }),
         };
         let wire = serde_json::to_string(&host).expect("serializes");

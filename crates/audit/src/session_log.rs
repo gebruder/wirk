@@ -780,6 +780,12 @@ pub struct SandboxProvenance {
     /// false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asserted: bool,
+    /// The sanitizer reports the command printed (AddressSanitizer,
+    /// LeakSanitizer, UndefinedBehaviorSanitizer and the like), taken from
+    /// its whole output before `output` is cut to size, so a report printed
+    /// late is never lost. Absent when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitizer_report: Option<String>,
 }
 
 /// Non-default limits an `exec` ran under.

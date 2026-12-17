@@ -12,6 +12,10 @@ tagged.
 
 ### Changed
 
+- An `exec` run in the sandbox records any sanitizer report it printed under
+  `sandbox.sanitizer_report`, taken from the whole output before `output` is
+  cut to 32 KB, so a late report is never lost; Lyrik's exec rows carry it
+  ([sandbox-properties.md](docs/sandbox-properties.md)).
 - A Lyrik reproduction confirms the finding at its file and line, the class
   deciding only between findings at one site, so a reproduction filed under
   another class name no longer misses its finding; the finding records the

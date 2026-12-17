@@ -1006,6 +1006,7 @@ mod tests {
                 timed_out: false,
                 reached: false,
                 asserted: false,
+                sanitizer_report: None,
             },
             agent_id: "slackbot".into(),
             adapter_id: Some("slack".into()),

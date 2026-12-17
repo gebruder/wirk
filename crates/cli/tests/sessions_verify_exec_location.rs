@@ -64,6 +64,7 @@ fn write_session(data: &Path, ran: (SandboxModeLabel, SandboxRuntimeLabel)) {
                 timed_out: false,
                 reached: false,
                 asserted: false,
+                sanitizer_report: None,
             }),
             agent_id: "narrow".into(),
             adapter_id: None,

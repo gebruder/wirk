@@ -1325,6 +1325,7 @@ impl ToolRegistry {
                         timed_out: true,
                         reached: false,
                         asserted: false,
+                        sanitizer_report: None,
                     }),
                 });
             }
@@ -1365,6 +1366,7 @@ impl ToolRegistry {
                 timed_out: false,
                 reached,
                 asserted,
+                sanitizer_report: None,
             }),
         })
     }

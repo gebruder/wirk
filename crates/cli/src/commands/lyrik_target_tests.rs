@@ -599,6 +599,7 @@ mod tests {
             reached: false,
             asserted: false,
             by_runner: false,
+            report: None,
         }
     }
 

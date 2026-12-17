@@ -17386,6 +17386,7 @@ fn the_row_carries_what_the_dispatch_reported() {
             timed_out: false,
             reached: false,
             asserted: false,
+            sanitizer_report: None,
         },
         SandboxProvenance {
             mode: SandboxModeLabel::Gvisor,
@@ -17395,6 +17396,7 @@ fn the_row_carries_what_the_dispatch_reported() {
             timed_out: false,
             reached: false,
             asserted: false,
+            sanitizer_report: None,
         },
         SandboxProvenance {
             mode: SandboxModeLabel::Off,
@@ -17404,6 +17406,7 @@ fn the_row_carries_what_the_dispatch_reported() {
             timed_out: false,
             reached: false,
             asserted: false,
+            sanitizer_report: None,
         },
     ] {
         assert_eq!(
@@ -19531,6 +19534,7 @@ mod exec_location_disagreements {
                 timed_out: false,
                 reached: false,
                 asserted: false,
+                sanitizer_report: None,
             }),
             agent_id: "slackbot".into(),
             adapter_id: None,
@@ -23898,4 +23902,29 @@ mod activity_view {
         until_idle("act-child").await;
         until_idle("act-parent").await;
     }
+}
+
+/// A sanitizer report is taken from a command's whole output before the
+/// output is cut to size: one printed after 40 KB of other output is kept
+/// whole, an UndefinedBehaviorSanitizer line keeps its frames, and output
+/// with no report gives none.
+#[test]
+fn a_sanitizer_report_printed_late_is_kept_whole() {
+    use crate::sandbox::{exec_output, sanitizer_report};
+    let noise = "line of output\n".repeat(3_000);
+    let asan = "==7==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x1\n\
+                READ of size 8 at 0x1 thread T0\n    #0 0x5 in f src/a.c:3\n\
+                SUMMARY: AddressSanitizer: stack-buffer-overflow src/a.c:3 in f\n";
+    let stderr = format!("{noise}{asan}==7==ABORTING\n");
+    assert!(!exec_output("", &stderr).contains("SUMMARY: AddressSanitizer"));
+    let report = sanitizer_report("", &stderr).unwrap();
+    assert!(report.starts_with("==7==ERROR: AddressSanitizer: stack-buffer-overflow"));
+    assert!(report.contains("#0 0x5 in f src/a.c:3"));
+    assert!(report.contains("SUMMARY: AddressSanitizer"));
+    assert!(!report.contains("line of output"));
+    let ubsan = "src/b.c:9:5: runtime error: member access within null pointer\n    #0 0x6 in g src/b.c:9\nother\n";
+    let report = sanitizer_report(ubsan, "").unwrap();
+    assert!(report.contains("runtime error") && report.contains("#0 0x6 in g"));
+    assert!(!report.contains("other"));
+    assert_eq!(sanitizer_report("ok\n", "exit 1\n"), None);
 }

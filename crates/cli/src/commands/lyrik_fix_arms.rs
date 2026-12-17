@@ -89,6 +89,10 @@ pub struct Observed {
     /// Whether the fix step's runner composed it, not an agent.
     #[serde(default)]
     pub by_runner: bool,
+    /// The sanitizer reports it printed, as the result row's run record
+    /// kept them from the whole output, before `output` was cut to size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
 }
 
 /// How the runtime names a call the harness made, not a model: the fix
@@ -166,6 +170,7 @@ pub fn observed_execs<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
                         reached: sandbox.as_ref().is_some_and(|s| s.reached),
                         asserted: sandbox.as_ref().is_some_and(|s| s.asserted),
                         by_runner: call_id.starts_with(HARNESS_CALL_PREFIX),
+                        report: sandbox.as_ref().and_then(|s| s.sanitizer_report.clone()),
                     });
                 }
             }
@@ -3480,6 +3485,7 @@ pub(crate) mod tests {
             reached: false,
             asserted: false,
             by_runner: false,
+            report: None,
         })
     }
 
@@ -3501,6 +3507,7 @@ pub(crate) mod tests {
                 reached: fixture_reached(output),
                 asserted: false,
                 by_runner: false,
+                report: None,
             });
             if let Some(t) = twin {
                 let seq = self.0.len();
@@ -3579,6 +3586,7 @@ pub(crate) mod tests {
                 reached,
                 asserted,
                 by_runner: false,
+                report: None,
             };
         let outcome = |base: (bool, bool, bool), patched: (bool, bool, bool)| {
             let log = vec![
@@ -3757,6 +3765,25 @@ pub(crate) mod tests {
             refused[0]
                 .reason
                 .contains("longer than the 2000 characters")
+        );
+    }
+
+    /// The sanitizer report the run record kept is on the exec row.
+    #[test]
+    fn an_exec_row_carries_the_sanitizer_report_its_run_record_kept() {
+        let events: Vec<SessionEvent> = serde_json::from_value(serde_json::json!([
+            {"kind": "assistant_tool_calls", "calls": [
+                {"id": "c1", "name": "exec", "arguments": "{\"command\":\"sh run.sh\"}"}
+            ]},
+            {"kind": "tool_result", "call_id": "c1", "tool_name": "exec", "output": "cut", "success": false,
+             "sandbox": {"mode": "exec_only", "runtime": "docker",
+                         "sanitizer_report": "==1==ERROR: AddressSanitizer: heap-use-after-free"}}
+        ]))
+        .expect("session events parse");
+        let seen = observed_execs(&events);
+        assert_eq!(
+            seen[0].report.as_deref(),
+            Some("==1==ERROR: AddressSanitizer: heap-use-after-free")
         );
     }
 
@@ -4311,6 +4338,7 @@ pub(crate) mod tests {
                     timed_out: false,
                     asserted: false,
                     by_runner: false,
+                    report: None,
                 })
             };
             push(l.apply(), true, String::new());

@@ -3468,6 +3468,7 @@ mod tests {
                 reached: super::arms::tests::fixture_reached(output),
                 asserted: false,
                 by_runner: false,
+                report: None,
             });
             if let Some(t) = twin {
                 let seq = self.observed.len();
@@ -3992,6 +3993,7 @@ mod tests {
                 reached: super::arms::tests::fixture_reached(output),
                 asserted: false,
                 by_runner: false,
+                report: None,
             });
         };
         add(
@@ -4493,6 +4495,7 @@ mod tests {
             reached: false,
             asserted: false,
             by_runner: true,
+            report: None,
         });
         let out = case.judge();
         assert_eq!(out.runner_refused.len(), 1);
@@ -4804,6 +4807,7 @@ mod tests {
                 reached,
                 asserted: false,
                 by_runner: false,
+                report: None,
             });
             r.output
         }
@@ -5100,6 +5104,7 @@ mod tests {
             reached: false,
             asserted: false,
             by_runner: true,
+            report: None,
         });
         let out = case.judge();
         assert_eq!(out.verdict, Verdict::Inconclusive, "{:?}", out.reasons);
@@ -5722,6 +5727,7 @@ mod tests {
             reached: false,
             asserted: false,
             by_runner: false,
+            report: None,
         });
         save_observed(&dir, &Layout::for_reproduction(RUN, REL, REPRO), &observed).unwrap();
         let saved: Vec<Observed> =
@@ -6200,6 +6206,7 @@ mod tests {
                     reached,
                     asserted: false,
                     by_runner: false,
+                    report: None,
                 });
                 out.status.success()
             }

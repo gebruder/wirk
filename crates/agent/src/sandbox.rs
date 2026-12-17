@@ -1175,6 +1175,7 @@ impl DockerSandbox {
             timed_out: false,
             reached: false,
             asserted: false,
+            sanitizer_report: None,
         };
 
         // Attached before the start, so nothing the command prints is
@@ -1272,12 +1273,15 @@ impl DockerSandbox {
 
         let (stdout, reached) = take_reach(&stdout, reach);
         let (stdout, asserted) = take_reach(&stdout, assert_value);
+        // Taken from the whole output, before `exec_output` cuts it to size.
+        let report = sanitizer_report(&stdout, &stderr);
         Ok(ToolResult {
             output: exec_output(&stdout, &stderr),
             success: exit_code == 0,
             sandbox: Some(wirken_audit::SandboxProvenance {
                 reached,
                 asserted,
+                sanitizer_report: report,
                 ..provenance
             }),
         })
@@ -2014,6 +2018,61 @@ pub fn exec_output(stdout: &str, stderr: &str) -> String {
         result.push_str("\n... (truncated)");
     }
     result
+}
+
+/// The most of a command's sanitizer reports kept on its record.
+const SANITIZER_REPORT_BYTES: usize = 16_000;
+
+/// The sanitizer reports in a command's output, in the order printed: each
+/// AddressSanitizer, LeakSanitizer, MemorySanitizer or ThreadSanitizer block
+/// from its `ERROR` or `WARNING` line through its `SUMMARY` or `ABORTING`
+/// line, and each UndefinedBehaviorSanitizer `runtime error` line with the
+/// stack frames under it. `None` when there is none.
+pub fn sanitizer_report(stdout: &str, stderr: &str) -> Option<String> {
+    let opens = |l: &str| {
+        (l.contains("==ERROR: ") && l.contains("Sanitizer"))
+            || l.contains("WARNING: MemorySanitizer")
+            || l.contains("WARNING: ThreadSanitizer")
+    };
+    let mut out = String::new();
+    for text in [stderr, stdout] {
+        let mut lines = text.lines().peekable();
+        while let Some(l) = lines.next() {
+            if opens(l) {
+                out.push_str(l);
+                out.push('\n');
+                for m in lines.by_ref() {
+                    out.push_str(m);
+                    out.push('\n');
+                    if m.contains("==ABORTING") || m.starts_with("SUMMARY: ") {
+                        break;
+                    }
+                }
+            } else if l.contains(": runtime error: ") {
+                out.push_str(l);
+                out.push('\n');
+                while let Some(m) = lines.next_if(|m| m.trim_start().starts_with('#')) {
+                    out.push_str(m);
+                    out.push('\n');
+                }
+            } else if l.starts_with("SUMMARY: UndefinedBehaviorSanitizer") {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.len() > SANITIZER_REPORT_BYTES {
+        let mut cut = SANITIZER_REPORT_BYTES;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str("\n... (truncated)");
+    }
+    Some(out)
 }
 
 #[allow(

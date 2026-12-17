@@ -13325,6 +13325,7 @@ mod tests {
                     timed_out: false,
                     reached: false,
                     asserted: false,
+                    sanitizer_report: None,
                 }),
             ),
             (
@@ -13337,6 +13338,7 @@ mod tests {
                     timed_out: false,
                     reached: false,
                     asserted: false,
+                    sanitizer_report: None,
                 }),
             ),
             (
@@ -13349,6 +13351,7 @@ mod tests {
                     timed_out: false,
                     reached: false,
                     asserted: false,
+                    sanitizer_report: None,
                 }),
             ),
             ("in-process", None),
