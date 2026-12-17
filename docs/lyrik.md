@@ -94,7 +94,10 @@ scorers into a consensus, and does not send findings to any delivery channel.
   log records `lyrik.brocard.rejected`, `lyrik.brocard.refused` for a rejection
   file that does not parse, and `lyrik.brocard.demoted`. What happens to the
   finding depends on `mode`: pentest halves its grade once per distinct rule,
-  and defender removes it from `findings.json`. The same rejections are written
+  and defender removes it from `findings.json`, unless the runner reproduced it
+  by execution or two or more walks filed it at the same site: then it stays,
+  with the rules' objections recorded on it ([details](lyrik-brocards.md)).
+  The same rejections are written
   one per line to `rejections.jsonl` in the run directory, each with
   `label: "negative"`, for calibration. A defender-mode fix an arm rejected
   adds a line with `kind: "fix"`, the arm and the reason.
@@ -704,7 +707,10 @@ changed during the run.
 value fails the run before any walk runs. Pentest keeps a brocard-rejected finding
 and halves its grade once per distinct rule that applied. Defender removes the
 finding from `findings.json`; its rejection record stays. The funnel counts
-removed candidates as `brocard_removed`. A Semgrep seed whose only candidate was
+removed candidates as `brocard_removed`. A finding the runner reproduced by
+execution, or one two or more walks filed at the same site, is not removed: it
+is kept with the objections as `brocard_objections`, the second marked
+`contested`, and counted as `brocard_overruled`. A Semgrep seed whose only candidate was
 removed counts as `brocard_rejected` in the scanner funnel, not `accepted`.
 
 **`fix`**: optional, read in defender mode. `test_command` is the project's

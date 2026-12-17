@@ -6708,6 +6708,42 @@ async fn dispatch_walks_concurrent(
 /// Counts what each turn emitted and what this step did with it into
 /// the returned [`Funnel`], written to findings.json when it
 /// reconciles (see [`write_findings_with_funnel`]).
+/// A staged finding's site: its location's file and first line.
+fn finding_site(f: &serde_json::Value) -> Option<(String, usize)> {
+    let loc = f.get("location")?;
+    Some((
+        loc.get("file")?.as_str()?.to_string(),
+        usize::try_from(loc.get("line_start")?.as_u64()?).ok()?,
+    ))
+}
+
+/// For each site, the walks that staged a finding there.
+fn walks_by_site(
+    sources: &[(Option<String>, PathBuf)],
+) -> std::collections::HashMap<(String, usize), std::collections::BTreeSet<String>> {
+    let mut out: std::collections::HashMap<(String, usize), std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    for (walk, source) in sources {
+        let Ok(entries) = std::fs::read_dir(source) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(v) = super::lyrik_walks::read_staged_json(&p)
+                && let Some(site) = finding_site(&v)
+            {
+                out.entry(site)
+                    .or_default()
+                    .insert(walk.clone().unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn aggregate_findings_multi(
     sources: &[(Option<String>, PathBuf)],
@@ -6775,6 +6811,26 @@ fn aggregate_findings_multi(
     let mut citation_corrected: usize = 0;
     let mut citation_mismatch: usize = 0;
     let mut citation_unquoted: usize = 0;
+    // What a brocard rule cannot remove: a finding the runner reproduced
+    // by execution, or one two or more walks filed at the same site.
+    let executed_records = dest
+        .parent()
+        .map(super::lyrik_cexec::read_executed)
+        .unwrap_or_default();
+    let reproduced: std::collections::HashSet<(String, usize)> = executed_records
+        .iter()
+        .filter(|e| e.status == "reproduced")
+        .map(|e| (e.file.clone(), e.line))
+        .collect();
+    let reproduced_ids: std::collections::HashSet<&str> = executed_records
+        .iter()
+        .filter(|e| e.status == "reproduced")
+        .map(|e| e.stable_id.as_str())
+        .collect();
+    let filers = walks_by_site(sources);
+    // Each finding kept over an objection, by site: what to record on the
+    // finding the merge keeps there.
+    let mut overruled: Vec<((String, usize), serde_json::Value, bool, String)> = Vec::new();
     for (walk_name, source) in sources {
         let counts = walks
             .entry(walk_name.as_deref().unwrap_or(SINGLE_CALL_KEY).to_string())
@@ -7029,8 +7085,45 @@ fn aggregate_findings_multi(
             if !applied.is_empty() {
                 match brocard_mode {
                     lyrik_brocards::Mode::Defender => {
-                        counts.brocard_removed += 1;
-                        continue;
+                        let site = finding_site(&parsed);
+                        let by_execution = site.as_ref().is_some_and(|s| reproduced.contains(s))
+                            || parsed
+                                .get("stable_id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|id| reproduced_ids.contains(id));
+                        let walks = site
+                            .as_ref()
+                            .and_then(|s| filers.get(s))
+                            .map_or(0, |w| w.len());
+                        let (Some(site), true) = (site, by_execution || walks >= 2) else {
+                            counts.brocard_removed += 1;
+                            continue;
+                        };
+                        counts.brocard_overruled += 1;
+                        let objections = serde_json::json!(
+                            applied
+                                .iter()
+                                .map(|r| serde_json::json!({
+                                    "rule": r.rule,
+                                    "applied_by": r.applied_by,
+                                    "reason": r.reason,
+                                }))
+                                .collect::<Vec<_>>()
+                        );
+                        let why = if by_execution {
+                            "reproduced by execution".to_string()
+                        } else {
+                            format!("filed at this site by {walks} walks")
+                        };
+                        audit.emit(
+                            "lyrik.brocard.overruled",
+                            serde_json::json!({
+                                "stable_id": parsed.get("stable_id").and_then(|v| v.as_str()),
+                                "walk": walk_name,
+                                "kept_because": why,
+                            }),
+                        )?;
+                        overruled.push((site, objections, walks >= 2, why));
                     }
                     lyrik_brocards::Mode::Pentest => {
                         let rules = lyrik_brocards::distinct_rules(&applied);
@@ -7167,10 +7260,27 @@ fn aggregate_findings_multi(
     // executed reproduction instead: observed only when a sanitizer
     // report landed in the cited function, on the first run and the
     // replay.
-    let executed_records = dest
-        .parent()
-        .map(super::lyrik_cexec::read_executed)
-        .unwrap_or_default();
+    // A finding kept over a brocard objection carries it, on whichever
+    // copy the merge kept at that site.
+    for f in &mut findings {
+        let Some(site) = finding_site(f) else {
+            continue;
+        };
+        let here: Vec<&((String, usize), serde_json::Value, bool, String)> =
+            overruled.iter().filter(|(s, ..)| *s == site).collect();
+        if here.is_empty() {
+            continue;
+        }
+        let objections: Vec<serde_json::Value> = here
+            .iter()
+            .flat_map(|(_, o, ..)| o.as_array().cloned().unwrap_or_default())
+            .collect();
+        f["brocard_objections"] = serde_json::Value::Array(objections);
+        f["brocard_kept_because"] = serde_json::json!(here[0].3);
+        if here.iter().any(|(_, _, contested, _)| *contested) {
+            f["contested"] = serde_json::json!(true);
+        }
+    }
     for f in &mut findings {
         stamp_evidence(f, &reproductions);
         super::lyrik_cexec::stamp_executed(f, &executed_records);
@@ -7181,6 +7291,7 @@ fn aggregate_findings_multi(
             unparseable: walks.values().map(|w| w.unparseable).sum(),
             refused: walks.values().map(|w| w.refused).sum(),
             brocard_removed: walks.values().map(|w| w.brocard_removed).sum(),
+            brocard_overruled: walks.values().map(|w| w.brocard_overruled).sum(),
             collapsed,
             kept: findings.len(),
         },
@@ -7371,6 +7482,11 @@ struct WalkFunnel {
     skipped: Vec<String>,
     /// Candidates a defender-mode brocard rejection removed.
     brocard_removed: usize,
+    /// Candidates a defender-mode brocard rule objected to and could not
+    /// remove: reproduced by execution, or filed at the same site by two
+    /// or more walks.
+    #[serde(skip_serializing_if = "is_zero")]
+    brocard_overruled: usize,
     /// Step records whose `check` names a command the run has no
     /// `exec` row for.
     checks_not_executed: usize,
@@ -7386,6 +7502,9 @@ struct MergedFunnel {
     refused: usize,
     /// Candidates removed by a defender-mode brocard rejection.
     brocard_removed: usize,
+    /// Candidates kept over a defender-mode brocard rejection.
+    #[serde(skip_serializing_if = "is_zero")]
+    brocard_overruled: usize,
     /// Findings folded into another at the same location by dedup.
     collapsed: usize,
     /// This run's own findings in findings.json. Findings carried
@@ -11153,6 +11272,106 @@ mod tests {
         assert_eq!(body["funnel"]["merged"]["kept"], 0);
     }
 
+    /// A finding the runner reproduced by execution stays in defender
+    /// mode over a brocard rule, with the rule's objection on it.
+    #[test]
+    fn defender_keeps_a_reproduced_finding_with_the_objection() {
+        let tmp = tempdir().unwrap();
+        let dir = brocard_fixture(tmp.path());
+        std::fs::write(
+            tmp.path().join("staging").join(super::super::lyrik_cexec::EXECUTED_FILE),
+            r#"[{"walk":"sink-walk","stable_id":"auth::src/a.rs:10","file":"src/a.rs","line":10,"status":"reproduced"}]"#,
+        )
+        .unwrap();
+        let body = run_brocard_fixture(tmp.path(), dir, lyrik_brocards::Mode::Defender);
+        let f = &body["findings"][0];
+        assert_eq!(f["stable_id"], "auth::src/a.rs:10");
+        assert_eq!(f["brocard_kept_because"], "reproduced by execution");
+        assert!(f.get("contested").is_none());
+        let rules: Vec<u64> = f["brocard_objections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["rule"].as_u64().unwrap())
+            .collect();
+        assert_eq!(rules, vec![1, 5]);
+        assert_eq!(body["rejected_candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(body["funnel"]["merged"]["brocard_removed"], 0);
+        assert_eq!(body["funnel"]["merged"]["brocard_overruled"], 1);
+        assert_eq!(body["funnel"]["merged"]["kept"], 1);
+        // Not reproduced: removed as before.
+        let tmp = tempdir().unwrap();
+        let dir = brocard_fixture(tmp.path());
+        std::fs::write(
+            tmp.path().join("staging").join(super::super::lyrik_cexec::EXECUTED_FILE),
+            r#"[{"walk":"sink-walk","stable_id":"auth::src/a.rs:10","file":"src/a.rs","line":10,"status":"not_reproduced"}]"#,
+        )
+        .unwrap();
+        let body = run_brocard_fixture(tmp.path(), dir, lyrik_brocards::Mode::Defender);
+        assert_eq!(body["findings"], serde_json::json!([]));
+        assert!(body["funnel"]["merged"].get("brocard_overruled").is_none());
+    }
+
+    /// A finding two walks filed at the same site stays over one walk's
+    /// brocard rule, marked contested, with the objection on it.
+    #[test]
+    fn defender_keeps_a_finding_two_walks_filed_and_marks_it_contested() {
+        let tmp = tempdir().unwrap();
+        let sink = brocard_fixture(tmp.path());
+        let chain = tmp
+            .path()
+            .join("staging")
+            .join("chain-walk")
+            .join("findings");
+        let mut f = finding("src/a.rs", 10, "auth", "HIGH");
+        f["grade"] = serde_json::json!(0.5);
+        f["threat_model"] = serde_json::json!({
+            "attacker_capability": "sends a request",
+            "harm_path": "reaches the handler",
+        });
+        write_finding(&chain, "finding-001.json", &f);
+        let dest = tmp.path().join("findings.json");
+        let mut audit =
+            super::AuditLogger::open(&tmp.path().join("audit.log"), "sample/run-012", true)
+                .unwrap();
+        aggregate_findings_multi(
+            &[
+                (Some("chain-walk".to_string()), chain),
+                (Some("sink-walk".to_string()), sink),
+            ],
+            &dest,
+            "sample/run-012",
+            true,
+            &std::collections::HashSet::new(),
+            tmp.path(),
+            &super::Extras::new(),
+            &Default::default(),
+            None,
+            lyrik_brocards::Mode::Defender,
+            None,
+            &mut audit,
+        )
+        .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dest).unwrap()).unwrap();
+        let kept = body["findings"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "{body:#}");
+        assert_eq!(kept[0]["contested"], true);
+        assert_eq!(
+            kept[0]["brocard_kept_because"],
+            "filed at this site by 2 walks"
+        );
+        assert!(
+            kept[0]["brocard_objections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["rule"] == 5)
+        );
+        assert_eq!(body["funnel"]["merged"]["brocard_overruled"], 1);
+        assert_eq!(body["funnel"]["merged"]["brocard_removed"], 0);
+    }
+
     #[test]
     fn unmatched_walk_rejection_is_recorded_without_demotion() {
         let tmp = tempdir().unwrap();
@@ -11738,6 +11957,7 @@ mod tests {
                 unparseable: 0,
                 refused: 1,
                 brocard_removed: 0,
+                brocard_overruled: 0,
                 collapsed: 0,
                 kept: 2,
             },

@@ -21,6 +21,10 @@ tagged.
 
 ### Changed
 
+- In defender mode a brocard rule no longer removes a Lyrik finding the runner
+  reproduced by execution, or one two or more walks filed at the same site:
+  the finding stays with the rule's objection under `brocard_objections`, the
+  second marked `contested`, and the funnel counts it as `brocard_overruled`.
 - Lyrik's fix step also runs each variant that reaches its attack in a copy
   per cited file with only that file poisoned, and `wirken lyrik rejudge`
   prints each result, so a rule about which of the finding's files a variant
