@@ -2620,6 +2620,7 @@ async fn dispatch_via_agent_runtime(
             &wc.walks,
             &sites,
             exec_refusal,
+            super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.build_space_floor_gb(),
         )
         .await;
         let mut staged_from_sites = false;
@@ -2653,6 +2654,19 @@ async fn dispatch_via_agent_runtime(
         for e in &executed {
             audit.emit("lyrik.reproduction.executed", serde_json::to_value(e)?)?;
             println!("{}", super::lyrik_cexec::summary_line(e));
+        }
+        // A full build the free-space floor kept from starting: named in
+        // the run's output and on the audit log, once.
+        if let Some(why) = executed
+            .iter()
+            .flat_map(|e| e.attempts.iter())
+            .find(|a| a.contains("below the floor"))
+        {
+            println!("full build: {why}");
+            audit.emit(
+                "lyrik.step.not_run",
+                serde_json::json!({ "step": "full_build", "reason": why }),
+            )?;
         }
     }
     // Per walk: what it staged, how often it was cut off, and what the
@@ -2966,6 +2980,7 @@ async fn dispatch_via_agent_runtime(
             // own configuration does not set them.
             super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.fix_tool_rounds(),
             super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.fix_variant_cap(),
+            super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.build_space_floor_gb(),
             terminal.clone(),
             audit,
         )
@@ -3726,6 +3741,8 @@ struct FixAgentCtx {
     max_rounds: usize,
     /// The most qualified variants that count on one fix record.
     variant_cap: usize,
+    /// The free space, in GB, a test build needs before it starts.
+    build_floor_gb: u64,
     /// The plan the operator approved for the finding being worked on.
     plan: Option<Arc<super::stdin_approval::PlanGrant>>,
 }
@@ -3976,12 +3993,23 @@ impl FixRunner {
         layout: &lyrik_fix_arms::Layout,
         revision: &str,
         files: &[String],
+        floor_gb: u64,
     ) {
         let Ok(plan) =
             super::lyrik_target_tests::plan(&target.join(layout.copy("baseline")), files)
         else {
             return;
         };
+        // Not started below the free-space floor: the record says why.
+        if let Some(why) = super::lyrik_disk::below_floor(target, floor_gb) {
+            let _ = super::lyrik_disk::write_record(
+                target
+                    .join(&layout.dir)
+                    .join(super::lyrik_target_tests::NOT_RUN_FILE),
+                format!("the test builds were {why}"),
+            );
+            return;
+        }
         self.run_once(&super::lyrik_target_tests::command(
             &plan, layout, "baseline",
         ))
@@ -4082,6 +4110,7 @@ async fn dispatch_fixes(
     project_sections: String,
     fix_tool_rounds: usize,
     variant_cap: usize,
+    build_floor_gb: u64,
     terminal: Option<
         Arc<super::stdin_approval::OneAtATime<super::stdin_approval::StdinApprovalGate>>,
     >,
@@ -4196,6 +4225,7 @@ async fn dispatch_fixes(
         terminal,
         max_rounds: fix_tool_rounds,
         variant_cap,
+        build_floor_gb,
         plan: None,
     };
     // Each supplied reproduction, run once by the runner in the
@@ -4670,8 +4700,14 @@ async fn dispatch_fixes(
                     fix_agent_turn(&ctx_t, "fix-recheck", prompt).await,
                 ));
                 if let Some(r) = runner.as_mut() {
-                    r.run_target_tests(&target_t, &layout, &revision, &shape.files)
-                        .await;
+                    r.run_target_tests(
+                        &target_t,
+                        &layout,
+                        &revision,
+                        &shape.files,
+                        ctx_t.build_floor_gb,
+                    )
+                    .await;
                 }
                 // One revision round, driven by the variant arm: when a
                 // counted variant still shows the defect with the patch
@@ -4807,8 +4843,14 @@ async fn dispatch_fixes(
                         fix_agent_turn(&ctx_t, "fix-recheck", prompt).await,
                     ));
                     if let Some(r) = runner.as_mut() {
-                        r.run_target_tests(&target_t, &layout2, &revision, &shape2.files)
-                            .await;
+                        r.run_target_tests(
+                            &target_t,
+                            &layout2,
+                            &revision,
+                            &shape2.files,
+                            ctx_t.build_floor_gb,
+                        )
+                        .await;
                     }
                     revised = Some((rel2, shown));
                 }

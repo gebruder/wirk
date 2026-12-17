@@ -207,7 +207,7 @@ config found there is not read.
 |---|---|
 | Wirken vault | provider API keys, and a plan sign-in when the pin names one |
 | `<data_dir>/sandbox.json` | sandbox mode |
-| `<data_dir>/lyrik.json` | the operator's `walks_dir`, `walk_tool_rounds`, `fix_tool_rounds`, `fix_variant_cap`, `walk_continuations`, `transport_retries`, `run_ceiling_usd`, `run_ceiling_model_seconds`, `run_ceiling_model_calls` and `plan_child_binary` |
+| `<data_dir>/lyrik.json` | the operator's `walks_dir`, `walk_tool_rounds`, `fix_tool_rounds`, `fix_variant_cap`, `build_space_floor_gb`, `walk_continuations`, `transport_retries`, `run_ceiling_usd`, `run_ceiling_model_seconds`, `run_ceiling_model_calls` and `plan_child_binary` |
 | `<data_dir>/lyrik/walks/` | installed walk skills, by default |
 | `<data_dir>/lyrik/targets/<key>/config.json` | the run config: scope, the run's model pin (`phases`), walks, scanner, bench mode, brocard mode, `fix` |
 | `<data_dir>/lyrik/targets/<key>/fix-patches/<slug>.patch` | optional: a patch for the defender fix step to check in place of writing one |
@@ -2157,6 +2157,20 @@ default, in the same file:
 ```json
 { "fix_variant_cap": 8 }
 ```
+
+A full build (for an executed reproduction) or a test build (for the
+functionality arm) starts only with at least `build_space_floor_gb` free on the
+disk, 20 GB by default (`0` turns the check off):
+
+```json
+{ "build_space_floor_gb": 40 }
+```
+
+Below the floor the step does not start and the run goes on. A full build that
+did not start is named in the run's output, on the audit log as
+`lyrik.step.not_run`, and in each executed reproduction's attempts; test
+builds that did not start leave the functionality arm `not_run` with the
+reason, and `fix_summary.test_builds_not_run_for_space` counts those records.
 
 
 ## The `pqc` class

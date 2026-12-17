@@ -1828,7 +1828,11 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
     let (tests_state, tests_reasons, target_tests) = super::lyrik_target_tests::reading(
         &log,
         &layout,
-        super::lyrik_target_tests::plan(&input.target.join(layout.copy("baseline")), &shape.files),
+        super::lyrik_target_tests::plan_for(
+            &fix_dir,
+            &input.target.join(layout.copy("baseline")),
+            &shape.files,
+        ),
         &|seq| arms::patch_in_at(&log, &layout, seq),
     );
     let functionality = super::lyrik_target_tests::merge(functionality, tests_state, tests_reasons);
@@ -2292,6 +2296,10 @@ pub fn summary(outcomes: &[FixOutcome]) -> Value {
             .filter(|a| a.incomplete)
             .count(),
         "runner_commands_refused": outcomes.iter().map(|o| o.runner_refused.len()).sum::<usize>(),
+        "test_builds_not_run_for_space": outcomes
+            .iter()
+            .filter(|o| o.target_tests.not_run.as_deref().is_some_and(|r| r.contains("below the floor")))
+            .count(),
         "by_arm": arms::count_by_arm(outcomes.iter().flat_map(|o| o.arms.iter())),
     })
 }
@@ -2323,6 +2331,12 @@ pub fn summary_line(summary: &Value) -> String {
         line.push_str(&format!(
             "; {} agent(s) stopped at the tool round limit",
             n(summary, "agents_stopped_at_round_limit")
+        ));
+    }
+    if n(summary, "test_builds_not_run_for_space") > 0 {
+        line.push_str(&format!(
+            "; {} record(s) whose test builds did not start for lack of disk space",
+            n(summary, "test_builds_not_run_for_space")
         ));
     }
     if n(summary, "runner_commands_refused") > 0 {
@@ -4301,6 +4315,37 @@ mod tests {
             out.reasons
         );
         assert!(out.arms.iter().all(|a| a.state == ArmState::Inconclusive));
+    }
+
+    /// Test builds the free-space floor kept from starting leave the
+    /// functionality arm not run with that reason, and the run summary
+    /// counts the record.
+    #[test]
+    fn test_builds_below_the_space_floor_are_not_run_and_counted() {
+        let case = Case::new(ORIGIN_PATCH).with_variants(false);
+        let why = "the test builds were not run: 3.0 GB free on the disk, below the floor of \
+                   20 GB (`build_space_floor_gb`)";
+        std::fs::create_dir_all(case.tmp.path().join(REL)).unwrap();
+        std::fs::write(
+            case.tmp
+                .path()
+                .join(REL)
+                .join(super::super::lyrik_target_tests::NOT_RUN_FILE),
+            why,
+        )
+        .unwrap();
+        let out = case.judge();
+        assert_eq!(out.target_tests.not_run.as_deref(), Some(why));
+        let f = out.arms.iter().find(|a| a.arm == "functionality").unwrap();
+        assert_eq!(f.state, ArmState::NotRun);
+        assert!(
+            f.reasons.iter().any(|r| r.contains("below the floor")),
+            "{:?}",
+            f.reasons
+        );
+        let s = summary(std::slice::from_ref(&out));
+        assert_eq!(s["test_builds_not_run_for_space"], 1);
+        assert!(summary_line(&s).contains("did not start for lack of disk space"));
     }
 
     /// A runner command refused before it ran is on the fix record with

@@ -185,6 +185,23 @@ pub fn plan(source: &Path, patched_files: &[String]) -> Result<TestPlan, String>
     )
 }
 
+/// The file in a fix directory that says why the runner did not start its
+/// test builds.
+pub const NOT_RUN_FILE: &str = "tests-not-run.txt";
+
+/// The plan for a fix directory, unless the runner left a reason there
+/// for not starting its test builds.
+pub fn plan_for(
+    fix_dir: &Path,
+    source: &Path,
+    patched_files: &[String],
+) -> Result<TestPlan, String> {
+    match std::fs::read_to_string(fix_dir.join(NOT_RUN_FILE)) {
+        Ok(why) if !why.trim().is_empty() => Err(why.trim().to_string()),
+        _ => plan(source, patched_files),
+    }
+}
+
 /// Where the tests of `side`'s copy build: beside the copy, never in it.
 pub fn build_dir(layout: &Layout, side: &str) -> String {
     format!("{}-tests", layout.copy(side))

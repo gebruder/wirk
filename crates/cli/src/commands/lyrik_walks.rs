@@ -61,6 +61,11 @@ pub struct OperatorSettings {
     /// Absent or zero, [`super::lyrik_fix_arms::VARIANT_CAP_DEFAULT`]. A
     /// target's `.lyrik/config.json` does not set this.
     pub fix_variant_cap: Option<u32>,
+    /// The free space, in GB, a full build or a test build needs before it
+    /// starts. Absent, [`super::lyrik_disk::BUILD_SPACE_FLOOR_GB_DEFAULT`];
+    /// zero means no floor. A target's `.lyrik/config.json` does not set
+    /// this.
+    pub build_space_floor_gb: Option<u64>,
     /// How many continuation turns a walk gets after a reply that was
     /// cut off at the output token limit. Absent,
     /// [`WALK_CONTINUATIONS_DEFAULT`]; zero means none. A target's
@@ -149,6 +154,13 @@ impl OperatorSettings {
             Some(n) if n > 0 => n as usize,
             _ => super::lyrik_fix::FIX_TOOL_ROUNDS_DEFAULT,
         }
+    }
+
+    /// The free-space floor for builds, in GB: the operator's, else the
+    /// default. Zero is no floor.
+    pub fn build_space_floor_gb(&self) -> u64 {
+        self.build_space_floor_gb
+            .unwrap_or(super::lyrik_disk::BUILD_SPACE_FLOOR_GB_DEFAULT)
     }
 
     /// The cap on qualified variants per fix record: the operator's, else
@@ -1695,6 +1707,18 @@ mod tests {
 
     /// The fix step's round limit is the operator's: `lyrik.json` in
     /// the data directory sets it, and nothing in a target does.
+    #[test]
+    fn the_build_space_floor_is_the_operator_s_or_twenty_gb() {
+        let read = |json: &str| {
+            serde_json::from_str::<OperatorSettings>(json)
+                .unwrap()
+                .build_space_floor_gb()
+        };
+        assert_eq!(read("{}"), 20);
+        assert_eq!(read(r#"{"build_space_floor_gb": 50}"#), 50);
+        assert_eq!(read(r#"{"build_space_floor_gb": 0}"#), 0);
+    }
+
     #[test]
     fn the_fix_variant_cap_is_the_operator_s_or_six() {
         let read = |json: &str| {

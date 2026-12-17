@@ -12,6 +12,10 @@ tagged.
 
 ### Changed
 
+- A Lyrik full build or test build starts only with `build_space_floor_gb` of
+  disk free (default 20 GB); below it the step is recorded as not run with the
+  reason, the run summary names it, and the run continues
+  ([lyrik.md](docs/lyrik.md#how-to-fix-step-round-limits)).
 - Lyrik writes `findings.json`, `observed.json` and the executed-reproduction
   list whole or not at all, so a write that fails for lack of space leaves the
   previous record, not a truncated one ([lyrik.md](docs/lyrik.md#staged-results-and-truncation)).

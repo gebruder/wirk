@@ -2266,9 +2266,16 @@ async fn full_build(
     options: &[String],
     cache: &mut Option<Result<Build, String>>,
     asm: bool,
+    floor_gb: u64,
 ) -> Result<Build, String> {
     if let Some(c) = cache {
         return c.clone();
+    }
+    // Not started below the free-space floor: recorded, and the run goes on.
+    if let Some(why) = super::lyrik_disk::below_floor(target, floor_gb) {
+        let r = Err(format!("the full build was {why}"));
+        *cache = Some(r.clone());
+        return r;
     }
     let b = rel.join(if asm { "build-asm" } else { "build" });
     let w = format!("/workspace/{}", b.display());
@@ -2402,6 +2409,8 @@ struct GeneratedCase<'a> {
     dir: &'a Path,
     options: &'a [String],
     asm: bool,
+    /// The free-space floor a build needs, in GB.
+    floor_gb: u64,
 }
 
 /// What a full build made from one file that is not C.
@@ -3245,9 +3254,9 @@ async fn run_generated(
     driver: &Driver,
     classes: &[String],
 ) -> Executed {
-    let (dir, options, asm) = (case.dir, case.options, case.asm);
+    let (dir, options, asm, floor_gb) = (case.dir, case.options, case.asm, case.floor_gb);
     let file = ex.file.clone();
-    let build = match full_build(sandbox, target, rel_dir, options, cache, asm).await {
+    let build = match full_build(sandbox, target, rel_dir, options, cache, asm, floor_gb).await {
         Ok(b) => b,
         Err(why) => return ex.not_reproduced(format!("full build: {why}")),
     };
@@ -3324,6 +3333,7 @@ pub async fn run(
     walks: &[String],
     sites: &[(String, usize)],
     exec_reason: Option<&str>,
+    floor_gb: u64,
 ) -> Vec<Executed> {
     let staging = run_dir.join("staging");
     let rel_dir = run_dir
@@ -3377,6 +3387,7 @@ pub async fn run(
                 dir: &dir,
                 options: &options,
                 asm,
+                floor_gb,
             };
             out.push(
                 run_generated(
@@ -3413,7 +3424,17 @@ pub async fn run(
         // The full build, then the extraction.
         let mut attempt: Option<(&'static str, String, String, String)> = None;
         let mut full: Option<Build> = None;
-        match full_build(sandbox, target, &rel_dir, &options, &mut build_cache, false).await {
+        match full_build(
+            sandbox,
+            target,
+            &rel_dir,
+            &options,
+            &mut build_cache,
+            false,
+            floor_gb,
+        )
+        .await
+        {
             Ok(build) => match check_api(&driver, &function, &build.api) {
                 Err(why) => ex.attempts.push(format!("full build: {why}")),
                 Ok(()) => {
@@ -3973,6 +3994,7 @@ int resize(buffer_st *b, size_t n)
             &walks,
             &[],
             Some("sandbox mode exec-only"),
+            0,
         )
         .await;
         assert_eq!(out.len(), 1);
@@ -3984,7 +4006,7 @@ int resize(buffer_st *b, size_t n)
                 .unwrap()
                 .contains("exec cannot run")
         );
-        let out = run(&sandbox, tmp.path(), &run_dir, &walks, &[], None).await;
+        let out = run(&sandbox, tmp.path(), &run_dir, &walks, &[], None, 0).await;
         assert_eq!(
             out[0].reason.as_deref(),
             Some("the walk staged no driver for it")
@@ -4580,6 +4602,7 @@ int resize(buffer_st *b, size_t n)
             &[],
             &[("lib/a.c".to_string(), 22)],
             None,
+            0,
         )
         .await;
         assert_eq!(out.len(), 1);
