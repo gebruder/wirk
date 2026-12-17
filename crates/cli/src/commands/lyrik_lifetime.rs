@@ -2050,8 +2050,9 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
          guard checks; a finding, when your verdict says it does not hold, which you stage as \
          step 4 says; or unreviewed, when it has no verdict or its check cannot be run or does \
          not pass. The runner stages no finding of its own. After your batches it shows you, \
-         once, each check that did not pass, for a second answer, and sends again in smaller \
-         batches the sites you left without a verdict.\n\n\
+         once, each check that did not pass, for a second answer, and sends again, eight a \
+         turn, the sites you left without a verdict, round after round while you answer some \
+         of them.\n\n\
          A site cleared by a guard (a flag, state, counter or lock that code tests to refuse the \
          operation that would break the expectation) has `guarantee` `guard` and a `guard` \
          object: `name`, the guard's variable or field (a field expression names the field it ends \
@@ -3621,15 +3622,22 @@ pub fn settle_with(
     settled
 }
 
-/// The most groups in one batch of sites sent again because the walk
-/// left them unanswered.
-pub const RESEND_GROUPS: usize = 6;
+/// The most sites in one turn of sites sent again because the walk left
+/// them unanswered. A group with more is split.
+pub const RESEND_SITES: usize = 8;
+
+/// The most rounds of sending the unanswered sites again. A round ends
+/// the walk's follow-ups early when the round before it answered none.
+pub const RESEND_ROUNDS: usize = 4;
 
 /// The turns the lifetime walk is sent after its first: the further
 /// batches; then, once, a turn showing each check that did not pass
 /// (and each site found not to hold with no finding staged), for the
-/// walk to answer again; then the sites still unanswered, in smaller
-/// batches. What the walk answers to these decides each site's state.
+/// walk to answer again; then the sites still unanswered, at most
+/// [`RESEND_SITES`] a turn, again in each round (up to
+/// [`RESEND_ROUNDS`]) while the round before answered at least one. A site
+/// still without a verdict after that is unreviewed. What the walk
+/// answers to these decides each site's state.
 pub struct FollowUps {
     target: std::path::PathBuf,
     staging: std::path::PathBuf,
@@ -3638,6 +3646,10 @@ pub struct FollowUps {
     checked: bool,
     queue: std::collections::VecDeque<String>,
     generated: HashMap<String, GenFn>,
+    /// Rounds of unanswered sites sent so far, and how many were open
+    /// when the last one was sent.
+    resends: usize,
+    last_open: Option<usize>,
 }
 
 impl FollowUps {
@@ -3655,6 +3667,8 @@ impl FollowUps {
             batches,
             checked: false,
             queue: Default::default(),
+            resends: 0,
+            last_open: None,
         }
     }
 
@@ -3669,7 +3683,83 @@ impl FollowUps {
             self.checked = true;
             self.plan();
         }
+        if self.queue.is_empty() {
+            self.resend_round();
+        }
         self.queue.pop_front()
+    }
+
+    /// The sites with no verdict yet, each in its group, the groups split
+    /// so no turn carries more than [`RESEND_SITES`].
+    fn unanswered(&self) -> Vec<Group> {
+        let groups: Vec<&Group> = self.batches.iter().flatten().collect();
+        let sites: Vec<Site> = groups
+            .iter()
+            .flat_map(|g| g.sites.iter().cloned())
+            .collect();
+        let read = read_verdicts(&self.staging, &sites);
+        let evals = evaluate_all(&self.target, &sites, &read, &self.generated);
+        let open: HashSet<Line> = sites
+            .iter()
+            .zip(&evals)
+            .filter(|(_, e)| matches!(e, Eval::Unanswered))
+            .map(|(s, _)| (s.file.clone(), s.line))
+            .collect();
+        groups
+            .iter()
+            .flat_map(|g| {
+                let mine: Vec<Site> = g
+                    .sites
+                    .iter()
+                    .filter(|s| open.contains(&(s.file.clone(), s.line)))
+                    .cloned()
+                    .collect();
+                mine.chunks(RESEND_SITES)
+                    .map(|c| Group {
+                        sites: c.to_vec(),
+                        ..(*g).clone()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Queue one more round of the sites still without a verdict, while
+    /// rounds remain and the round before answered at least one.
+    fn resend_round(&mut self) {
+        if self.resends >= RESEND_ROUNDS {
+            return;
+        }
+        let open = self.unanswered();
+        let n: usize = open.iter().map(|g| g.sites.len()).sum();
+        if n == 0 || self.last_open.is_some_and(|before| n >= before) {
+            return;
+        }
+        self.resends += 1;
+        self.last_open = Some(n);
+        let mut turns: Vec<Vec<Group>> = Vec::new();
+        let mut count = 0;
+        for g in open {
+            if turns.is_empty() || count + g.sites.len() > RESEND_SITES {
+                turns.push(Vec::new());
+                count = 0;
+            }
+            count += g.sites.len();
+            turns.last_mut().expect("pushed").push(g);
+        }
+        let total = turns.len();
+        for (k, chunk) in turns.iter().enumerate() {
+            self.queue.push_back(format!(
+                "Lifetime review, sites you have not answered, {} of {}: the sites below have no \
+                 verdict yet. Review them as the walk's instructions say: one verdict per site \
+                 under `sites/`, numbered on from the last verdict file you wrote, with evidence \
+                 that checks, and a finding for each site that does not hold. A site left without \
+                 a verdict is recorded as unreviewed.\n\n## Sites\n{}",
+                k + 1,
+                total,
+                sites_section(chunk, 0)
+            ));
+        }
     }
 
     /// Read the verdicts so far and queue the second answers asked for
@@ -3685,13 +3775,9 @@ impl FollowUps {
         let staged = staged_locations(&self.staging);
         let mut sources = Sources::new(&self.target);
         let mut again = Vec::new();
-        let mut unanswered: HashSet<Line> = HashSet::new();
         for (site, eval) in sites.iter().zip(&evals) {
             match eval {
                 Eval::Failed(_, why) => again.push((site, why.clone())),
-                Eval::Unanswered => {
-                    unanswered.insert((site.file.clone(), site.line));
-                }
                 Eval::Finding => {
                     let func = sources.function_of(&site_cite(site));
                     let has = staged.iter().any(|(f, l)| {
@@ -3719,37 +3805,8 @@ impl FollowUps {
         if !again.is_empty() || !undriven.is_empty() {
             self.queue.push_back(recheck_prompt(&again, &undriven));
         }
-        let regrouped: Vec<Group> = groups
-            .iter()
-            .filter_map(|g| {
-                let mine: Vec<Site> = g
-                    .sites
-                    .iter()
-                    .filter(|s| unanswered.contains(&(s.file.clone(), s.line)))
-                    .cloned()
-                    .collect();
-                (!mine.is_empty()).then(|| Group {
-                    sites: mine,
-                    ..(*g).clone()
-                })
-            })
-            .collect();
-        let chunks: Vec<Vec<Group>> = regrouped
-            .chunks(RESEND_GROUPS)
-            .map(<[Group]>::to_vec)
-            .collect();
-        for (k, chunk) in chunks.iter().enumerate() {
-            self.queue.push_back(format!(
-                "Lifetime review, sites you have not answered, {} of {}: the sites below have no \
-                 verdict yet. Review them as the walk's instructions say: one verdict per site \
-                 under `sites/`, numbered on from the last verdict file you wrote, with evidence \
-                 that checks, and a finding for each site that does not hold. A site left without \
-                 a verdict is recorded as unreviewed.\n\n## Sites\n{}",
-                k + 1,
-                chunks.len(),
-                sites_section(chunk, 0)
-            ));
-        }
+        // The sites left without a verdict are sent again by
+        // [`FollowUps::resend_round`].
     }
 }
 
@@ -5076,6 +5133,92 @@ static void req_free(struct req *x) { release(x); }
 
     /// After the walk's batches, it is shown each check that did not
     /// pass, once, then sent the sites it left unanswered; then nothing.
+    #[test]
+    fn unanswered_sites_are_sent_again_while_a_round_answers_some() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("h.c"), HELD).unwrap();
+        let (groups, _) = review(
+            tmp.path(),
+            &[ScopedFile {
+                path: "h.c".into(),
+                lines: HELD.lines().count(),
+            }],
+        );
+        let lines: Vec<usize> = groups
+            .iter()
+            .flat_map(|g| g.sites.iter().map(|s| s.line))
+            .collect();
+        assert!(lines.contains(&3) && lines.contains(&4), "{lines:?}");
+        let (batches, _) = batch(groups);
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        let mut f = FollowUps::new(tmp.path(), &staging, batches, HashMap::new());
+        // No verdict at all: the first round sends every site.
+        let first = f.next_turn().unwrap();
+        assert!(
+            first.starts_with("Lifetime review, sites you have not answered, 1 of 1"),
+            "{first}"
+        );
+        assert!(
+            first.contains("- line 3:") && first.contains("- line 4:"),
+            "{first}"
+        );
+        // One answered: the next round sends the other.
+        std::fs::write(
+            staging.join(VERDICTS_DIR).join("site-001.json"),
+            serde_json::json!({"file": "h.c", "line": 3, "holds": false,
+                               "guarantee": "none", "why": "nothing clears it"})
+            .to_string(),
+        )
+        .unwrap();
+        let second = f.next_turn();
+        // A verdict without a staged finding is asked about first.
+        let second = match second {
+            Some(t) if t.starts_with("Lifetime review, second answers.") => f.next_turn(),
+            other => other,
+        }
+        .unwrap();
+        assert!(
+            second.contains("- line 4:") && !second.contains("- line 3:"),
+            "{second}"
+        );
+        // A round that answers none ends the follow-ups.
+        assert_eq!(f.next_turn(), None);
+    }
+
+    /// A turn of sites sent again carries at most [`RESEND_SITES`]: a
+    /// group with more is split.
+    #[test]
+    fn a_resend_turn_carries_at_most_eight_sites() {
+        let body: String = (0..20).map(|i| format!("  l->f{i} = r;\n")).collect();
+        let src = format!("static void keep(struct conn *l, struct req *r)\n{{\n{body}}}\n");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("m.c"), &src).unwrap();
+        let (groups, _) = review(
+            tmp.path(),
+            &[ScopedFile {
+                path: "m.c".into(),
+                lines: src.lines().count(),
+            }],
+        );
+        let total: usize = groups.iter().map(|g| g.sites.len()).sum();
+        assert_eq!(total, 20);
+        let (batches, _) = batch(groups);
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        let mut f = FollowUps::new(tmp.path(), &staging, batches, HashMap::new());
+        let mut turns = Vec::new();
+        while let Some(t) = f.next_turn() {
+            turns.push(t);
+        }
+        // One round of three turns (8, 8, 4); nothing answered, so no second.
+        assert_eq!(turns.len(), 3, "{turns:#?}");
+        for t in &turns {
+            assert!(t.matches("- line ").count() <= RESEND_SITES);
+        }
+        assert!(turns[0].contains("1 of 3"));
+    }
+
     #[test]
     fn follow_ups_ask_again_once_then_resend_unanswered_sites() {
         let tmp = tempfile::tempdir().unwrap();

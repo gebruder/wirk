@@ -386,8 +386,10 @@ with no driver. Like every walk's, each finding of the review has a driver for
 the [executed reproduction](#executed-reproductions-for-c-memory-safety-findings). The walk's second answer decides between
 cleared and finding; one that still does not check leaves the site unreviewed. A
 check the harness cannot run is not asked again. Sites still without a verdict
-are then sent again, in batches of 6 groups. `batches.follow_up_turns` counts
-these turns. A site whose clearance did not check is not left to the
+are then sent again, at most 8 sites a turn, a large group split, and again in
+a further round (up to 4 rounds) while the round before answered at least one
+of them; a site still without one after that is unreviewed with the reason
+`no_verdict`. `batches.follow_up_turns` counts these turns. A site whose clearance did not check is not left to the
 review's word. In the turn that shows the failed checks the review is asked
 for a driver for each such site, its `finding` the site's id
 (`site::<file>:<line>`). Each site still `check_failed` after the review is

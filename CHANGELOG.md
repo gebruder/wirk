@@ -21,6 +21,9 @@ tagged.
 
 ### Changed
 
+- Lyrik's lifetime review sends the sites still without a verdict again,
+  eight a turn, in up to four rounds while each round answers some of them,
+  in place of one resend in batches of six groups.
 - Lyrik's lifetime review reads C templates the build fills in (`.c.in`,
   `.h.in`) as C source.
 - Lyrik's lifetime review also lists value sites from the code's own shape:
