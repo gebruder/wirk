@@ -1603,6 +1603,24 @@ pub fn counted<'s>(
     q.into_iter().take(cap).map(|(_, s)| s).collect()
 }
 
+/// The order the runner runs `specs` in with the patch in: the counted
+/// ones first, in the order they count, then every other one, so the
+/// record holds each variant's run with the patch in.
+pub fn patched_order<'s>(
+    counted: &[&'s VariantSpec],
+    specs: &'s [VariantSpec],
+) -> Vec<&'s VariantSpec> {
+    counted
+        .iter()
+        .copied()
+        .chain(
+            specs
+                .iter()
+                .filter(|s| !counted.iter().any(|c| c.command == s.command)),
+        )
+        .collect()
+}
+
 /// [`execution_of`] in the first of `layouts` that has a poisoned run of
 /// `command`: a variant is checked once, where it qualified.
 pub fn execution_in(log: &Log, layouts: &[&Layout], command: &str) -> Execution {
@@ -5097,6 +5115,74 @@ pub(crate) mod tests {
                 .map(|v| v.id.as_str())
                 .collect::<Vec<_>>(),
             ["variants/c/run.py", "variants/a/run.py"]
+        );
+    }
+
+    /// Runs of variants past the cap, on the baseline and with the patch
+    /// in, are kept for a later reading and change nothing now: the same
+    /// variants count and the arm reads the same.
+    #[test]
+    fn runs_past_the_cap_are_recorded_and_change_nothing() {
+        let l = layout();
+        let specs = [
+            agent_spec("a", "pa"),
+            agent_spec("b", "pb"),
+            agent_spec("c", "pc"),
+        ];
+        let mut only_counted = Runs::new();
+        variant_runs(&mut only_counted, &l, &specs[2], true, false);
+        variant_runs(&mut only_counted, &l, &specs[0], true, false);
+        let mut every = Runs::new();
+        variant_runs(&mut every, &l, &specs[2], true, false);
+        variant_runs(&mut every, &l, &specs[0], true, false);
+        // b runs after the cap is full, and still shows the defect.
+        variant_runs(&mut every, &l, &specs[1], true, true);
+        let read = |runs: &Runs| {
+            let log = Log(&runs.0);
+            let ids: Vec<String> = counted(&log, &[&l], &specs, 2, None)
+                .iter()
+                .map(|v| v.id.clone())
+                .collect();
+            let (arm, _, results) = variant_arm_in(
+                &log,
+                &l,
+                &specs,
+                Ok(None),
+                &[REPRO],
+                &VariantRules {
+                    minimum: 2,
+                    cap: 2,
+                    opt_out: &|_| None,
+                    patched_run: &|c, contract| patched_poc(&log, &l, c, contract),
+                    execution: &|spec| execution_of(&log, &l, &spec.command),
+                    phase: &|_| Phase::BeforePatch,
+                    memory: None,
+                    patch_in: &|_| true,
+                },
+            );
+            let outcomes: Vec<&str> = results.iter().map(|v| v.outcome).collect();
+            (ids, arm.state, outcomes)
+        };
+        let (ids, state, outcomes) = read(&only_counted);
+        assert_eq!(ids, ["variants/c/run.py", "variants/a/run.py"]);
+        assert_eq!(state, ArmState::Pass);
+        assert_eq!(read(&every).0, ids);
+        assert_eq!(read(&every).1, state);
+        assert_eq!(outcomes[0], "held");
+        assert_eq!(read(&every).2, ["held", "over_cap", "held"]);
+        // With the patch in, the counted ones run first, then the rest.
+        let log = Log(&every.0);
+        let order: Vec<&str> = patched_order(&counted(&log, &[&l], &specs, 2, None), &specs)
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "variants/c/run.py",
+                "variants/a/run.py",
+                "variants/b/run.py"
+            ]
         );
     }
 

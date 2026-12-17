@@ -19,6 +19,10 @@ tagged.
 
 ### Changed
 
+- Lyrik's fix step runs every variant in the baseline and with the patch in,
+  past the cap and whether or not it qualifies, so a stored run can be decided
+  again under a later rule; the cap still decides which variants count
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - For a Lyrik memory-safety finding, a variant shows the defect only with a
   sanitizer report of a fitting kind that has a frame from the target's code;
   an exit code or the harness's own assertion decides nothing, and after the

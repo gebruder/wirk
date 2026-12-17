@@ -1469,8 +1469,12 @@ The arms, in `arms` order:
   *The cap.* At most `fix_variant_cap` qualified variants count per fix
   record (default 6; set it in the data directory's `lyrik.json`). They count
   in the order they qualified on the baseline, and the rest are `over_cap`.
-  The runner stops running variants in the baseline once the cap is reached,
-  and the agent is not asked for more. The default comes from rounds 20 and
+  The agent is not asked for more once the cap is reached, but the runner
+  still runs every variant it has in the baseline, with the poisoned-copy
+  check where one reaches its attack, and every variant in the patched copy,
+  the counted ones first. Only the counted ones decide the arm; the rest are
+  on the record, with their sanitizer reports, so a stored run can be read
+  again under a later rule with no model call. The default comes from rounds 20 and
   21 of the benchmark: across the 12 fix records where a qualified variant
   stayed open, the first open one was within the first six qualified in 11,
   and round 20 never needed more than six to settle a record. Round 21, with

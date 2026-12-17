@@ -3930,33 +3930,29 @@ impl FixRunner {
         true
     }
 
-    /// Qualify `specs` on the baseline, in order, until `cap` of `all`
-    /// count: each runs once in the baseline copy and, if it reached its
-    /// attack there, once in a copy of the baseline whose target files
-    /// fail as soon as they are loaded (`files`, with every target file
-    /// its script names), where a harness that runs the target's code
-    /// cannot run the same way and one that only reads the source can.
-    /// `home` is the layout the specs were written under; `layouts` are
-    /// where a poisoned run may already be.
-    #[allow(clippy::too_many_arguments)]
+    /// Run every one of `specs` on the baseline, in order, whether or not
+    /// the cap is already full, so the record holds each variant's run for
+    /// a later reading: each runs once in the baseline copy and, if it
+    /// reached its attack there, once in a copy of the baseline whose
+    /// target files fail as soon as they are loaded (`files`, with every
+    /// target file its script names), where a harness that runs the
+    /// target's code cannot run the same way and one that only reads the
+    /// source can. Which variants count is decided from the log, in the
+    /// order they qualified, up to the cap. `home` is the layout the specs
+    /// were written under; `layouts` are where a poisoned run may already
+    /// be.
     async fn qualify(
         &mut self,
         target: &Path,
         home: &lyrik_fix_arms::Layout,
         layouts: &[&lyrik_fix_arms::Layout],
-        all: &[lyrik_fix_arms::VariantSpec],
         specs: &[lyrik_fix_arms::VariantSpec],
         files: &[String],
-        cap: usize,
-        memory: Option<&lyrik_fix_arms::MemoryRule>,
     ) {
         let mut poisoned_made = false;
         for spec in specs {
             let observed = self.observed();
             let log = lyrik_fix_arms::Log(&observed);
-            if lyrik_fix_arms::counted(&log, layouts, all, cap, memory).len() >= cap {
-                return;
-            }
             let baseline = home.in_copy("baseline", &spec.command);
             if log.runs(&baseline).is_empty() && self.exec(&baseline).await.is_none() {
                 continue;
@@ -4060,14 +4056,15 @@ impl FixRunner {
             command: command.to_string(),
         };
         let one = std::slice::from_ref(&spec);
-        self.qualify(target, layout, &[layout], one, one, files, usize::MAX, None)
-            .await;
+        self.qualify(target, layout, &[layout], one, files).await;
         lyrik_fix_arms::execution_of(&lyrik_fix_arms::Log(&self.observed()), layout, command)
     }
 
-    /// Run in `layout`'s patched copy each of `specs` that counts: it
-    /// qualified on the baseline and is within the cap. A command the
-    /// log already holds a run of is not run again.
+    /// Run in `layout`'s patched copy every one of `specs`: first those
+    /// that count (qualified on the baseline, within the cap), then the
+    /// rest, so the record holds each variant's run with the patch in for
+    /// a later reading. Only the counted ones decide the verdict. A command
+    /// the log already holds a run of is not run again.
     async fn run_patched(
         &mut self,
         layout: &lyrik_fix_arms::Layout,
@@ -4078,7 +4075,8 @@ impl FixRunner {
     ) {
         let observed = self.observed();
         let log = lyrik_fix_arms::Log(&observed);
-        let commands: Vec<String> = lyrik_fix_arms::counted(&log, layouts, specs, cap, memory)
+        let counted = lyrik_fix_arms::counted(&log, layouts, specs, cap, memory);
+        let commands: Vec<String> = lyrik_fix_arms::patched_order(&counted, specs)
             .into_iter()
             .map(|s| layout.in_copy("patched", &s.command))
             .collect();
@@ -4586,17 +4584,8 @@ async fn dispatch_fixes(
             {
                 baseline_ready = true;
                 let carried = lyrik_fix::carried_variants(&c, &run_id_t);
-                r.qualify(
-                    &target_t,
-                    &layout,
-                    &[&layout],
-                    &carried,
-                    &carried,
-                    &first_files,
-                    cap,
-                    memory,
-                )
-                .await;
+                r.qualify(&target_t, &layout, &[&layout], &carried, &first_files)
+                    .await;
             }
             for ask in 0..=lyrik_fix::MORE_VARIANT_ASKS {
                 let have = match runner.as_ref() {
@@ -4632,17 +4621,8 @@ async fn dispatch_fixes(
                 ));
                 if let Some(r) = runner.as_mut() {
                     let all = specs_now(r, &rel_dir);
-                    r.qualify(
-                        &target_t,
-                        &layout,
-                        &[&layout],
-                        &all,
-                        &all,
-                        &first_files,
-                        cap,
-                        memory,
-                    )
-                    .await;
+                    r.qualify(&target_t, &layout, &[&layout], &all, &first_files)
+                        .await;
                 }
             }
             let frozen: Vec<String> = lyrik_fix_arms::freeze(&fix_dir, &layout)
@@ -4708,17 +4688,8 @@ async fn dispatch_fixes(
                         && r.prepare(&layout, &revision).await
                     {
                         let all = specs_now(r, &rel_dir);
-                        r.qualify(
-                            &target_t,
-                            &layout,
-                            &[&layout],
-                            &all,
-                            &all,
-                            &files,
-                            cap,
-                            memory,
-                        )
-                        .await;
+                        r.qualify(&target_t, &layout, &[&layout], &all, &files)
+                            .await;
                         r.run_patched(&layout, &[&layout], &all, cap, memory).await;
                     }
                 }
@@ -4864,17 +4835,8 @@ async fn dispatch_fixes(
                             && r.prepare(&layout2, &revision).await
                         {
                             let all = specs_now(r, &rel2);
-                            r.qualify(
-                                &target_t,
-                                &layout2,
-                                &[&layout2, &layout],
-                                &all,
-                                &all,
-                                &files2,
-                                cap,
-                                memory,
-                            )
-                            .await;
+                            r.qualify(&target_t, &layout2, &[&layout2, &layout], &all, &files2)
+                                .await;
                             r.run_patched(&layout2, &[&layout2, &layout], &all, cap, memory)
                                 .await;
                         }
