@@ -309,6 +309,14 @@ enum LyrikCommands {
         #[arg(long)]
         output: std::path::PathBuf,
     },
+    /// Decide a stored run again with this binary, from its records alone:
+    /// confirmations, executed evidence, variants, functionality, arms and
+    /// verdicts, one JSON line per finding or record and stage. No model is
+    /// called and no command is run.
+    Rejudge {
+        /// The run directory, `<target>/.lyrik/state/runs/<run-id>`.
+        run_dir: std::path::PathBuf,
+    },
     /// Validate a `findings.json` file against the lyrik 1.1 schema.
     /// Exits non-zero with a structured error list on any conformance
     /// failure; the schema is `docs/lyrik-json-schema.json` and its
@@ -3016,6 +3024,7 @@ async fn main() -> Result<()> {
                 commands::lyrik::report(&format, findings.as_deref(), run.as_deref(), &output).await
             }
             LyrikCommands::Validate { path } => commands::lyrik_validate::run(&path),
+            LyrikCommands::Rejudge { run_dir } => commands::lyrik_rejudge::run(&run_dir),
             LyrikCommands::ToolBridge { socket } => commands::lyrik::tool_bridge(&socket).await,
         },
     }
