@@ -280,8 +280,30 @@ declared type, a struct or container rather than a string, is a copy of that
 container. Its expectation asks about the elements the copy shares, not about
 where the container is allocated.
 
+It also lists sites where the meaning of a value is at stake, from the code's
+own shape, at lines no lifetime site holds:
+
+- a call result tested for truth (`if (r)`, `if (!r)`) where the target treats
+  the callee as returning a negative value on error: a function whose body
+  returns a negative literal or constant, or whose result the target compares
+  `< 0`, `<= 0` or `== -1` anywhere (CWE-253, CWE-394);
+- a length or size cast to `int`, `short`, `char` or an 8- or 16-bit type, or
+  an `int` set from `strlen` (CWE-197, CWE-681);
+- a C-string function (`strlen`, `strcmp`, `strcpy`, `strchr` and the like)
+  on a field the target declares with a length beside it, such as `username`
+  and `username_len` (CWE-158, CWE-170, CWE-626);
+- a `switch` that maps constants to constants, with a default or labels that
+  share an arm, such as a library's status codes to the caller's own
+  (CWE-697, CWE-1023).
+
+Which callees return a negative value and which fields carry a length are read
+from the target's C sources and headers, not from a list. These sites get the
+same three states as the others; a finding at one is staged as
+`improper_error_handling`, `integer_truncation`, `input_validation`, `auth` or
+`logic_error`.
+
 It groups the sites by enclosing function, callbacks first, then inserts,
-container copies, stores and releases, and splits the groups into batches of 24,
+container copies, stores, releases and the value sites, and splits the groups into batches of 24,
 at most 8 batches. The run gets one more walk, `lifetime-review`, whose text the
 runner writes, in place of an installed walk. The text carries the first batch;
 each further batch is sent in a later turn of the walk, with the walk's full

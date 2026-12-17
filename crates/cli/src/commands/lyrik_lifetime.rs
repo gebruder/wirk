@@ -58,6 +58,16 @@ pub enum SiteKind {
     StoredReference,
     /// A free or release.
     Release,
+    /// A call result tested for truth where the target treats the callee
+    /// as returning a negative value on error.
+    NegativeTruthTest,
+    /// A length or size cast to a smaller or signed type.
+    Narrowing,
+    /// A C-string function on a field the target keeps a length beside.
+    CStringOnLength,
+    /// A switch mapping one set of constants to another, with a default or
+    /// a shared arm.
+    CodeMapping,
 }
 
 impl SiteKind {
@@ -70,6 +80,12 @@ impl SiteKind {
                 "pointer stored into a holder from storage it does not own"
             }
             SiteKind::Release => "free or release",
+            SiteKind::NegativeTruthTest => {
+                "result tested for truth where the callee returns a negative value on error"
+            }
+            SiteKind::Narrowing => "length or size narrowed to a smaller or signed type",
+            SiteKind::CStringOnLength => "C-string function on data kept with a length",
+            SiteKind::CodeMapping => "mapping from one set of codes to another",
         }
     }
 }
@@ -1427,6 +1443,7 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
     let mut groups: Vec<Group> = Vec::new();
     let mut all = Vec::new();
     let mut index = None;
+    let mut shape_facts: Option<super::lyrik_shapes::Facts> = None;
     for f in files.iter().filter(|f| is_c(&f.path)) {
         let Ok(text) = std::fs::read_to_string(target.join(&f.path)) else {
             continue;
@@ -1434,7 +1451,17 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
         let source: Vec<&str> = text.lines().collect();
         let funcs = functions(&mask(&text));
         let headers = header_decls(target, &f.path, &text, &mut index);
-        let sites = sites_with(&f.path, &text, &headers);
+        let mut sites = sites_with(&f.path, &text, &headers);
+        // The value sites, at lines the lifetime sites leave free: a verdict
+        // names its site by file and line.
+        let facts = shape_facts.get_or_insert_with(|| super::lyrik_shapes::facts(target));
+        let taken: std::collections::HashSet<usize> = sites.iter().map(|s| s.line).collect();
+        sites.extend(
+            super::lyrik_shapes::sites(&f.path, &text, facts)
+                .into_iter()
+                .filter(|s| !taken.contains(&s.line)),
+        );
+        sites.sort_by_key(|s| (s.line, s.kind));
         all.extend(sites.iter().cloned());
         for Function {
             name, start, end, ..
@@ -1891,6 +1918,45 @@ pub fn expectation(kind: SiteKind) -> &'static str {
              elements lives no longer than the pool that holds them. CWE-416, CWE-825, CWE-672; \
              CERT C DCL30-C (declare objects with appropriate storage durations), MEM30-C."
         }
+        SiteKind::NegativeTruthTest => {
+            "A call whose result is tested for truth (`if (r)`, `if (!r)`, `r ? :`) where the \
+             target treats the callee as returning a negative value on error (it returns one, or \
+             the target compares its result `< 0` elsewhere): a negative result is true, so an \
+             error passes the test as success and the code goes on with what the call did not \
+             produce. The test compares the result against the callee's error values (`<= 0`, \
+             `< 0`), or the code shows the callee returns no negative value on any path this \
+             caller reaches. CWE-253 (incorrect check of function return value), CWE-394 \
+             (unexpected status code or return value); CERT C ERR33-C."
+        }
+        SiteKind::Narrowing => {
+            "A length or size converted to a smaller or signed type (a cast to `int`, `short`, \
+             `char` or an 8- or 16-bit type, or an `int` set from `strlen`) loses its high bits or \
+             its sign when the value exceeds the type, and the shortened value then sizes an \
+             allocation, a copy, a bound or a loop. The code shows the value cannot exceed the type \
+             there (a check before it, a bound on the input that reaches it), or keeps the wider \
+             type. CWE-197 (numeric truncation error), CWE-681 (incorrect conversion between \
+             numeric types), CWE-190; CERT C INT31-C."
+        }
+        SiteKind::CStringOnLength => {
+            "A C-string function (`strlen`, `strcmp`, `strcpy`, `strchr` and the like) applied to \
+             a field the target keeps a length beside treats the first NUL byte as the end. Data \
+             carried with an explicit length can hold NUL bytes, so the function sees only a \
+             prefix (an identity, a name or a key cut at the NUL, which then matches another), or \
+             reads past the end where no NUL follows. The code shows the data cannot hold a NUL \
+             before its length (checked, or built as a C string) or uses the stored length. \
+             CWE-158 (improper neutralization of null byte), CWE-170 (improper null \
+             termination), CWE-626 (null byte interaction error); CERT C STR32-C."
+        }
+        SiteKind::CodeMapping => {
+            "A mapping from one set of codes to another (a `switch` over what a library or a peer \
+             returns, setting or returning this code's own constants) decides what the caller does \
+             with each case. Where several input codes share an arm or unknown codes fall to a \
+             default, each must land on an output that keeps the caller's decision safe: a code \
+             that means a mismatch, a changed key or an error does not map to one that means \
+             absent, unknown or success, and the default is the refusing one. CWE-697 (incorrect \
+             comparison), CWE-1023 (incomplete comparison with missing factors), CWE-394 \
+             (unexpected status code or return value)."
+        }
         SiteKind::Release => {
             "After a free or release, no copy of the pointer is used or released again: the holder \
              is cleared or goes out of scope, and every other path that releases the same object, \
@@ -1933,10 +1999,11 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
     };
     let mut out = format!(
         "---\nname: {LIFETIME_WALK}\ndescription: Review each site in the scoped C files where an \
-         object's lifetime is at stake against the documented expectation for it\n---\n\n\
+         object's lifetime or a value's meaning is at stake against the documented expectation for it\n---\n\n\
          # {LIFETIME_WALK}\n\n\
          The runner found, in the C files this run is scoped to, the sites below where an object's \
-         lifetime is at stake, and grouped them by function. For each group:\n\n\
+         lifetime, or the meaning of a value, is at stake, and grouped them by function. For each \
+         group:\n\n\
          1. Read the code given, and more of the file with `read_file` (passing `offset` and \
          `limit`) when the excerpt does not show where a pointer comes from or what else can \
          release it, including the code a callback or a cleanup routine runs.\n\
@@ -1948,7 +2015,9 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
          (next to `findings/`), as the section on verdicts below says.\n\
          4. A site where nothing in the code guarantees the expectation, and a path exists that \
          breaks it, is a finding. Stage it with the class that fits (`use_after_free`, \
-         `double_free`, `dangling_reference`, `memory_safety`), the site's file and line, and a \
+         `double_free`, `dangling_reference`, `memory_safety`; for the value sites \
+         `improper_error_handling`, `integer_truncation`, `input_validation`, `auth` or \
+         `logic_error`), the site's file and line, and a \
          threat model whose harm path follows that path. For each finding, also write its \
          driver, as the staging section says: `drivers/driver-NNN.json` under this walk's \
          staging directory, its `finding` the finding's `stable_id`, with the input bytes and \
@@ -1960,7 +2029,8 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
          group.{more}\n\n## Verdicts\n\n\
          A verdict is a JSON object: `file` and `line` (the site's), `holds` (`true` when the code \
          shows the expectation holding), `guarantee` (one of `reference`, `relookup`, `deferred`, \
-         `ownership`, `same_lifetime`, `no_use_after`, `guard`, `none`) and `why`. For a copy of a \
+         `ownership`, `same_lifetime`, `no_use_after`, `checked`, `guard`, `none`; `checked` for a \
+         value site the code shows safe) and `why`. For a copy of a \
          container, `why` names what allocated the elements the copy shares and whether that \
          storage lives as long as the holder; where the container itself is allocated does not \
          answer it. A citation is \
@@ -1969,7 +2039,9 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
          `evidence`: a chain of citations, or a list of chains, each starting at a line of the \
          site's function and going on, through the functions it calls, to the code that makes \
          the site hold: the matching release, the transfer of ownership, the reference-count \
-         step, or the allocation whose lifetime covers the holder. At least one cited line names \
+         step, or the allocation whose lifetime covers the holder; for a value site, the check \
+         or the bound that keeps the value safe, or the code that shows the callee returns no \
+         negative value. At least one cited line names \
          something the site's own line names. The runner checks each quote against its line and \
          each chain against the code. Two sites may give the same reason only if each cites its \
          own evidence. Each site ends in one of three states: cleared, when its evidence or \

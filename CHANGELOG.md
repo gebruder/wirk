@@ -21,6 +21,12 @@ tagged.
 
 ### Changed
 
+- Lyrik's lifetime review also lists value sites from the code's own shape:
+  a call result tested for truth where the target treats the callee as
+  returning a negative value on error, a length cast to a narrower type, a
+  C-string function on a field kept with a length, and a switch mapping one
+  set of codes to another with a default or a shared arm; each gets the same
+  three states as a lifetime site.
 - In defender mode a brocard rule no longer removes a Lyrik finding the runner
   reproduced by execution, or one two or more walks filed at the same site:
   the finding stays with the rule's objection under `brocard_objections`, the

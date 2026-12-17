@@ -40,6 +40,7 @@ pub mod lyrik_rejudge;
 pub mod lyrik_replay;
 pub mod lyrik_sarif;
 pub mod lyrik_semgrep;
+pub mod lyrik_shapes;
 pub mod lyrik_steps;
 pub mod lyrik_target_tests;
 pub mod lyrik_trace;
