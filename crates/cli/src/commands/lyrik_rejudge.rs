@@ -212,6 +212,44 @@ fn report(id: &str, round: &str, out: &FixOutcome) {
     );
 }
 
+/// What stands behind a finding's confirmation for the fix step.
+#[derive(Debug, PartialEq)]
+enum Evidence {
+    /// A reproduction the poisoned copy shows runs the target's code.
+    Executed(String),
+    /// Each checked reproduction a static check or undecided.
+    NoneExecuted,
+    /// The run had the check and checked no reproduction of it.
+    NotChecked,
+    /// The run is older than the check: it cannot be decided again.
+    OlderThanTheCheck,
+}
+
+/// The fix step's evidence for a finding from the poisoned-copy decisions
+/// on the log (`rows`, one per reproduction in the order the fix step tries
+/// them) and, where they cannot decide, the checks the run recorded
+/// (`stored`, source and execution). Only an executed check is evidence: one
+/// that could not decide counts as a static check does.
+fn decide_evidence(
+    rows: &[(&str, arms::Execution)],
+    stored: &[(String, String)],
+    has_checks: bool,
+) -> Evidence {
+    if let Some((source, _)) = rows.iter().find(|(_, e)| lyrik_fix::executed_evidence(*e)) {
+        return Evidence::Executed(format!("{source} executed"));
+    }
+    if let Some((source, _)) = stored.iter().find(|(_, e)| e == "executed") {
+        return Evidence::Executed(format!("{source} executed (the run's check)"));
+    }
+    if rows.iter().any(|(_, e)| *e != arms::Execution::Unchecked) || !stored.is_empty() {
+        Evidence::NoneExecuted
+    } else if has_checks {
+        Evidence::NotChecked
+    } else {
+        Evidence::OlderThanTheCheck
+    }
+}
+
 /// Decide the stored run at `run_dir` (`<target>/.lyrik/state/runs/<run>`)
 /// again and print the stage lines.
 pub fn run(run_dir: &Path) -> Result<()> {
@@ -263,41 +301,64 @@ pub fn run(run_dir: &Path) -> Result<()> {
         })
         .unwrap_or_default();
     ids.sort_unstable();
+    // Findings the stored checks leave with no executed evidence: the fix
+    // step would not take them, so their fix records are not replayed.
+    let mut unconfirmed: Vec<&str> = Vec::new();
+    let has_checks = body.get("reproduction_checks").is_some();
     for id in ids {
         let Some(c) = confirmed.iter().find(|c| c.stable_id == id) else {
             line(id, "confirmation", "no agreed reproduction at its site");
             continue;
         };
-        line(
-            id,
-            "confirmation",
-            format!("confirmed by {}", c.reproduction.stable_id),
-        );
         let rel_dir = format!("staging/fix/{}", lyrik_fix::slug(id));
-        let mut chosen = None;
-        let mut any_checked = false;
+        // The poisoned-copy decisions on the log first; where they cannot
+        // decide, the check the run recorded. Only an executed one is
+        // evidence. A run older than the check cannot be decided again.
+        let stored: Vec<&Value> = body
+            .get("reproduction_checks")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter(|x| x.get("stable_id").and_then(Value::as_str) == Some(id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut rows = Vec::new();
         for (r, source) in lyrik_fix::reproduction_candidates(c) {
             let layout = Layout::for_reproduction(&run_id, &rel_dir, &r.command);
-            let e = arms::execution_of(&log, &layout, &r.command);
-            if e != arms::Execution::Unchecked {
-                any_checked = true;
-            }
-            if e != arms::Execution::StaticCheck {
-                chosen = Some((source, e));
-                break;
-            }
+            rows.push((source, arms::execution_of(&log, &layout, &r.command)));
         }
-        line(
-            id,
-            "reproduction_execution",
-            match (chosen, any_checked) {
-                (_, false) => {
-                    "unchecked: no stored baseline and poisoned run of a reproduction".to_string()
-                }
-                (Some((source, e)), true) => format!("{source} {e:?}").to_lowercase(),
-                (None, true) => "every reproduction a static check: unconfirmed".to_string(),
-            },
-        );
+        let stored: Vec<(String, String)> = stored
+            .iter()
+            .map(|s| {
+                let f = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                (f("source"), f("execution"))
+            })
+            .collect();
+        let confirmed_by = format!("confirmed by {}", c.reproduction.stable_id);
+        let (confirmation, execution) = match decide_evidence(&rows, &stored, has_checks) {
+            Evidence::Executed(e) => (confirmed_by, e),
+            Evidence::NoneExecuted => {
+                unconfirmed.push(id);
+                (
+                    "unconfirmed: no reproduction shown to run the target's code".to_string(),
+                    "none executed: each a static check or undecided".to_string(),
+                )
+            }
+            Evidence::NotChecked => {
+                unconfirmed.push(id);
+                (
+                    "unconfirmed: the run did not check a reproduction of it".to_string(),
+                    "not checked in the run".to_string(),
+                )
+            }
+            Evidence::OlderThanTheCheck => (
+                confirmed_by,
+                "unchecked: no stored baseline and poisoned run of a reproduction".to_string(),
+            ),
+        };
+        line(id, "confirmation", confirmation);
+        line(id, "reproduction_execution", execution);
     }
     // Each fix record, its first round and its revision.
     let records = body
@@ -317,6 +378,14 @@ pub fn run(run_dir: &Path) -> Result<()> {
             );
             continue;
         };
+        if unconfirmed.contains(&id) {
+            line(
+                id,
+                "fix",
+                "not replayed: no reproduction of the finding was shown to run the target's code",
+            );
+            continue;
+        }
         let c = as_fixed(c, record);
         let dir = record
             .get("dir")
@@ -360,6 +429,50 @@ mod tests {
         assert!(run_dir_target(&dir).is_some());
         run(&dir).unwrap();
         assert!(super::run(&t.path().join("missing")).is_err());
+    }
+
+    /// The evidence rule on the shapes the stored runs hold: the fourth
+    /// draw's Haiku 041 p12_mutl.c:126, whose log cannot decide and whose run
+    /// recorded its runner reproduction executed; Haiku 063 roadmap.php:90,
+    /// every reproduction a static check; a check the run recorded as
+    /// undecided and used, which the earlier rule allowed; a finding the run
+    /// did not check; and a run older than the check.
+    #[test]
+    fn only_an_executed_check_confirms_a_finding() {
+        use arms::Execution::*;
+        let s = |src: &str, e: &str| (src.to_string(), e.to_string());
+        assert_eq!(
+            decide_evidence(&[("walk", Unchecked)], &[s("runner", "executed")], true),
+            Evidence::Executed("runner executed (the run's check)".into())
+        );
+        assert_eq!(
+            decide_evidence(&[("walk", StaticCheck), ("runner", Executed)], &[], true),
+            Evidence::Executed("runner executed".into())
+        );
+        assert_eq!(
+            decide_evidence(
+                &[("walk", StaticCheck), ("walk", StaticCheck)],
+                &[s("walk", "static_check"), s("walk", "static_check")],
+                true
+            ),
+            Evidence::NoneExecuted
+        );
+        assert_eq!(
+            decide_evidence(&[("runner", Unchecked)], &[s("runner", "unchecked")], true),
+            Evidence::NoneExecuted
+        );
+        assert_eq!(
+            decide_evidence(&[("walk", Unchecked)], &[], true),
+            Evidence::NotChecked
+        );
+        assert_eq!(
+            decide_evidence(&[("walk", Unchecked)], &[], false),
+            Evidence::OlderThanTheCheck
+        );
+        // The fix step's own rule.
+        assert!(lyrik_fix::executed_evidence(Executed));
+        assert!(!lyrik_fix::executed_evidence(Unchecked));
+        assert!(!lyrik_fix::executed_evidence(StaticCheck));
     }
 
     fn run_dir_target(p: &Path) -> Option<std::path::PathBuf> {

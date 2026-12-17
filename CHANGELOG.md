@@ -21,6 +21,11 @@ tagged.
 
 ### Changed
 
+- Lyrik confirms a finding for the fix step only on a reproduction the
+  poisoned copy shows runs the target's code; one the check cannot decide
+  confirms nothing, as a static check does, and `wirken lyrik rejudge` reads
+  stored runs the same way, from the log where it can decide and from the
+  run's recorded checks where it cannot.
 - Lyrik's fix step runs every variant in the baseline and with the patch in,
   past the cap and whether or not it qualifies, so a stored run can be decided
   again under a later rule; the cap still decides which variants count

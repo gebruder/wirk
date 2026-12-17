@@ -539,7 +539,9 @@ One that runs the same there never ran the target's code: it is a static
 check, and it neither confirms the finding nor serves as the reproduction
 arm's proof. The runner then tries its own executed reproduction of the
 finding, then the finding's other agreed reproductions, and goes on with the
-first that is not a static check, keeping the one it replaced as a variant.
+first the poisoned copy shows runs the target's code, keeping the one it
+replaced as a variant. One the check cannot decide, because it did not reach
+its attack in the baseline copy, is no more evidence than a static check.
 With none, the finding stays unconfirmed and does not go to the fix step.
 `findings.json` carries each check under `reproduction_checks` (the
 command, its source, `walk` or `runner`, its `execution`, and whether it was

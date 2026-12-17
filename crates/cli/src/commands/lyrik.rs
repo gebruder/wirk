@@ -4406,10 +4406,10 @@ async fn dispatch_fixes(
             let execution = runner
                 .check_executed(&target, &layout, &revision, &record.command, &files)
                 .await;
-            // The first that is not shown to be a static check: an unchecked
-            // one (it did not reach its attack in the copy) is kept, as
-            // before.
-            let used = execution != lyrik_fix_arms::Execution::StaticCheck;
+            // The first the poisoned copy shows runs the target's code. One
+            // the check cannot decide (it did not reach its attack in the
+            // baseline copy) is no more evidence than a static check.
+            let used = lyrik_fix::executed_evidence(execution);
             checks.push(lyrik_fix::ReproductionCheck {
                 stable_id: c.stable_id.clone(),
                 command: record.command.clone(),
@@ -4425,9 +4425,9 @@ async fn dispatch_fixes(
         match chosen_record {
             Some(record) => kept.push(lyrik_fix::with_reproduction(c, &record)),
             None => {
-                let reason = "every reproduction of the finding ran the same with the \
-                              target's files poisoned: none ran the target's code, and the \
-                              runner has no executed reproduction of its own"
+                let reason = "no reproduction of the finding was shown to run the target's \
+                              code: each ran the same with the target's files poisoned, or the \
+                              poisoned-copy check could not decide"
                     .to_string();
                 audit.emit(
                     "lyrik.fix.unconfirmed",

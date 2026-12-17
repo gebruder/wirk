@@ -2648,6 +2648,13 @@ pub fn log_rejections(log_path: &Path, outcomes: &[FixOutcome]) -> Result<usize>
     Ok(count)
 }
 
+/// Whether a reproduction's poisoned-copy check is executed evidence that
+/// can confirm a finding for the fix step: only `Executed`. A static check
+/// and a check that could not decide confirm nothing.
+pub fn executed_evidence(e: arms::Execution) -> bool {
+    e == arms::Execution::Executed
+}
+
 /// `fix.run` from `.lyrik/config.json`: whether defender mode's fix step
 /// runs. Only a literal `false` turns it off.
 pub fn fix_step_on(config: &Value) -> bool {
