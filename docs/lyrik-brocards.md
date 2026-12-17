@@ -68,7 +68,10 @@ Only `python3 <path under the walk's harness/>`, with or without `-I`, against a
 The `mode` key in the run config chooses what a rejection does to the finding. It defaults to `"pentest"`. Any other value fails the run before any walk runs.
 
 - **`pentest`** keeps the finding in `findings.json` and halves its grade once per distinct rule that applied. Two rules halve it twice. There is no floor, and a positive grade never reaches zero. A finding with no numeric grade is kept unchanged.
-- **`defender`** removes the finding from `findings.json`. The rejection record stays. The funnel counts removed candidates as `brocard_removed`. Two kinds of evidence a rule cannot remove: a finding the runner reproduced by execution (an executed reproduction at its file and line, or under its id, with status `reproduced`), and a finding two or more walks filed at the same file and line. Either is kept with `brocard_objections` (each rule, who applied it and why) and `brocard_kept_because`; the second is also marked `contested: true`. The funnel counts them as `brocard_overruled`. After aggregation, defender mode runs the fix step on each confirmed finding; see [Defender fix step](lyrik.md#defender-fix-step).
+- **`defender`** removes the finding from `findings.json`. The rejection record stays. The funnel counts removed candidates as `brocard_removed`. Two kinds of evidence a rule cannot remove: a finding the runner reproduced by execution (an executed reproduction at its file and line, or under its id, with status `reproduced`), a finding two or more walks filed at the same file and line, and a finding in C
+source that the runner has not tried to reproduce by execution (no executed
+reproduction at its file and line or under its id; one that tried and failed
+lets the removal stand). Each is kept with `brocard_objections` (each rule, who applied it and why) and `brocard_kept_because`; the second is also marked `contested: true`. The funnel counts them as `brocard_overruled`. After aggregation, defender mode runs the fix step on each confirmed finding; see [Defender fix step](lyrik.md#defender-fix-step).
 
 Both modes write every rejection to `rejected_candidates`, and both print the run summary.
 

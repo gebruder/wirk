@@ -6827,6 +6827,15 @@ fn aggregate_findings_multi(
         .filter(|e| e.status == "reproduced")
         .map(|e| e.stable_id.as_str())
         .collect();
+    // Every site and id the runner tried to reproduce, whatever came of it.
+    let attempted: std::collections::HashSet<(String, usize)> = executed_records
+        .iter()
+        .map(|e| (e.file.clone(), e.line))
+        .collect();
+    let attempted_ids: std::collections::HashSet<&str> = executed_records
+        .iter()
+        .map(|e| e.stable_id.as_str())
+        .collect();
     let filers = walks_by_site(sources);
     // Each finding kept over an objection, by site: what to record on the
     // finding the merge keeps there.
@@ -7095,7 +7104,17 @@ fn aggregate_findings_multi(
                             .as_ref()
                             .and_then(|s| filers.get(s))
                             .map_or(0, |w| w.len());
-                        let (Some(site), true) = (site, by_execution || walks >= 2) else {
+                        // In C, where the runner reproduces by execution, a
+                        // finding it has not tried yet: a failed attempt
+                        // lets the removal stand.
+                        let untried = site.as_ref().is_some_and(|s| {
+                            super::lyrik_lifetime::is_c(&s.0) && !attempted.contains(s)
+                        }) && !parsed
+                            .get("stable_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|id| attempted_ids.contains(id));
+                        let (Some(site), true) = (site, by_execution || walks >= 2 || untried)
+                        else {
                             counts.brocard_removed += 1;
                             continue;
                         };
@@ -7112,8 +7131,10 @@ fn aggregate_findings_multi(
                         );
                         let why = if by_execution {
                             "reproduced by execution".to_string()
-                        } else {
+                        } else if walks >= 2 {
                             format!("filed at this site by {walks} walks")
+                        } else {
+                            "not yet tried by the runner's executed reproduction".to_string()
                         };
                         audit.emit(
                             "lyrik.brocard.overruled",
@@ -11310,6 +11331,55 @@ mod tests {
         let body = run_brocard_fixture(tmp.path(), dir, lyrik_brocards::Mode::Defender);
         assert_eq!(body["findings"], serde_json::json!([]));
         assert!(body["funnel"]["merged"].get("brocard_overruled").is_none());
+    }
+
+    /// In C a brocard rule cannot remove a finding the runner has not tried
+    /// to reproduce; once its attempt failed, the removal stands.
+    #[test]
+    fn defender_keeps_an_untried_c_finding_until_the_runner_tries_it() {
+        let run = |executed: Option<&str>| {
+            let tmp = tempdir().unwrap();
+            let walk = tmp.path().join("staging").join("sink-walk");
+            let dir = walk.join("findings");
+            let mut f = finding("lib/a.c", 10, "input_validation", "HIGH");
+            f["grade"] = serde_json::json!(0.5);
+            write_finding(&dir, "finding-001.json", &f);
+            let rej = walk.join("rejections");
+            std::fs::create_dir_all(&rej).unwrap();
+            std::fs::write(
+                rej.join("rejection-001.json"),
+                r#"{"rule":2,"stable_id":"input_validation::lib/a.c:10","reason":"the precondition already grants it"}"#,
+            )
+            .unwrap();
+            if let Some(e) = executed {
+                std::fs::write(
+                    tmp.path()
+                        .join("staging")
+                        .join(super::super::lyrik_cexec::EXECUTED_FILE),
+                    e,
+                )
+                .unwrap();
+            }
+            run_brocard_fixture(tmp.path(), dir, lyrik_brocards::Mode::Defender)
+        };
+        let body = run(None);
+        let f = &body["findings"][0];
+        assert_eq!(
+            f["brocard_kept_because"],
+            "not yet tried by the runner's executed reproduction"
+        );
+        assert!(
+            f["brocard_objections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["rule"] == 2)
+        );
+        let body = run(Some(
+            r#"[{"walk":"sink-walk","stable_id":"input_validation::lib/a.c:10","file":"lib/a.c","line":10,"status":"not_reproduced"}]"#,
+        ));
+        assert_eq!(body["findings"], serde_json::json!([]));
+        assert_eq!(body["funnel"]["merged"]["brocard_removed"], 1);
     }
 
     /// A finding two walks filed at the same site stays over one walk's

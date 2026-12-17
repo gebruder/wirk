@@ -21,6 +21,9 @@ tagged.
 
 ### Changed
 
+- In defender mode a brocard rule cannot remove a Lyrik finding in C source
+  until the runner has tried to reproduce it by execution; a failed attempt
+  lets the removal stand.
 - Lyrik's lifetime review sends the sites still without a verdict again,
   eight a turn, in up to four rounds while each round answers some of them,
   in place of one resend in batches of six groups.
