@@ -2061,6 +2061,11 @@ pub struct MemoryRule {
     /// label). A frame with no source line, only a binary offset, is the
     /// target's when its function is one of these.
     pub symbols: Vec<String>,
+    /// The functions the cited C files define, with the lines their
+    /// definitions span. A frame in a copy the harness made of a cited
+    /// file under another name (`gsasl_under_test.c` from `gsasl.c`) is
+    /// the target's when its function is one of these.
+    pub spans: Vec<(String, usize, usize)>,
 }
 
 /// What a run's sanitizer output shows under a [`MemoryRule`].
@@ -2157,11 +2162,12 @@ impl MemoryRule {
                     .map(|x| x.to_string_lossy().into_owned())
             })
             .collect();
-        let mut symbols: Vec<String> = cited
+        let texts: Vec<String> = cited
             .iter()
             .filter_map(|f| std::fs::read_to_string(source_root.join(f)).ok())
-            .flat_map(|text| asm_symbols(&text))
             .collect();
+        let mut symbols: Vec<String> = texts.iter().flat_map(|t| asm_symbols(t)).collect();
+        let spans = texts.iter().flat_map(|t| c_spans(t)).collect();
         symbols.sort();
         symbols.dedup();
         Some(Self {
@@ -2169,6 +2175,27 @@ impl MemoryRule {
             source_root: source_root.to_path_buf(),
             stems,
             symbols,
+            spans,
+        })
+    }
+
+    /// Whether a frame at `src` (`path:line[:col]`) in `func`, outside the
+    /// target's paths, runs a copy of a cited file's function. Strict, for
+    /// the baseline: the line must fall in the function's span, as it does
+    /// in a copy that keeps the lines. Otherwise the name is enough: a
+    /// patch can move the lines, and reading the defect as still there is
+    /// the safe side.
+    fn copied_function(&self, func: &str, src: &str, strict: bool) -> bool {
+        let path = src.split(':').next().unwrap_or(src);
+        if ["/usr/", "/lib/", "/lib64/"]
+            .iter()
+            .any(|p| path.starts_with(p))
+        {
+            return false;
+        }
+        let line = src.split(':').nth(1).and_then(|n| n.parse::<usize>().ok());
+        self.spans.iter().any(|(name, start, end)| {
+            name == func && (!strict || line.is_some_and(|n| (*start..=*end).contains(&n)))
         })
     }
 
@@ -2218,8 +2245,17 @@ impl MemoryRule {
             .is_some_and(|stem| self.stems.iter().any(|s| s == &stem.to_string_lossy()))
     }
 
-    /// What `text`, a run's sanitizer report or output, shows.
+    /// What `text`, a baseline run's sanitizer report or output, shows.
     pub fn read(&self, text: &str) -> ReportReading {
+        self.read_as(text, true)
+    }
+
+    /// What `text` shows for a run with the patch in.
+    pub fn read_patched(&self, text: &str) -> ReportReading {
+        self.read_as(text, false)
+    }
+
+    fn read_as(&self, text: &str, strict: bool) -> ReportReading {
         if !SANITIZER_MARKS.iter().any(|m| text.contains(m)) {
             return ReportReading::NoReport;
         }
@@ -2232,12 +2268,11 @@ impl MemoryRule {
             if l.starts_with('#')
                 && let Some((_, rest)) = l.split_once(" in ")
                 && let Some(src) = rest.split_whitespace().nth(1)
+                && let Some(func) = rest.split_whitespace().next()
                 && if src.starts_with('(') {
-                    rest.split_whitespace()
-                        .next()
-                        .is_some_and(|f| self.target_symbol(f, src))
+                    self.target_symbol(func, src)
                 } else {
-                    self.target_source(src)
+                    self.target_source(src) || self.copied_function(func, src, strict)
                 }
             {
                 return ReportReading::Fits;
@@ -2251,11 +2286,11 @@ impl MemoryRule {
             // The summary line: `SUMMARY: AddressSanitizer: SEGV path:line in fn`.
             if let Some(rest) = l.strip_prefix("SUMMARY: AddressSanitizer: ")
                 && let Some(src) = rest.split_whitespace().nth(1)
+                && let Some((_, func)) = rest.rsplit_once(" in ")
                 && if src.starts_with('(') {
-                    rest.rsplit_once(" in ")
-                        .is_some_and(|(_, f)| self.target_symbol(f.trim(), src))
+                    self.target_symbol(func.trim(), src)
                 } else {
-                    self.target_source(src)
+                    self.target_source(src) || self.copied_function(func.trim(), src, strict)
                 }
             {
                 return ReportReading::Fits;
@@ -2294,6 +2329,53 @@ fn asm_symbols(text: &str) -> Vec<String> {
         {
             out.push(name.to_string());
         }
+    }
+    out
+}
+
+/// The functions a C file defines, each with the line of its head and the
+/// line of its closing brace: a head starts at column 0 and names the
+/// function before its `(`, and the body ends at the next `}` at column 0.
+fn c_spans(text: &str) -> Vec<(String, usize, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        let head = !l.starts_with([' ', '\t', '#', '{', '}', '/', '*'])
+            && !l.trim_end().ends_with(';')
+            && l.contains('(');
+        let name = l
+            .split('(')
+            .next()
+            .and_then(|b| {
+                b.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .rfind(|w| !w.is_empty())
+            })
+            .filter(|n| {
+                n.chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && !["if", "while", "for", "switch", "return", "sizeof"].contains(n)
+            });
+        if head && let Some(name) = name {
+            // The body opens before any statement ends at column 0.
+            let open = (i..lines.len().min(i + 12))
+                .take_while(|&j| {
+                    j == i
+                        || !lines[j].trim_end().ends_with(';')
+                        || lines[j].starts_with([' ', '\t'])
+                })
+                .find(|&j| lines[j].trim_end().ends_with('{'));
+            if let Some(o) = open
+                && let Some(close) = (o + 1..lines.len()).find(|&j| lines[j].starts_with('}'))
+            {
+                out.push((name.to_string(), i + 1, close + 1));
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
     }
     out
 }
@@ -2404,7 +2486,7 @@ pub fn variant_arm_in(
                     .collect();
                 patched = match with_patch.last() {
                     None => Poc::NotRun("not run with the patch in".into()),
-                    Some(o) if m.read(report_text(o)) == ReportReading::Fits => Poc::Shown,
+                    Some(o) if m.read_patched(report_text(o)) == ReportReading::Fits => Poc::Shown,
                     Some(o) if o.reached || o.success => Poc::NotShown,
                     Some(_) => Poc::Inconclusive(
                         "it did not reach its attack with the patch in, and printed no fitting \
@@ -4779,7 +4861,14 @@ pub(crate) mod tests {
              ossl_aes_cfb128_vaes_enc:\n.Lcfb_enc_loop:\n\tret\n___\n",
         )
         .unwrap();
-        std::fs::write(root.join("lib/vauth/gsasl.c"), "void f(void) {}\n").unwrap();
+        // Curl_auth_gsasl_cleanup at lines 119 to 126, as in the cited file.
+        let gsasl = format!(
+            "{}void Curl_auth_gsasl_cleanup(struct gsasldata *gsasl)\n{{\n  \
+             gsasl_finish(gsasl->client);\n  gsasl->client = NULL;\n\n  \
+             gsasl_done(gsasl->ctx);\n  gsasl->ctx = NULL;\n}}\n",
+            "/* x */\n".repeat(118)
+        );
+        std::fs::write(root.join("lib/vauth/gsasl.c"), gsasl).unwrap();
         let finding = serde_json::json!({
             "location": {"file": "crypto/aes/asm/aes-cfb-avx512.pl", "line_start": 756}
         });
@@ -4815,8 +4904,8 @@ pub(crate) mod tests {
         let system = guard.replace(v, "/usr/lib/x86_64-linux-gnu/libcrypto.so.3");
         assert_eq!(m.read(&system), ReportReading::NoTargetFrame);
 
-        // A double free whose frame is the copy's own file counts; the same
-        // function extracted into a walk's harness does not.
+        // A double free whose frame is the copy's own file counts, and so
+        // does one in a copy a harness made of it that keeps its lines.
         let f = serde_json::json!({"location": {"file": "lib/vauth/gsasl.c", "line_start": 124}});
         let d = MemoryRule::for_finding(&f, "double_free::lib/vauth/gsasl.c:124", root).unwrap();
         let double = |frame: &str| {
@@ -4833,11 +4922,21 @@ pub(crate) mod tests {
             )),
             ReportReading::Fits
         );
+        let copy = "/workspace/.lyrik/state/runs/r/staging/fix/f/variants/v/gsasl_under_test.c";
+        assert_eq!(d.read(&double(&format!("{copy}:124"))), ReportReading::Fits);
+        // Outside the function's span the baseline reading does not count
+        // it; with the patch in, the name is enough.
+        let moved = double(&format!("{copy}:131"));
+        assert_eq!(d.read(&moved), ReportReading::NoTargetFrame);
+        assert_eq!(d.read_patched(&moved), ReportReading::Fits);
+        // A function no cited file defines never counts.
+        let mock = double(&format!("{copy}:124")).replace("Curl_auth_gsasl_cleanup", "cleanup");
+        assert_eq!(d.read(&mock), ReportReading::NoTargetFrame);
+        assert_eq!(d.read_patched(&mock), ReportReading::NoTargetFrame);
+        let spans = c_spans(&std::fs::read_to_string(root.join("lib/vauth/gsasl.c")).unwrap());
         assert_eq!(
-            d.read(&double(
-                ".lyrik/state/runs/r/staging/differential-walk/harness/gsasl_under_test.c:124"
-            )),
-            ReportReading::NoTargetFrame
+            spans,
+            vec![("Curl_auth_gsasl_cleanup".to_string(), 119, 126)]
         );
     }
 

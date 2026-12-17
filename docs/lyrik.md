@@ -1452,8 +1452,12 @@ The arms, in `arms` order:
   assembly from a perlasm file). A frame with no source line, only a binary
   offset, counts when its function is one a cited file defines as an
   assembly symbol, as when a harness assembles the copy's perlasm and links
-  it without line information. Frames in a harness's own sources or in a
-  system library do not count. An exit code or the harness's own assertion
+  it without line information. A frame in a copy a harness made of a cited
+  file under another name counts when its function is one the cited file
+  defines and, in the baseline run, its line falls inside that function, as
+  in a copy that keeps the lines; with the patch in, the function's name is
+  enough. Other frames in a harness's own sources and frames in a system
+  library do not count. An exit code or the harness's own assertion
   decides nothing for these findings. A variant without such a report in the
   baseline is unqualified with the reason: no sanitizer report, a report of
   another kind, or a report with no frame from the target. With the patch in,
