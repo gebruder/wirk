@@ -36,6 +36,7 @@ pub mod lyrik_lifetime;
 pub mod lyrik_patch_text;
 pub mod lyrik_pqc;
 pub mod lyrik_preflight;
+pub mod lyrik_rejudge;
 pub mod lyrik_replay;
 pub mod lyrik_sarif;
 pub mod lyrik_semgrep;

@@ -1880,6 +1880,28 @@ refused, the label is `patched_copy_unprepared`, and each arm that failed is
 `inconclusive` the same way; the patch text and the origin rule, which do not
 rest on runs, still apply.
 
+### How-to: decide a stored run again
+
+`wirken lyrik rejudge <run-dir>` decides a stored run again with the binary
+you run it with, from what the run recorded and nothing else: no model is
+called and no command is run. `<run-dir>` is
+`<target>/.lyrik/state/runs/<run-id>`. It prints one JSON line per finding or
+fix record and stage (`finding`, `stage`, `value`):
+
+- `confirmation`: which reproduction confirms the finding, or none at its
+  site.
+- `reproduction_execution`: the executed-evidence check of the reproduction
+  the fix step would go on with, from the stored baseline and poisoned runs
+  (`unchecked` when the run kept none).
+- For each fix record's first round and revision: `variant_qualification`,
+  one `variant <id>` line each, `functionality`, `arms` and `verdict` with its
+  labels, as the arms decide them now from the stored `exec` results in the
+  fix directories' `observed.json`, the patches, the variants' sources and
+  the stored test runs.
+
+Two builds' outputs over the same stored runs differ exactly where the code
+decides differently, which is what a regression harness compares.
+
 ### A record, field by field
 
 Each entry under `fixes` in `findings.json`:

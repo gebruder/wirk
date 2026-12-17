@@ -10,6 +10,13 @@ tagged.
 
 ## [Unreleased]
 
+### Added
+
+- `wirken lyrik rejudge <run-dir>` decides a stored Lyrik run again from its
+  records alone, with no model call and no command run: confirmations,
+  executed evidence, variants, functionality, arms and verdicts, one JSON line
+  per finding or record and stage ([lyrik.md](docs/lyrik.md#how-to-decide-a-stored-run-again)).
+
 ### Changed
 
 - A Lyrik reproduction confirms the finding at its file and line, the class
