@@ -267,7 +267,10 @@ A store is found by its effect, not by the function called. The left side is a
 field, element or pointee, not a variable of the function's own frame. The value
 is a pointer by the declarations (the file's own, its parameters and locals, and
 the headers it includes with `#include "..."`, found in the target) or by its
-shape (an address, or a pool allocator's result). It comes from an object other
+shape (an address, or a pool allocator's result). A pool allocator is a call
+given an argument those declarations make a pointer to a pool or arena type,
+such as `apr_pool_t`, whatever the function's name (`apr_array_copy_hdr`,
+`apr_table_copy`), or one named like `apr_palloc`. It comes from an object other
 than the holder's root. A field the declarations make a scalar is not a site. A
 store whose value is a call made from another object's field of the holder's own
 declared type, a struct or container rather than a string, is a copy of that

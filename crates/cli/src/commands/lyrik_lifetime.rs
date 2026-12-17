@@ -995,9 +995,18 @@ fn is_constant(name: &str) -> bool {
         .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// A type that is a pool or an arena, by its declared name: `apr_pool_t`,
+/// `pool`, `struct arena`.
+fn is_pool_type(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    t.contains("pool") || t.contains("arena")
+}
+
 /// An allocator whose result lives as long as a pool or arena passed
-/// in. The store rule reads a store from one as a pointer whatever the
-/// declarations say; it does not depend on this list.
+/// in, by its name. A call given an argument the target's declarations
+/// make a pointer to a pool type is one too, whatever its name (see
+/// [`rhs_sources`]). The store rule reads a store from one as a pointer
+/// whatever the declarations say.
 fn pool_alloc(callee: &str) -> bool {
     let n = callee.to_ascii_lowercase();
     [
@@ -1065,6 +1074,11 @@ fn rhs_sources(rhs: &str, known: &Decls) -> Option<Stored> {
     }
     let mut sources = Vec::new();
     let mut fields = Vec::new();
+    // A pool passed in: an argument declared, in this file or the headers
+    // it includes, as a pointer to a pool type. In the Apache Portable
+    // Runtime every function given a pool returns memory from it
+    // (apr_array_copy_hdr, apr_table_copy, apr_pstrcat).
+    let mut from_pool = false;
     for arg in split_top(inner, ',') {
         let arg = strip_casts(arg);
         let (p, addr) = match arg.strip_prefix('&') {
@@ -1074,6 +1088,15 @@ fn rhs_sources(rhs: &str, known: &Decls) -> Option<Stored> {
         let Some(p) = p else {
             continue;
         };
+        if !addr
+            && known.pointers.contains(&p.leaf)
+            && known
+                .types
+                .get(&p.leaf)
+                .is_some_and(|ts| ts.iter().any(|t| is_pool_type(t)))
+        {
+            from_pool = true;
+        }
         // An argument a declaration says is not a pointer carries
         // nothing into the result.
         if !addr && known.others.contains(&p.leaf) && !known.pointers.contains(&p.leaf) {
@@ -1086,7 +1109,7 @@ fn rhs_sources(rhs: &str, known: &Decls) -> Option<Stored> {
         sources.push(p.root);
     }
     Some(Stored {
-        pointer: pool_alloc(&callee_path.leaf),
+        pointer: from_pool || pool_alloc(&callee_path.leaf),
         sources,
         callee: Some(callee_path.leaf),
         fields,
@@ -3995,6 +4018,38 @@ static void f(struct a *x, struct b *y, struct r *r)
             !sites.iter().any(|s| s.line == 21 || s.line == 23),
             "{sites:#?}"
         );
+    }
+
+    /// A call given a pool the target's own headers declare is a pool
+    /// allocation whatever its name: httpd's util_ldap.c:901 stores
+    /// apr_array_copy_hdr(l->pool, ...) into the connection, and the header
+    /// declares `apr_pool_t *pool` in it.
+    #[test]
+    fn a_call_given_a_pool_the_headers_declare_is_a_pool_allocation() {
+        let header = "typedef struct util_ldap_connection_t {\n    apr_pool_t *pool;\n    \
+                      const char *host;\n} util_ldap_connection_t;\n";
+        let src = "static void find(util_ldap_connection_t *l, dir_conf *dc)\n{\n    \
+                   l->client_certs = apr_array_copy_hdr(l->pool, dc->client_certs);\n    \
+                   l->other = lookup_thing(l->size, dc->client_certs);\n}\n";
+        let headers = declarations(&mask(header));
+        let sites = sites_with("modules/ldap/util_ldap.c", src, &headers);
+        assert!(
+            sites
+                .iter()
+                .any(|s| s.line == 3 && s.callee == "apr_array_copy_hdr"),
+            "{sites:#?}"
+        );
+        // Without the header nothing says l->pool is a pool, and no name
+        // rule covers the call.
+        assert!(
+            !sites_in("modules/ldap/util_ldap.c", src)
+                .iter()
+                .any(|s| s.line == 3),
+        );
+        // A call given no pool is not one.
+        assert!(!sites.iter().any(|s| s.line == 4), "{sites:#?}");
+        assert!(is_pool_type("apr_pool_t") && is_pool_type("struct arena"));
+        assert!(!is_pool_type("apr_array_header_t"));
     }
 
     #[test]

@@ -21,6 +21,10 @@ tagged.
 
 ### Changed
 
+- Lyrik's lifetime review counts a call given a pool, an argument the
+  target's declarations make a pointer to a pool or arena type, as a pool
+  allocation whatever its name, so a store such as
+  `apr_array_copy_hdr(l->pool, ...)` into a holder is a site.
 - Lyrik confirms a finding for the fix step only on a reproduction the
   poisoned copy shows runs the target's code; one the check cannot decide
   confirms nothing, as a static check does, and `wirken lyrik rejudge` reads
