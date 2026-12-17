@@ -12,6 +12,12 @@ tagged.
 
 ### Changed
 
+- A Lyrik walk reproduction that runs the same with the target's files
+  poisoned is a static check: it no longer confirms a finding for the fix
+  step or serves as the reproduction arm's proof. The runner's own executed
+  reproduction, or another agreed one that runs the target, takes its place;
+  with none the finding stays unconfirmed and is listed under
+  `unconfirmed_findings` ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - A Lyrik fix whose patch was never confirmed in its patched copy is
   inconclusive with that reason, never rejected, and an arm that failed on a
   patched copy the runner could not finish preparing is inconclusive

@@ -2367,6 +2367,97 @@ pub fn record_supplied_reproductions(
     Ok(())
 }
 
+/// One reproduction checked for executed evidence before the fix step:
+/// run in the baseline copy and, where it reached its attack, in a copy
+/// with the target's files poisoned.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReproductionCheck {
+    pub stable_id: String,
+    pub command: String,
+    /// `walk` for a walk's reproduction, `runner` for the runner's own.
+    pub source: &'static str,
+    pub execution: arms::Execution,
+    /// Whether it is the reproduction the fix step went on with.
+    pub used: bool,
+}
+
+/// A finding no executed reproduction confirms, and why.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Unconfirmed {
+    pub stable_id: String,
+    pub reason: String,
+}
+
+/// Write the checks and the findings they left unconfirmed into
+/// `findings.json`.
+pub fn record_reproduction_checks(
+    dest: &Path,
+    checks: &[ReproductionCheck],
+    unconfirmed: &[Unconfirmed],
+) -> Result<()> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let body = std::fs::read_to_string(dest).with_context(|| format!("read {}", dest.display()))?;
+    let mut body: Value =
+        serde_json::from_str(&body).with_context(|| format!("parse {}", dest.display()))?;
+    body["reproduction_checks"] = serde_json::to_value(checks)?;
+    body["unconfirmed_findings"] = serde_json::to_value(unconfirmed)?;
+    std::fs::write(dest, serde_json::to_string_pretty(&body)?)
+        .with_context(|| format!("write {}", dest.display()))?;
+    Ok(())
+}
+
+/// Whether `record` is the runner's own executed reproduction of the
+/// finding.
+fn is_runner_reproduction(confirmed: &Confirmed, record: &ReproductionRecord) -> bool {
+    confirmed
+        .finding
+        .get("executed_reproduction")
+        .and_then(|e| e.get("rerun"))
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.trim() == record.command.trim())
+}
+
+/// A finding's reproductions in the order the executed-evidence check
+/// tries them: the one it was confirmed with, then the runner's own
+/// executed reproduction, then the other agreed ones. Each with its
+/// source, `walk` or `runner`.
+pub fn reproduction_candidates(confirmed: &Confirmed) -> Vec<(ReproductionRecord, &'static str)> {
+    let source = |r: &ReproductionRecord| {
+        if is_runner_reproduction(confirmed, r) {
+            "runner"
+        } else {
+            "walk"
+        }
+    };
+    let mut out = vec![(
+        confirmed.reproduction.clone(),
+        source(&confirmed.reproduction),
+    )];
+    let (runner, walks): (Vec<&ReproductionRecord>, Vec<&ReproductionRecord>) = confirmed
+        .others
+        .iter()
+        .partition(|r| is_runner_reproduction(confirmed, r));
+    out.extend(runner.into_iter().map(|r| (r.clone(), "runner")));
+    out.extend(walks.into_iter().map(|r| (r.clone(), "walk")));
+    out
+}
+
+/// The finding with `chosen` as its reproduction. The one it replaces
+/// stays among the other reproductions, where the variant arm reads it.
+pub fn with_reproduction(mut confirmed: Confirmed, chosen: &ReproductionRecord) -> Confirmed {
+    if confirmed.reproduction.command.trim() == chosen.command.trim() {
+        return confirmed;
+    }
+    let old = std::mem::replace(&mut confirmed.reproduction, chosen.clone());
+    confirmed
+        .others
+        .retain(|o| o.command.trim() != chosen.command.trim());
+    confirmed.others.insert(0, old);
+    confirmed
+}
+
 pub fn record_fixes(
     dest: &Path,
     outcomes: &[FixOutcome],
@@ -4853,6 +4944,78 @@ mod tests {
             v.reasons
         );
         assert_eq!(out.runner_refused.len(), 1);
+    }
+
+    /// A finding's reproductions are tried for executed evidence in order:
+    /// the one it was confirmed with, the runner's own executed one, then
+    /// the other agreed ones. The one chosen becomes the reproduction, and
+    /// the one it replaces stays among the others, as a variant.
+    #[test]
+    fn a_static_walk_reproduction_gives_way_to_the_runner_s_executed_one() {
+        let record = |command: &str| ReproductionRecord {
+            stable_id: "x::a.c:1".into(),
+            command: command.into(),
+            harness: None,
+            expected: "e".into(),
+            observed: "o".into(),
+            outcome: ReproductionOutcome::Reproduced,
+            code_revision: REV.into(),
+        };
+        let walk = record("sh .lyrik/state/runs/r1/staging/chain-walk/harness/grep.sh");
+        let other = record("sh .lyrik/state/runs/r1/staging/fuzz-walk/harness/run.sh");
+        let runner = record("sh .lyrik/state/runs/r1/staging/cexec/case-000/rerun.sh");
+        let c = Confirmed {
+            stable_id: "x::a.c:1".into(),
+            finding: serde_json::json!({
+                "stable_id": "x::a.c:1",
+                "executed_reproduction": {"rerun": runner.command, "status": "reproduced", "replay": "agreed"}
+            }),
+            reproduction: walk.clone(),
+            others: vec![other.clone(), runner.clone()],
+            host_copies: false,
+        };
+        let order: Vec<(String, &str)> = reproduction_candidates(&c)
+            .into_iter()
+            .map(|(r, s)| (r.command, s))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (walk.command.clone(), "walk"),
+                (runner.command.clone(), "runner"),
+                (other.command.clone(), "walk"),
+            ]
+        );
+        let swapped = with_reproduction(c.clone(), &runner);
+        assert_eq!(swapped.reproduction.command, runner.command);
+        assert_eq!(swapped.others[0].command, walk.command);
+        assert!(swapped.others.iter().all(|o| o.command != runner.command));
+        assert_eq!(swapped.others.len(), 2);
+        // Kept as it is when the reproduction it was confirmed with ran
+        // the target.
+        assert_eq!(with_reproduction(c.clone(), &walk), c);
+        // The checks and the findings left unconfirmed are on the record.
+        let tmp = tempdir().unwrap();
+        let f = tmp.path().join("findings.json");
+        std::fs::write(&f, "{}").unwrap();
+        record_reproduction_checks(
+            &f,
+            &[ReproductionCheck {
+                stable_id: "x::a.c:1".into(),
+                command: walk.command.clone(),
+                source: "walk",
+                execution: arms::Execution::StaticCheck,
+                used: false,
+            }],
+            &[Unconfirmed {
+                stable_id: "x::a.c:1".into(),
+                reason: "none ran the target's code".into(),
+            }],
+        )
+        .unwrap();
+        let body: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(body["reproduction_checks"][0]["execution"], "static_check");
+        assert_eq!(body["unconfirmed_findings"][0]["stable_id"], "x::a.c:1");
     }
 
     #[test]

@@ -525,7 +525,20 @@ sections the file is expected to carry and which rule each check records.
 mode takes each confirmed finding, one kept by the gate and backed by a
 reproduction the replay agreed with: a walk's, or the runner's own
 [executed reproduction](#executed-reproductions-for-c-memory-safety-findings)
-on the full build, whose harness the fix step rebuilds in each copy. It
+on the full build, whose harness the fix step rebuilds in each copy. The
+reproduction must also be executed evidence: before any fix agent runs, the
+runner runs it in the baseline copy and, where it reached its attack there,
+in a copy with the target's files poisoned (the check the variant arm uses).
+One that runs the same there never ran the target's code: it is a static
+check, and it neither confirms the finding nor serves as the reproduction
+arm's proof. The runner then tries its own executed reproduction of the
+finding, then the finding's other agreed reproductions, and goes on with the
+first that is not a static check, keeping the one it replaced as a variant.
+With none, the finding stays unconfirmed and does not go to the fix step.
+`findings.json` carries each check under `reproduction_checks` (the
+command, its source, `walk` or `runner`, its `execution`, and whether it was
+used) and each such finding under `unconfirmed_findings` with the reason. A
+reproduction the operator supplied is not checked. The fix step
 produces a candidate fix with a set of arms that check it. [Defender fix step](#defender-fix-step) has the arms,
 the record and what a state means.
 

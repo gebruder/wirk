@@ -3994,6 +3994,33 @@ impl FixRunner {
         }
     }
 
+    /// Whether `command`, a finding's reproduction, runs the target's
+    /// code: run once in the baseline copy and, where it reached its
+    /// attack, once in a copy whose target files (`files`, with every one
+    /// its script names) fail as soon as they are loaded.
+    async fn check_executed(
+        &mut self,
+        target: &Path,
+        layout: &lyrik_fix_arms::Layout,
+        revision: &str,
+        command: &str,
+        files: &[String],
+    ) -> lyrik_fix_arms::Execution {
+        if !self.prepare_baseline(layout, revision).await {
+            return lyrik_fix_arms::Execution::Unchecked;
+        }
+        let spec = lyrik_fix_arms::VariantSpec {
+            id: "reproduction".into(),
+            source: lyrik_fix_arms::VariantSource::Reproduction,
+            path: String::new(),
+            command: command.to_string(),
+        };
+        let one = std::slice::from_ref(&spec);
+        self.qualify(target, layout, &[layout], one, one, files, usize::MAX)
+            .await;
+        lyrik_fix_arms::execution_of(&lyrik_fix_arms::Log(&self.observed()), layout, command)
+    }
+
     /// Run in `layout`'s patched copy each of `specs` that counts: it
     /// qualified on the baseline and is within the cap. A command the
     /// log already holds a run of is not run again.
@@ -4288,6 +4315,88 @@ async fn dispatch_fixes(
             count(lyrik_fix::SuppliedStatus::Confirmed),
             count(lyrik_fix::SuppliedStatus::NotShown),
             count(lyrik_fix::SuppliedStatus::Inconclusive)
+        );
+    }
+    // The executed-evidence check on each finding's reproduction, before
+    // any agent of the fix step. A walk reproduction that runs the same
+    // with the target's files poisoned never ran the target: it does not
+    // confirm the finding or serve as the reproduction arm's proof. The
+    // runner's own executed reproduction, or another agreed one that
+    // runs the target, takes its place; with none the finding stays
+    // unconfirmed and does not go to the fix step. A reproduction the
+    // operator supplied is the operator's and is not checked.
+    let mut checks: Vec<lyrik_fix::ReproductionCheck> = Vec::new();
+    let mut unconfirmed: Vec<lyrik_fix::Unconfirmed> = Vec::new();
+    let mut kept = Vec::with_capacity(confirmed.len());
+    for c in confirmed {
+        let supplied_repro = supplied_records.iter().any(|r| {
+            r.stable_id == c.stable_id && r.status == lyrik_fix::SuppliedStatus::Confirmed
+        });
+        let Ok(mut runner) = FixRunner::new(&ctx) else {
+            kept.push(c);
+            continue;
+        };
+        if supplied_repro {
+            kept.push(c);
+            continue;
+        }
+        let slug = lyrik_fix::slug(&c.stable_id);
+        let rel_dir = format!("staging/fix/{slug}");
+        let revision = code_revision
+            .clone()
+            .unwrap_or_else(|| c.reproduction.code_revision.clone());
+        let files = lyrik_fix::poison_files(&c, &Default::default());
+        let mut chosen_record = None;
+        for (record, source) in lyrik_fix::reproduction_candidates(&c) {
+            let layout =
+                lyrik_fix_arms::Layout::for_reproduction(&run_id, &rel_dir, &record.command)
+                    .with_host_copies(host_copies);
+            if host_copies {
+                make_copies(&layout, &revision, audit)?;
+            }
+            let execution = runner
+                .check_executed(&target, &layout, &revision, &record.command, &files)
+                .await;
+            // The first that is not shown to be a static check: an unchecked
+            // one (it did not reach its attack in the copy) is kept, as
+            // before.
+            let used = execution != lyrik_fix_arms::Execution::StaticCheck;
+            checks.push(lyrik_fix::ReproductionCheck {
+                stable_id: c.stable_id.clone(),
+                command: record.command.clone(),
+                source,
+                execution,
+                used,
+            });
+            if used {
+                chosen_record = Some(record);
+                break;
+            }
+        }
+        match chosen_record {
+            Some(record) => kept.push(lyrik_fix::with_reproduction(c, &record)),
+            None => {
+                let reason = "every reproduction of the finding ran the same with the \
+                              target's files poisoned: none ran the target's code, and the \
+                              runner has no executed reproduction of its own"
+                    .to_string();
+                audit.emit(
+                    "lyrik.fix.unconfirmed",
+                    serde_json::json!({ "stable_id": c.stable_id, "reason": reason }),
+                )?;
+                unconfirmed.push(lyrik_fix::Unconfirmed {
+                    stable_id: c.stable_id.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+    let confirmed = kept;
+    lyrik_fix::record_reproduction_checks(findings_path, &checks, &unconfirmed)?;
+    if !unconfirmed.is_empty() {
+        eprintln!(
+            "  {} finding(s) unconfirmed: no reproduction of each ran the target's code",
+            unconfirmed.len()
         );
     }
     if confirmed.is_empty() {
