@@ -2941,8 +2941,12 @@ async fn dispatch_via_agent_runtime(
     // Defender mode: a fix per confirmed finding, before the chain
     // closes so the fix agents' rows land on it. Writes only under
     // staging/fix/, which is why the parent staging/ stays behind.
+    if aggregated.is_ok() && brocard_mode == lyrik_brocards::Mode::Defender && !fix_inputs.run {
+        println!("fix step: off (fix.run is false in the run config); no fix records are written");
+    }
     if aggregated.is_ok()
         && brocard_mode == lyrik_brocards::Mode::Defender
+        && fix_inputs.run
         && !ceiling_hit.load(std::sync::atomic::Ordering::Acquire)
         && let Some(wc) = walks_cfg.as_ref()
     {

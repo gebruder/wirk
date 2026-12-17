@@ -706,7 +706,10 @@ removed counts as `brocard_rejected` in the scanner funnel, not `accepted`.
 test suite and `coverage_command` a command whose output lists each source
 file with a coverage percentage, both as run from the project root. The fix
 step runs them in copies of the scanned revision for the functionality arm.
-When absent, the `fix-recheck` agent picks the project's own.
+When absent, the `fix-recheck` agent picks the project's own. `run: false` turns the fix
+step off: the run detects, confirms and writes `findings.json` as defender
+mode does, says the fix step is off, and writes no fix records. Absent or
+`true`, the fix step runs.
 
 **`--bench`**: a flag on `wirken lyrik run`, for benchmark and
 batch-evaluation targets. With it the run does not ask for a sign-off and

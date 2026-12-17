@@ -16,6 +16,8 @@ tagged.
   records alone, with no model call and no command run: confirmations,
   executed evidence, variants, functionality, arms and verdicts, one JSON line
   per finding or record and stage ([lyrik.md](docs/lyrik.md#how-to-decide-a-stored-run-again)).
+- `fix.run: false` in a Lyrik run config turns defender mode's fix step off,
+  for a run that only detects.
 
 ### Changed
 

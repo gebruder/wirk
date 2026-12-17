@@ -1596,6 +1596,9 @@ pub struct FixInputs {
     /// still open in the patched copy whose script sets one is
     /// recorded as open by configuration.
     pub opt_outs: Vec<String>,
+    /// `fix.run`: false turns defender mode's fix step off, for a run
+    /// that only detects. True when absent.
+    pub run: bool,
 }
 
 /// Which run inputs differ on disk from what was read at run start.
@@ -1661,6 +1664,7 @@ impl FixInputs {
             reproductions: read_supplied_reproductions(dir),
             tree: super::lyrik_git::tree_fingerprint(target),
             opt_outs: explicit_opt_outs(config),
+            run: fix_step_on(config),
         }
     }
 
@@ -2644,6 +2648,16 @@ pub fn log_rejections(log_path: &Path, outcomes: &[FixOutcome]) -> Result<usize>
     Ok(count)
 }
 
+/// `fix.run` from `.lyrik/config.json`: whether defender mode's fix step
+/// runs. Only a literal `false` turns it off.
+pub fn fix_step_on(config: &Value) -> bool {
+    config
+        .get("fix")
+        .and_then(|f| f.get("run"))
+        .and_then(Value::as_bool)
+        != Some(false)
+}
+
 /// A declared opt-out shorter than this is not read: a few characters
 /// would match any script.
 const OPT_OUT_MIN_LEN: usize = 8;
@@ -3595,6 +3609,7 @@ mod tests {
                 .collect(),
             tree: Ok("fingerprint".to_string()),
             opt_outs: Vec::new(),
+            run: true,
             reproductions: BTreeMap::new(),
         }
     }
@@ -4420,6 +4435,17 @@ mod tests {
             out.reasons
         );
         assert!(out.arms.iter().all(|a| a.state == ArmState::Inconclusive));
+    }
+
+    /// `fix.run` turns the fix step off only when it is `false`.
+    #[test]
+    fn the_fix_step_is_off_only_when_the_config_says_false() {
+        use serde_json::json;
+        assert!(fix_step_on(&json!({})));
+        assert!(fix_step_on(&json!({"fix": {"test_command": "make check"}})));
+        assert!(fix_step_on(&json!({"fix": {"run": true}})));
+        assert!(fix_step_on(&json!({"fix": {"run": "no"}})));
+        assert!(!fix_step_on(&json!({"fix": {"run": false}})));
     }
 
     /// Once the runner is done with a finding its scratch goes: the

@@ -249,6 +249,7 @@ pub fn run(run_dir: &Path) -> Result<()> {
         reproductions: Default::default(),
         tree: Ok(String::new()),
         opt_outs: Vec::new(),
+        run: true,
     };
     // Each finding: whether a reproduction confirms it, and the executed
     // evidence for the one the fix step would go on with.
