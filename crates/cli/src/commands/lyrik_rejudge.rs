@@ -140,6 +140,32 @@ fn judge_dir(
     })
 }
 
+/// Each variant's run in the copy of each cited file with only that file
+/// poisoned, where the record holds one: whether the variant runs that
+/// file's code. No rule reads it yet; the line keeps it in the replay.
+fn report_files(
+    id: &str,
+    round: &str,
+    out: &FixOutcome,
+    log: &arms::Log,
+    layout: &Layout,
+    cited: &[String],
+) {
+    let key = format!("{id} [{round}]");
+    for v in &out.variants {
+        for file in cited {
+            let e = arms::execution_of_file(log, layout, &v.command, file);
+            if e != arms::Execution::Unchecked {
+                line(
+                    &key,
+                    &format!("variant_file {} {file}", v.id),
+                    format!("{e:?}").to_lowercase(),
+                );
+            }
+        }
+    }
+}
+
 fn report(id: &str, round: &str, out: &FixOutcome) {
     let key = format!("{id} [{round}]");
     let count = |o: &str| out.variants.iter().filter(|v| v.outcome == o).count();
@@ -399,11 +425,15 @@ pub fn run(run_dir: &Path) -> Result<()> {
             &run_dir, &run_id, &target, first, &c, record, &observed, &inputs, &revision,
         );
         report(id, "first", &out);
+        let home = lyrik_fix::layout_for(&c, &run_id, first);
+        let cited = lyrik_fix::cited_files(&c);
+        report_files(id, "first", &out, &log, &home, &cited);
         if first != dir {
             let out = judge_dir(
                 &run_dir, &run_id, &target, dir, &c, record, &observed, &inputs, &revision,
             );
             report(id, "revision", &out);
+            report_files(id, "revision", &out, &log, &home, &cited);
         }
     }
     Ok(())

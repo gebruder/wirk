@@ -1502,7 +1502,12 @@ The arms, in `arms` order:
   that reaches its attack and ends with the same assertion, exit, and
   sanitizer report or fatal signal as in the baseline, without printing the
   poison's own message, ran none of the target: it is a static check. One
-  with no poisoned run to compare is unchecked. Both are unqualified.
+  with no poisoned run to compare is unchecked. Both are unqualified. The
+  variant also runs once in a copy per cited file (the location's and the
+  origin's), `poisoned-<file>`, with only that file poisoned, so the record
+  shows which of the finding's own files it runs; `wirken lyrik rejudge`
+  prints each as `variant_file`. No rule reads those runs yet. The copies are
+  scratch and go with the others.
   `execution` on each variant says `executed`, `static_check` or
   `unchecked`. The check is on the files poisoned: a harness that runs
   target code in none of them reads as a static check. A revision reads the

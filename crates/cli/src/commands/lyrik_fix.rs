@@ -583,6 +583,21 @@ pub fn poison_files(confirmed: &Confirmed, shape: &arms::PatchShape) -> Vec<Stri
     out
 }
 
+/// A finding's cited files, its location's and its origin's: each gets a
+/// copy of its own with only it poisoned for the variants.
+pub fn cited_files(confirmed: &Confirmed) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for f in ["location", "origin"]
+        .iter()
+        .filter_map(|k| arms::site(&confirmed.finding, k).map(|s| s.file))
+    {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
 /// How many more times the variant agent is asked for variants when fewer
 /// than the patch requires have run in both copies.
 pub const MORE_VARIANT_ASKS: usize = 2;
@@ -3067,11 +3082,13 @@ pub fn scratch_cleanup(confirmed: &Confirmed, run_id: &str, rel_dir: &str) -> St
     let first = layout_for(confirmed, run_id, rel_dir);
     let second = layout_for(confirmed, run_id, &revision_dir(rel_dir));
     format!(
-        "rm -rf {} {} {} {} {}",
+        "rm -rf {} {} {} {}-* {} {} {}-*",
         build_dir(&first, "baseline"),
         build_dir(&first, "patched"),
         first.copy("poisoned"),
+        first.copy("poisoned"),
         build_dir(&second, "patched"),
+        second.copy("poisoned"),
         second.copy("poisoned"),
     )
 }
@@ -4469,8 +4486,10 @@ mod tests {
             format!("{}-tests", first.copy("baseline")),
             format!("{}-tests", first.copy("patched")),
             first.copy("poisoned"),
+            format!("{}-*", first.copy("poisoned")),
             format!("{}-tests", second.copy("patched")),
             second.copy("poisoned"),
+            format!("{}-*", second.copy("poisoned")),
         ] {
             assert!(cmd.split_whitespace().any(|w| w == gone), "{gone} in {cmd}");
         }

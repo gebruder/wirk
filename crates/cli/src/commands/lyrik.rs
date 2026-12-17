@@ -3942,9 +3942,11 @@ impl FixRunner {
     /// target file its script names), where a harness that runs the
     /// target's code cannot run the same way and one that only reads the
     /// source can. Which variants count is decided from the log, in the
-    /// order they qualified, up to the cap. `home` is the layout the specs
-    /// were written under; `layouts` are where a poisoned run may already
-    /// be.
+    /// order they qualified, up to the cap. A variant that reaches its
+    /// attack also runs once in a copy per file of `cited` (the finding's
+    /// location and origin) with only that file poisoned, so the record
+    /// shows which of them it runs. `home` is the layout the specs were
+    /// written under; `layouts` are where a poisoned run may already be.
     async fn qualify(
         &mut self,
         target: &Path,
@@ -3952,8 +3954,10 @@ impl FixRunner {
         layouts: &[&lyrik_fix_arms::Layout],
         specs: &[lyrik_fix_arms::VariantSpec],
         files: &[String],
+        cited: &[String],
     ) {
         let mut poisoned_made = false;
+        let mut per_file_made: Vec<String> = Vec::new();
         for spec in specs {
             let observed = self.observed();
             let log = lyrik_fix_arms::Log(&observed);
@@ -3997,6 +4001,28 @@ impl FixRunner {
                 poisoned_made = true;
             }
             self.exec(&home.in_copy("poisoned", &spec.command)).await;
+            // One poisoned run per cited file, each copy made when first
+            // needed in this call.
+            let root = target.join(home.copy("baseline"));
+            for file in cited {
+                let side = lyrik_fix_arms::poisoned_side(file);
+                if !per_file_made.contains(&side) {
+                    if lyrik_fix_arms::make_poisoned(
+                        &root,
+                        &target.join(home.copy(&side)),
+                        std::slice::from_ref(file),
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    per_file_made.push(side.clone());
+                }
+                let command = home.in_copy(&side, &spec.command);
+                if self.observed().iter().all(|o| o.command != command) {
+                    self.exec(&command).await;
+                }
+            }
         }
     }
 
@@ -4060,7 +4086,8 @@ impl FixRunner {
             command: command.to_string(),
         };
         let one = std::slice::from_ref(&spec);
-        self.qualify(target, layout, &[layout], one, files).await;
+        self.qualify(target, layout, &[layout], one, files, &[])
+            .await;
         lyrik_fix_arms::execution_of(&lyrik_fix_arms::Log(&self.observed()), layout, command)
     }
 
@@ -4578,6 +4605,7 @@ async fn dispatch_fixes(
             // not, once; the set is then frozen and judges the first patch
             // and the revision alike.
             let first_files = lyrik_fix::poison_files(&c, &Default::default());
+            let cited = lyrik_fix::cited_files(&c);
             let want = cap.min(lyrik_fix_arms::VARIANT_MIN_CROSS_CUTTING);
             let specs_now = |r: &FixRunner, rel: &str| {
                 lyrik_fix::fix_variant_specs(&c, &run_id_t, &run_dir_t, rel, &r.observed())
@@ -4588,8 +4616,15 @@ async fn dispatch_fixes(
             {
                 baseline_ready = true;
                 let carried = lyrik_fix::carried_variants(&c, &run_id_t);
-                r.qualify(&target_t, &layout, &[&layout], &carried, &first_files)
-                    .await;
+                r.qualify(
+                    &target_t,
+                    &layout,
+                    &[&layout],
+                    &carried,
+                    &first_files,
+                    &cited,
+                )
+                .await;
             }
             for ask in 0..=lyrik_fix::MORE_VARIANT_ASKS {
                 let have = match runner.as_ref() {
@@ -4625,7 +4660,7 @@ async fn dispatch_fixes(
                 ));
                 if let Some(r) = runner.as_mut() {
                     let all = specs_now(r, &rel_dir);
-                    r.qualify(&target_t, &layout, &[&layout], &all, &first_files)
+                    r.qualify(&target_t, &layout, &[&layout], &all, &first_files, &cited)
                         .await;
                 }
             }
@@ -4692,7 +4727,7 @@ async fn dispatch_fixes(
                         && r.prepare(&layout, &revision).await
                     {
                         let all = specs_now(r, &rel_dir);
-                        r.qualify(&target_t, &layout, &[&layout], &all, &files)
+                        r.qualify(&target_t, &layout, &[&layout], &all, &files, &cited)
                             .await;
                         r.run_patched(&layout, &[&layout], &all, cap, memory).await;
                     }
@@ -4839,8 +4874,15 @@ async fn dispatch_fixes(
                             && r.prepare(&layout2, &revision).await
                         {
                             let all = specs_now(r, &rel2);
-                            r.qualify(&target_t, &layout2, &[&layout2, &layout], &all, &files2)
-                                .await;
+                            r.qualify(
+                                &target_t,
+                                &layout2,
+                                &[&layout2, &layout],
+                                &all,
+                                &files2,
+                                &cited,
+                            )
+                            .await;
                             r.run_patched(&layout2, &[&layout2, &layout], &all, cap, memory)
                                 .await;
                         }

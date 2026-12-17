@@ -1152,8 +1152,12 @@ pub enum Execution {
 /// report or fatal signal) with every target file it could load poisoned,
 /// and never printed the poison's mark, never touched the target's code.
 pub fn execution_of(log: &Log, layout: &Layout, command: &str) -> Execution {
+    execution_against(log, layout, command, "poisoned")
+}
+
+fn execution_against(log: &Log, layout: &Layout, command: &str, side: &str) -> Execution {
     let base = log.run(&layout.in_copy("baseline", command));
-    let poisoned = log.run(&layout.in_copy("poisoned", command));
+    let poisoned = log.run(&layout.in_copy(side, command));
     match (&base, &poisoned) {
         (
             Run::Done {
@@ -1186,6 +1190,29 @@ pub fn execution_of(log: &Log, layout: &Layout, command: &str) -> Execution {
         (Run::Done { reached: true, .. }, Run::TimedOut | Run::Disagree) => Execution::Executed,
         _ => Execution::Unchecked,
     }
+}
+
+/// The copy with only `file`, one of a finding's cited files, poisoned:
+/// `poisoned-<file>` beside the copy that poisons every file at once.
+pub fn poisoned_side(file: &str) -> String {
+    let name: String = file
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("poisoned-{name}")
+}
+
+/// [`execution_of`] against the copy with only `file` poisoned: whether a
+/// variant runs that one file's code. Recorded for every variant that
+/// reaches its attack; no rule reads it yet.
+pub fn execution_of_file(log: &Log, layout: &Layout, command: &str, file: &str) -> Execution {
+    execution_against(log, layout, command, &poisoned_side(file))
 }
 
 /// What a poisoned file carries, and what a run prints when the poison
@@ -5115,6 +5142,44 @@ pub(crate) mod tests {
                 .map(|v| v.id.as_str())
                 .collect::<Vec<_>>(),
             ["variants/c/run.py", "variants/a/run.py"]
+        );
+    }
+
+    /// The per-file poisoned run tells which cited file a variant runs:
+    /// one that fails on the poison in that file's copy runs it, one that
+    /// goes the same there does not, though it may run another target file.
+    #[test]
+    fn a_per_file_poisoned_run_tells_whether_a_variant_runs_that_file() {
+        let l = layout();
+        let spec = agent_spec("v1", "p1");
+        assert_eq!(
+            poisoned_side("crypto/cms/cms_rsa.c"),
+            "poisoned-crypto_cms_cms_rsa.c"
+        );
+        let mut r = Runs::new();
+        r.add(l.in_copy("baseline", &spec.command), false, &shown());
+        r.add(
+            l.in_copy(&poisoned_side("a/one.c"), &spec.command),
+            false,
+            &format!("error: {POISON_MARK}"),
+        );
+        r.add(
+            l.in_copy(&poisoned_side("a/two.c"), &spec.command),
+            false,
+            &shown(),
+        );
+        let log = Log(&r.0);
+        assert_eq!(
+            execution_of_file(&log, &l, &spec.command, "a/one.c"),
+            Execution::Executed
+        );
+        assert_eq!(
+            execution_of_file(&log, &l, &spec.command, "a/two.c"),
+            Execution::StaticCheck
+        );
+        assert_eq!(
+            execution_of_file(&log, &l, &spec.command, "a/three.c"),
+            Execution::Unchecked
         );
     }
 

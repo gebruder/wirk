@@ -21,6 +21,10 @@ tagged.
 
 ### Changed
 
+- Lyrik's fix step also runs each variant that reaches its attack in a copy
+  per cited file with only that file poisoned, and `wirken lyrik rejudge`
+  prints each result, so a rule about which of the finding's files a variant
+  runs can be replayed; no rule reads them yet.
 - Lyrik's lifetime review counts a call given a pool, an argument the
   target's declarations make a pointer to a pool or arena type, as a pool
   allocation whatever its name, so a store such as
