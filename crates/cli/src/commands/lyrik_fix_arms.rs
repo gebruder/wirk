@@ -2057,6 +2057,10 @@ pub struct MemoryRule {
     /// The stems of the finding's cited files: a generated file built from
     /// one (`aes-cfb-avx512.s` from `aes-cfb-avx512.pl`) is the target's.
     pub stems: Vec<String>,
+    /// The symbols the cited files define as assembly (`.globl` or a
+    /// label). A frame with no source line, only a binary offset, is the
+    /// target's when its function is one of these.
+    pub symbols: Vec<String>,
 }
 
 /// What a run's sanitizer output shows under a [`MemoryRule`].
@@ -2140,20 +2144,43 @@ impl MemoryRule {
             }
             _ => overflow,
         };
-        let stems = ["location", "origin"]
+        let cited: Vec<String> = ["location", "origin"]
             .iter()
             .filter_map(|k| site(finding, k))
-            .filter_map(|s| {
-                Path::new(&s.file)
+            .map(|s| s.file)
+            .collect();
+        let stems = cited
+            .iter()
+            .filter_map(|f| {
+                Path::new(f)
                     .file_stem()
                     .map(|x| x.to_string_lossy().into_owned())
             })
             .collect();
+        let mut symbols: Vec<String> = cited
+            .iter()
+            .filter_map(|f| std::fs::read_to_string(source_root.join(f)).ok())
+            .flat_map(|text| asm_symbols(&text))
+            .collect();
+        symbols.sort();
+        symbols.dedup();
         Some(Self {
             marks,
             source_root: source_root.to_path_buf(),
             stems,
+            symbols,
         })
+    }
+
+    /// Whether a frame with only a binary offset, `fn (module+0x3887)`,
+    /// runs the target's code: its function is one the cited files define,
+    /// in a module that is not a system library.
+    fn target_symbol(&self, func: &str, location: &str) -> bool {
+        let module = location.trim_start_matches('(');
+        !["/lib/", "/lib64/", "/usr/"]
+            .iter()
+            .any(|p| module.starts_with(p))
+            && self.symbols.iter().any(|s| s == func)
     }
 
     /// Whether a frame's source path is the target's code.
@@ -2205,8 +2232,13 @@ impl MemoryRule {
             if l.starts_with('#')
                 && let Some((_, rest)) = l.split_once(" in ")
                 && let Some(src) = rest.split_whitespace().nth(1)
-                && !src.starts_with('(')
-                && self.target_source(src)
+                && if src.starts_with('(') {
+                    rest.split_whitespace()
+                        .next()
+                        .is_some_and(|f| self.target_symbol(f, src))
+                } else {
+                    self.target_source(src)
+                }
             {
                 return ReportReading::Fits;
             }
@@ -2219,13 +2251,51 @@ impl MemoryRule {
             // The summary line: `SUMMARY: AddressSanitizer: SEGV path:line in fn`.
             if let Some(rest) = l.strip_prefix("SUMMARY: AddressSanitizer: ")
                 && let Some(src) = rest.split_whitespace().nth(1)
-                && self.target_source(src)
+                && if src.starts_with('(') {
+                    rest.rsplit_once(" in ")
+                        .is_some_and(|(_, f)| self.target_symbol(f.trim(), src))
+                } else {
+                    self.target_source(src)
+                }
             {
                 return ReportReading::Fits;
             }
         }
         ReportReading::NoTargetFrame
     }
+}
+
+/// The names an assembly or perlasm file defines: the operand of each
+/// `.globl` or `.global`, and each label that starts a line.
+fn asm_symbols(text: &str) -> Vec<String> {
+    let ident = |s: &str| {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t
+            .strip_prefix(".globl")
+            .or_else(|| t.strip_prefix(".global"))
+        {
+            let name = rest
+                .trim()
+                .split([',', ' ', '\t', ';'])
+                .next()
+                .unwrap_or("");
+            if ident(name) {
+                out.push(name.to_string());
+            }
+        } else if let Some((name, _)) = line.split_once(':')
+            && ident(name)
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
 }
 
 /// The text a run's sanitizer reading is taken from: the report its run
@@ -4691,6 +4761,84 @@ pub(crate) mod tests {
         assert!(sh.contains("exit 99\necho hi\n"));
         let other = p("conf.ini", "a=1\n");
         assert!(other.ends_with("\na=1\n") && !other.starts_with("a=1"));
+    }
+
+    /// A frame with only a binary offset is the target's when its function
+    /// is one the cited perlasm defines: a harness assembles the copy's own
+    /// file and links it without line information.
+    #[test]
+    fn a_binary_frame_in_a_function_the_cited_file_defines_is_the_targets() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("crypto/aes/asm")).unwrap();
+        std::fs::create_dir_all(root.join("lib/vauth")).unwrap();
+        std::fs::write(
+            root.join("crypto/aes/asm/aes-cfb-avx512.pl"),
+            "$code.=<<___;\n.globl   ossl_aes_cfb128_vaes_enc\n\
+             .type    ossl_aes_cfb128_vaes_enc,\\@function,6\n.align 32\n\
+             ossl_aes_cfb128_vaes_enc:\n.Lcfb_enc_loop:\n\tret\n___\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("lib/vauth/gsasl.c"), "void f(void) {}\n").unwrap();
+        let finding = serde_json::json!({
+            "location": {"file": "crypto/aes/asm/aes-cfb-avx512.pl", "line_start": 756}
+        });
+        let m = MemoryRule::for_finding(
+            &finding,
+            "out_of_bounds_read::crypto/aes/asm/aes-cfb-avx512.pl:756",
+            root,
+        )
+        .unwrap();
+        let v =
+            "/workspace/.lyrik/state/runs/r/staging/fix/f/variants/v2-enc-iv-num1/build/harness";
+        let guard = format!(
+            "AddressSanitizer:DEADLYSIGNAL\n\
+             ==26==ERROR: AddressSanitizer: SEGV on unknown address 0x7ec2cd675000 \
+             (pc 0x55946916e887 bp 0x7ed1b363db30 sp 0x7ed1b363d938 T0)\n\
+             ==26==The signal is caused by a READ memory access.\n    \
+             #0 0x55946916e887 in ossl_aes_cfb128_vaes_enc ({v}+0x3887)\n    \
+             #1 0x55946916e721 in main {v}.c:35\n    \
+             #2 0x7ec2cce46249 in __libc_start_call_main ../sysdeps/nptl/libc_start_call_main.h:58\n    \
+             #4 0x55946916e260 in _start ({v}+0x3260)\n\n\
+             SUMMARY: AddressSanitizer: SEGV ({v}+0x3887) in ossl_aes_cfb128_vaes_enc\n==26==ABORTING\n"
+        );
+        assert_eq!(m.read(&guard), ReportReading::Fits);
+        let summary_only = format!(
+            "==26==ERROR: AddressSanitizer: SEGV on unknown address 0x7ec2cd675000\n\
+             SUMMARY: AddressSanitizer: SEGV ({v}+0x3887) in ossl_aes_cfb128_vaes_enc\n"
+        );
+        assert_eq!(m.read(&summary_only), ReportReading::Fits);
+        // A function the cited file does not define, or one in a system
+        // library, is not the target's.
+        let other = guard.replace("ossl_aes_cfb128_vaes_enc", "harness_copy");
+        assert_eq!(m.read(&other), ReportReading::NoTargetFrame);
+        let system = guard.replace(v, "/usr/lib/x86_64-linux-gnu/libcrypto.so.3");
+        assert_eq!(m.read(&system), ReportReading::NoTargetFrame);
+
+        // A double free whose frame is the copy's own file counts; the same
+        // function extracted into a walk's harness does not.
+        let f = serde_json::json!({"location": {"file": "lib/vauth/gsasl.c", "line_start": 124}});
+        let d = MemoryRule::for_finding(&f, "double_free::lib/vauth/gsasl.c:124", root).unwrap();
+        let double = |frame: &str| {
+            format!(
+                "==12==ERROR: AddressSanitizer: attempting double-free on 0x61c000005080 in thread T0:\n    \
+                 #0 0x7ed7b30b76a8 in __interceptor_free ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:52\n    \
+                 #1 0x7ed7b37cf854 in gsasl_done (/lib/x86_64-linux-gnu/libgsasl.so.18+0x4854)\n    \
+                 #2 0x556fdf354b39 in Curl_auth_gsasl_cleanup {frame}\n"
+            )
+        };
+        assert_eq!(
+            d.read(&double(
+                "/workspace/.lyrik/state/runs/r/staging/fix/_shared/baseline/lib/vauth/gsasl.c:124"
+            )),
+            ReportReading::Fits
+        );
+        assert_eq!(
+            d.read(&double(
+                ".lyrik/state/runs/r/staging/differential-walk/harness/gsasl_under_test.c:124"
+            )),
+            ReportReading::NoTargetFrame
+        );
     }
 
     /// For a memory-safety finding only a sanitizer report of a fitting

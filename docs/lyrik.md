@@ -1449,7 +1449,10 @@ The arms, in `arms` order:
   has at least one frame from code built from the target in one of its
   stacks: a source path in a copy or in the full build, a relative path that
   exists in the target, or a file the build generated from a cited one (the
-  assembly from a perlasm file). Frames in a harness's own sources or in a
+  assembly from a perlasm file). A frame with no source line, only a binary
+  offset, counts when its function is one a cited file defines as an
+  assembly symbol, as when a harness assembles the copy's perlasm and links
+  it without line information. Frames in a harness's own sources or in a
   system library do not count. An exit code or the harness's own assertion
   decides nothing for these findings. A variant without such a report in the
   baseline is unqualified with the reason: no sanitizer report, a report of
