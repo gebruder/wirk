@@ -254,7 +254,7 @@ line is also printed and written to the per-run log as `lyrik.scope.coverage`
 (`crates/cli/src/commands/lyrik_coverage.rs`, `lyrik_scope_coverage.rs`).
 
 **Lifetime review.** In a per-walk run whose scoped files include C source
-(`.c`, `.h`), the runner finds, lexically and with no model involved, the sites
+(`.c`, `.h`, or a template the build fills in, `.c.in`, `.h.in`), the runner finds, lexically and with no model involved, the sites
 where an object's lifetime is at stake. There are four kinds:
 
 - a call through a function pointer (a callback or hook), which can re-enter

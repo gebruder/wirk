@@ -1432,7 +1432,9 @@ fn header_decls(
 
 /// Whether `path` is C source the review reads.
 pub fn is_c(path: &str) -> bool {
-    path.ends_with(".c") || path.ends_with(".h")
+    [".c", ".h", ".c.in", ".h.in"]
+        .iter()
+        .any(|e| path.ends_with(e))
 }
 
 /// The sites of the scoped C files in `target`, grouped by function and
@@ -4122,6 +4124,15 @@ static void f(struct a *x, struct b *y, struct r *r)
         assert!(!sites.iter().any(|s| s.line == 4), "{sites:#?}");
         assert!(is_pool_type("apr_pool_t") && is_pool_type("struct arena"));
         assert!(!is_pool_type("apr_array_header_t"));
+    }
+
+    /// A template the build fills in is C source too: OpenSSL's
+    /// providers keep code in `.c.in` files.
+    #[test]
+    fn a_c_template_is_reviewed() {
+        assert!(is_c("providers/implementations/kem/rsa_kem.c.in"));
+        assert!(is_c("include/openssl/x.h.in") && is_c("a.c") && is_c("a.h"));
+        assert!(!is_c("Makefile.in") && !is_c("a.py"));
     }
 
     #[test]

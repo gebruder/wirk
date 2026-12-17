@@ -21,6 +21,8 @@ tagged.
 
 ### Changed
 
+- Lyrik's lifetime review reads C templates the build fills in (`.c.in`,
+  `.h.in`) as C source.
 - Lyrik's lifetime review also lists value sites from the code's own shape:
   a call result tested for truth where the target treats the callee as
   returning a negative value on error, a length cast to a narrower type, a
