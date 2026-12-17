@@ -27,6 +27,11 @@
 # it. Its targets are checked here, so a change that no longer compiles
 # under them fails before the push and not in the Fuzz job after it.
 #
+# On a workstation that keeps the Lyrik replay harness, every stored run
+# is decided again with a release build of the tree and compared with the
+# harness's baseline; a verdict change no judgement covers fails the step.
+# Where the harness is absent, CI included, the step is skipped and says so.
+#
 # Not run here: the fuzzing itself, Miri, MSRV and the Windows-target
 # clippy, which need toolchains this script does not install. CI runs
 # them.
@@ -102,6 +107,15 @@ fuzz_check() {
 	cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 }
 
+# The Lyrik regression compare: the harness's gate-compare.sh, given a
+# release build of this tree, replays every stored run, compares the result
+# with its baseline, and fails while a verdict change has no judgement.
+REGRESS_DIR=${WIRKEN_REGRESS_DIR:-$HOME/code/analysis/hof-bench/regress}
+regress_compare() {
+	cargo build --release -p wirken-cli || return 1
+	"$REGRESS_DIR/gate-compare.sh" "${CARGO_TARGET_DIR:-target}/release/wirken"
+}
+
 # Documentation: a Markdown file at the root or under docs/ that no
 # crate compiles in. An `include_str!` makes a file source.
 compiled_in() {
@@ -164,6 +178,11 @@ else
 	step test cargo test --workspace
 	step windows windows_check
 	step fuzz fuzz_check
+	if [ -x "$REGRESS_DIR/gate-compare.sh" ]; then
+		step regress regress_compare
+	else
+		printf '%-8s skipped: no regression harness at %s\n' regress "$REGRESS_DIR"
+	fi
 fi
 step lints python3 -W error::ResourceWarning scripts/source_lints.py
 step names scripts/check-names.sh
