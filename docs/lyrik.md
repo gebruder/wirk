@@ -389,8 +389,12 @@ cleared and finding; one that still does not check leaves the site unreviewed. A
 check the harness cannot run is not asked again. Sites still without a verdict
 are then sent again, at most 8 sites a turn, a large group split, and again in
 a further round (up to 4 rounds) while the round before answered at least one
-of them; a site still without one after that is unreviewed with the reason
-`no_verdict`. `batches.follow_up_turns` counts these turns. A site whose clearance did not check is not left to the
+of them. A site still open then goes out alone, one site a turn (up to 40),
+with only its function and the question; there the walk may answer
+`undecided` with what stops it, and the site is recorded unreviewed with the
+reason `undecided` and that text. One with no answer at all is unreviewed
+with the reason `no_verdict`. The run's summary line counts the unreviewed
+sites by reason. `batches.follow_up_turns` counts these turns. A site whose clearance did not check is not left to the
 review's word. In the turn that shows the failed checks the review is asked
 for a driver for each such site, its `finding` the site's id
 (`site::<file>:<line>`). Each site still `check_failed` after the review is

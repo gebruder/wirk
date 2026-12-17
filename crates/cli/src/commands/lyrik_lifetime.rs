@@ -3218,6 +3218,9 @@ pub enum SiteState {
 pub mod unreviewed {
     /// The walk wrote no verdict for it.
     pub const NO_VERDICT: &str = "no_verdict";
+    /// Asked alone, the walk said it can neither cite evidence that
+    /// checks nor show a path that breaks it; its reason is the detail.
+    pub const UNDECIDED: &str = "undecided";
     /// Its batch was never sent.
     pub const NOT_SENT: &str = "not_sent";
     /// The evidence or guard goes through a call the lexical call graph
@@ -3506,6 +3509,9 @@ fn evaluate(
     if let Some(e) = unread {
         return Eval::Failed(None, vec![format!("the verdict does not parse: {e}")]);
     }
+    if v.guarantee.trim() == "undecided" {
+        return Eval::Unreviewable(unreviewed::UNDECIDED, vec![v.why.clone()]);
+    }
     if !v.holds {
         return Eval::Finding;
     }
@@ -3630,6 +3636,9 @@ pub const RESEND_SITES: usize = 8;
 /// the walk's follow-ups early when the round before it answered none.
 pub const RESEND_ROUNDS: usize = 4;
 
+/// The most sites sent alone, one a turn, after the rounds.
+pub const SINGLE_SITES: usize = 40;
+
 /// The turns the lifetime walk is sent after its first: the further
 /// batches; then, once, a turn showing each check that did not pass
 /// (and each site found not to hold with no finding staged), for the
@@ -3650,6 +3659,7 @@ pub struct FollowUps {
     /// when the last one was sent.
     resends: usize,
     last_open: Option<usize>,
+    singles_sent: bool,
 }
 
 impl FollowUps {
@@ -3669,6 +3679,7 @@ impl FollowUps {
             queue: Default::default(),
             resends: 0,
             last_open: None,
+            singles_sent: false,
         }
     }
 
@@ -3686,7 +3697,45 @@ impl FollowUps {
         if self.queue.is_empty() {
             self.resend_round();
         }
+        if self.queue.is_empty() && !self.singles_sent {
+            self.singles_sent = true;
+            self.single_sites();
+        }
         self.queue.pop_front()
+    }
+
+    /// Each site still without a verdict after the rounds, alone: one turn
+    /// with only its function and the question, up to [`SINGLE_SITES`].
+    fn single_sites(&mut self) {
+        let singles: Vec<Group> = self
+            .unanswered()
+            .into_iter()
+            .flat_map(|g| {
+                g.sites
+                    .iter()
+                    .map(|s| Group {
+                        sites: vec![s.clone()],
+                        ..g.clone()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .take(SINGLE_SITES)
+            .collect();
+        let total = singles.len();
+        for (k, g) in singles.iter().enumerate() {
+            self.queue.push_back(format!(
+                "Lifetime review, one site, {} of {}: this site still has no verdict. Answer it \
+                 alone, from the function below: write its verdict under `sites/`, numbered on \
+                 from the last verdict file you wrote. It holds, with evidence that checks; or \
+                 it does not hold, with a finding staged; or, when you can neither cite \
+                 evidence that checks nor show a path that breaks it, write the verdict with \
+                 `holds` false, `guarantee` `undecided` and in `why` what stops you. The runner \
+                 records an undecided site as unreviewed with that reason.\n\n## Site\n{}",
+                k + 1,
+                total,
+                sites_section(std::slice::from_ref(g), 0)
+            ));
+        }
     }
 
     /// The sites with no verdict yet, each in its group, the groups split
@@ -5182,8 +5231,39 @@ static void req_free(struct req *x) { release(x); }
             second.contains("- line 4:") && !second.contains("- line 3:"),
             "{second}"
         );
-        // A round that answers none ends the follow-ups.
+        // A round that answers none ends the rounds; the site still open
+        // then goes out alone, once. An `undecided` answer settles it as
+        // unreviewed with its reason.
+        let single = f.next_turn().unwrap();
+        assert!(
+            single.starts_with("Lifetime review, one site, 1 of 1"),
+            "{single}"
+        );
+        assert!(single.contains("- line 4:") && single.contains("`undecided`"));
         assert_eq!(f.next_turn(), None);
+        let site = Site {
+            file: "h.c".into(),
+            line: 4,
+            kind: SiteKind::StoredReference,
+            callee: String::new(),
+            function: Some("keep".into()),
+            holder: None,
+            sources: Vec::new(),
+            shares: None,
+            paths: Vec::new(),
+            reentry_paths: Vec::new(),
+            reentry_paths_unlisted: 0,
+        };
+        let v: Verdict = serde_json::from_value(serde_json::json!({
+            "file": "h.c", "line": 4, "holds": false, "guarantee": "undecided",
+            "why": "the copy semantics are outside the checkout"
+        }))
+        .unwrap();
+        let e = evaluate(&mut Sources::new(tmp.path()), &site, Some(&(v, None)));
+        assert!(
+            matches!(&e, Eval::Unreviewable(r, why) if *r == unreviewed::UNDECIDED
+                && why[0].contains("outside the checkout")),
+        );
     }
 
     /// A turn of sites sent again carries at most [`RESEND_SITES`]: a
@@ -5211,10 +5291,14 @@ static void req_free(struct req *x) { release(x); }
         while let Some(t) = f.next_turn() {
             turns.push(t);
         }
-        // One round of three turns (8, 8, 4); nothing answered, so no second.
-        assert_eq!(turns.len(), 3, "{turns:#?}");
-        for t in &turns {
+        // One round of three turns (8, 8, 4); nothing answered, so no
+        // second; then each of the 20 alone.
+        assert_eq!(turns.len(), 23, "{turns:#?}");
+        for t in &turns[..3] {
             assert!(t.matches("- line ").count() <= RESEND_SITES);
+        }
+        for t in &turns[3..] {
+            assert_eq!(t.matches("- line ").count(), 1);
         }
         assert!(turns[0].contains("1 of 3"));
     }
@@ -5256,6 +5340,11 @@ static void req_free(struct req *x) { release(x); }
         );
         assert!(resend.contains("- line 4:"), "{resend}");
         assert!(!resend.contains("- line 3:"), "{resend}");
+        assert!(
+            f.next_turn()
+                .unwrap()
+                .starts_with("Lifetime review, one site, 1 of 1")
+        );
         assert_eq!(f.next_turn(), None);
 
         // A site found not to hold with no finding staged is asked for it.

@@ -21,6 +21,9 @@ tagged.
 
 ### Changed
 
+- Lyrik's lifetime review sends each site still without a verdict after its
+  batch rounds alone, one a turn, and records an `undecided` answer as
+  unreviewed with the walk's reason.
 - In defender mode a brocard rule cannot remove a Lyrik finding in C source
   until the runner has tried to reproduce it by execution; a failed attempt
   lets the removal stand.
