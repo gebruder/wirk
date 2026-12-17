@@ -171,12 +171,16 @@ pub fn confirmed_findings(body: &Value) -> Vec<Confirmed> {
         .get("findings")
         .and_then(Value::as_array)
         .unwrap_or(&empty);
+    let ids: Vec<&str> = findings
+        .iter()
+        .filter_map(|f| f.get("stable_id").and_then(Value::as_str))
+        .collect();
     findings
         .iter()
         .filter_map(|f| {
             let stable_id = f.get("stable_id")?.as_str()?.to_string();
             let mut agreed = reproductions.iter().filter_map(|r| {
-                if r.get("stable_id")?.as_str()? != stable_id {
+                if attached_to(r.get("stable_id")?.as_str()?, &ids) != Some(stable_id.as_str()) {
                     return None;
                 }
                 if !r.get("agreement")?.as_bool()? {
@@ -210,6 +214,64 @@ pub fn confirmed_findings(body: &Value) -> Vec<Confirmed> {
             })
         })
         .collect()
+}
+
+/// The site a stable id names: its `file:line`, after the class.
+fn site_of(stable_id: &str) -> &str {
+    stable_id
+        .split_once("::")
+        .map_or(stable_id, |(_, site)| site)
+}
+
+/// The finding a reproduction confirms, of `findings` (their stable ids):
+/// the one at the reproduction's file and line, the class deciding where
+/// two findings share the site. A reproduction whose class matches none of
+/// several findings at its site is attached to none.
+pub fn attached_to<'a>(reproduction: &str, findings: &[&'a str]) -> Option<&'a str> {
+    let at: Vec<&'a str> = findings
+        .iter()
+        .copied()
+        .filter(|f| site_of(f) == site_of(reproduction))
+        .collect();
+    match at.as_slice() {
+        [one] => Some(one),
+        _ => at.iter().copied().find(|f| *f == reproduction),
+    }
+}
+
+/// Which reproduction confirmed a finding, as the finding records it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConfirmedBy {
+    /// The reproduction's own id, which may name the site with another
+    /// class.
+    pub reproduction: String,
+    pub command: String,
+    /// `walk` or `runner`.
+    pub source: &'static str,
+}
+
+/// Write onto each finding in `findings.json` the reproduction that
+/// confirmed it for the fix step.
+pub fn record_confirmed_by(dest: &Path, confirmed: &[(String, ConfirmedBy)]) -> Result<()> {
+    if confirmed.is_empty() {
+        return Ok(());
+    }
+    let body = std::fs::read_to_string(dest).with_context(|| format!("read {}", dest.display()))?;
+    let mut body: Value =
+        serde_json::from_str(&body).with_context(|| format!("parse {}", dest.display()))?;
+    if let Some(findings) = body.get_mut("findings").and_then(Value::as_array_mut) {
+        for f in findings {
+            let id = f
+                .get("stable_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some((_, by)) = confirmed.iter().find(|(s, _)| Some(s) == id.as_ref()) {
+                f["confirmed_by"] = serde_json::to_value(by)?;
+            }
+        }
+    }
+    super::lyrik_disk::write_record(dest, serde_json::to_string_pretty(&body)?)
+        .with_context(|| format!("write {}", dest.display()))
 }
 
 /// The finding's other confirmed reproductions as variants. The list
@@ -5053,6 +5115,67 @@ mod tests {
             v.reasons
         );
         assert_eq!(out.runner_refused.len(), 1);
+    }
+
+    /// A reproduction attaches to the finding at its file and line,
+    /// whatever class each id gives; the class decides only between two
+    /// findings at one site.
+    #[test]
+    fn a_reproduction_attaches_by_site_with_the_class_as_tie_breaker() {
+        let one = [
+            "auth::public_html/bugs/roadmap.php:90",
+            "auth::public_html/bugs/roadmap.php:239",
+        ];
+        assert_eq!(
+            attached_to("authorization::public_html/bugs/roadmap.php:90", &one),
+            Some("auth::public_html/bugs/roadmap.php:90")
+        );
+        assert_eq!(
+            attached_to("authorization::public_html/bugs/roadmap.php:91", &one),
+            None
+        );
+        let two = ["xss::a.php:9", "auth::a.php:9"];
+        assert_eq!(attached_to("auth::a.php:9", &two), Some("auth::a.php:9"));
+        assert_eq!(attached_to("authorization::a.php:9", &two), None);
+        // The fix step takes the finding with that reproduction, and the
+        // finding records which reproduction confirmed it.
+        let body = serde_json::json!({
+            "target_sha": "abc",
+            "findings": [{"stable_id": "auth::public_html/bugs/roadmap.php:90"}],
+            "reproductions": [{
+                "stable_id": "authorization::public_html/bugs/roadmap.php:90",
+                "command": "php .lyrik/state/runs/r1/staging/sink-walk/harness/poc.php",
+                "expected": "e", "observed": "o", "outcome": "reproduced",
+                "code_revision": "abc", "agreement": true
+            }]
+        });
+        let c = confirmed_findings(&body);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].stable_id, "auth::public_html/bugs/roadmap.php:90");
+        assert_eq!(
+            c[0].reproduction.stable_id,
+            "authorization::public_html/bugs/roadmap.php:90"
+        );
+        let tmp = tempdir().unwrap();
+        let f = tmp.path().join("findings.json");
+        std::fs::write(&f, body.to_string()).unwrap();
+        record_confirmed_by(
+            &f,
+            &[(
+                c[0].stable_id.clone(),
+                ConfirmedBy {
+                    reproduction: c[0].reproduction.stable_id.clone(),
+                    command: c[0].reproduction.command.clone(),
+                    source: "walk",
+                },
+            )],
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(
+            out["findings"][0]["confirmed_by"]["reproduction"],
+            "authorization::public_html/bugs/roadmap.php:90"
+        );
     }
 
     /// A finding's reproductions are tried for executed evidence in order:

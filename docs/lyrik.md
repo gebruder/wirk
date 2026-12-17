@@ -525,7 +525,13 @@ sections the file is expected to carry and which rule each check records.
 mode takes each confirmed finding, one kept by the gate and backed by a
 reproduction the replay agreed with: a walk's, or the runner's own
 [executed reproduction](#executed-reproductions-for-c-memory-safety-findings)
-on the full build, whose harness the fix step rebuilds in each copy. The
+on the full build, whose harness the fix step rebuilds in each copy. A
+reproduction confirms the finding at its file and line, whatever class each
+id gives (a walk may file `authorization::a.php:90` where the kept finding
+is `auth::a.php:90`); the class decides only between two findings at one
+site, and a reproduction it cannot decide between attaches to none. Each
+finding the fix step goes on with records the reproduction that confirmed it
+under `confirmed_by` (its id, its command, and `walk` or `runner`). The
 reproduction must also be executed evidence: before any fix agent runs, the
 runner runs it in the baseline copy and, where it reached its attack there,
 in a copy with the target's files poisoned (the check the variant arm uses).

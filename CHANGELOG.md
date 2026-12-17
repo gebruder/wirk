@@ -12,6 +12,11 @@ tagged.
 
 ### Changed
 
+- A Lyrik reproduction confirms the finding at its file and line, the class
+  deciding only between findings at one site, so a reproduction filed under
+  another class name no longer misses its finding; the finding records the
+  reproduction that confirmed it under `confirmed_by`
+  ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - Lyrik removes a finding's test builds and poisoned copies once the fix
   step's runner is done with it, and the run's full reproduction builds once
   every reproduction and fix record is judged; commands, their output,

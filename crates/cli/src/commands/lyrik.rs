@@ -4438,6 +4438,24 @@ async fn dispatch_fixes(
     }
     let confirmed = kept;
     lyrik_fix::record_reproduction_checks(findings_path, &checks, &unconfirmed)?;
+    // Each finding the fix step goes on with records the reproduction that
+    // confirmed it, whatever class that reproduction's own id gives.
+    let confirmed_by: Vec<(String, lyrik_fix::ConfirmedBy)> = confirmed
+        .iter()
+        .map(|c| {
+            (
+                c.stable_id.clone(),
+                lyrik_fix::ConfirmedBy {
+                    reproduction: c.reproduction.stable_id.clone(),
+                    command: c.reproduction.command.clone(),
+                    source: lyrik_fix::reproduction_candidates(c)
+                        .first()
+                        .map_or("walk", |(_, s)| *s),
+                },
+            )
+        })
+        .collect();
+    lyrik_fix::record_confirmed_by(findings_path, &confirmed_by)?;
     if !unconfirmed.is_empty() {
         eprintln!(
             "  {} finding(s) unconfirmed: no reproduction of each ran the target's code",
