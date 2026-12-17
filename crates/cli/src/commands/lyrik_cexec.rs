@@ -3535,6 +3535,33 @@ pub async fn run(
 }
 
 /// Write the run's executed reproductions to `staging/executed.json`.
+/// Remove the run's full builds and each case's harness build, once its
+/// reproductions and fix records are judged: they are scratch, rebuilt
+/// from the sources when needed. The case sources, the rerun scripts and
+/// what each run printed stay. Run in the exec sandbox, which wrote them.
+pub async fn remove_builds(
+    sandbox: &wirken_agent::sandbox::SandboxConfig,
+    target: &Path,
+    run_dir: &Path,
+) -> Result<(), String> {
+    let Ok(rel) = run_dir.strip_prefix(target) else {
+        return Ok(());
+    };
+    let rel = rel.join("staging").join(CEXEC_DIR);
+    if !target.join(&rel).is_dir() {
+        return Ok(());
+    }
+    exec(sandbox, target, &rel, &remove_builds_command(&rel))
+        .await
+        .map(|_| ())
+}
+
+/// The command [`remove_builds`] runs.
+pub fn remove_builds_command(rel: &Path) -> String {
+    let w = format!("/workspace/{}", rel.display());
+    format!("rm -rf {w}/build {w}/build-asm {w}/case-*/run-*")
+}
+
 pub fn write_executed(run_dir: &Path, executed: &[Executed]) {
     let _ = super::lyrik_disk::write_record(
         run_dir.join("staging").join(EXECUTED_FILE),

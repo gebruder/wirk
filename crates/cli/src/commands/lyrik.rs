@@ -2986,6 +2986,21 @@ async fn dispatch_via_agent_runtime(
         )
         .await?;
     }
+    // Every reproduction and fix record is judged: the full builds and the
+    // harness builds are scratch, and go. Their sources, the rerun scripts
+    // and what each run printed stay.
+    if let Err(why) = super::lyrik_cexec::remove_builds(
+        &super::load_sandbox_config(&cfg.data_dir)?,
+        target,
+        &run_dir,
+    )
+    .await
+    {
+        audit.emit(
+            "lyrik.reproduction.builds_kept",
+            serde_json::json!({ "reason": why }),
+        )?;
+    }
     // The run's model work is over: stop the cost watch, take the
     // final figures, and record them.
     cost_watch_done.store(true, std::sync::atomic::Ordering::Release);
@@ -4854,6 +4869,12 @@ async fn dispatch_fixes(
                     }
                     revised = Some((rel2, shown));
                 }
+            }
+            // The finding's scratch goes once the runner is done with it:
+            // its test builds and poisoned copies, never what an arm reads.
+            if let Some(r) = runner.as_mut() {
+                r.run_once(&lyrik_fix::scratch_cleanup(&c, &run_id_t, &rel_dir))
+                    .await;
             }
             // The grant ends with the finding: it was only ever in memory.
             let plan_used = ctx_t.plan.as_ref().map(|p| p.used()).unwrap_or_default();

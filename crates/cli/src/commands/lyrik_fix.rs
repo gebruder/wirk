@@ -2953,6 +2953,24 @@ pub fn reproduction_commands(
 /// reproductions in both copies, and the configured test and coverage
 /// commands. This is the plan the operator is shown and approves once.
 /// A script an agent writes later is not in it and is asked on its own.
+/// The command that removes a finding's scratch once the runner's work on
+/// it is done: the baseline and patched test builds and the poisoned
+/// copies, its revision's included. What the arms read stays: the log of
+/// every run, the patch, the variants' sources and the copies' sources.
+pub fn scratch_cleanup(confirmed: &Confirmed, run_id: &str, rel_dir: &str) -> String {
+    use super::lyrik_target_tests::build_dir;
+    let first = layout_for(confirmed, run_id, rel_dir);
+    let second = layout_for(confirmed, run_id, &revision_dir(rel_dir));
+    format!(
+        "rm -rf {} {} {} {} {}",
+        build_dir(&first, "baseline"),
+        build_dir(&first, "patched"),
+        first.copy("poisoned"),
+        build_dir(&second, "patched"),
+        second.copy("poisoned"),
+    )
+}
+
 pub fn plan_commands(
     confirmed: &Confirmed,
     run_id: &str,
@@ -2982,6 +3000,7 @@ pub fn plan_commands(
     if let Some(coverage) = &functionality.coverage_command {
         out.push(layout.in_copy("patched", coverage));
     }
+    out.push(scratch_cleanup(confirmed, run_id, rel_dir));
     let mut seen = BTreeSet::new();
     out.retain(|c| seen.insert(c.trim().to_string()));
     out
@@ -4315,6 +4334,51 @@ mod tests {
             out.reasons
         );
         assert!(out.arms.iter().all(|a| a.state == ArmState::Inconclusive));
+    }
+
+    /// Once the runner is done with a finding its scratch goes: the
+    /// baseline and patched test builds and the poisoned copies, the
+    /// revision's included. The copies' sources, the variants and the
+    /// patch stay. The command is in the plan approved once.
+    #[test]
+    fn a_finding_s_scratch_is_removed_and_its_evidence_kept() {
+        let c = Case::new(ORIGIN_PATCH).confirmed;
+        let cmd = scratch_cleanup(&c, RUN, REL);
+        let first = layout_for(&c, RUN, REL);
+        let second = layout_for(&c, RUN, &revision_dir(REL));
+        for gone in [
+            format!("{}-tests", first.copy("baseline")),
+            format!("{}-tests", first.copy("patched")),
+            first.copy("poisoned"),
+            format!("{}-tests", second.copy("patched")),
+            second.copy("poisoned"),
+        ] {
+            assert!(cmd.split_whitespace().any(|w| w == gone), "{gone} in {cmd}");
+        }
+        for kept in [
+            first.copy("baseline"),
+            first.copy("patched"),
+            format!("{}/variants", first.dir),
+            format!("{}/fix.patch", first.dir),
+        ] {
+            assert!(
+                !cmd.split_whitespace().any(|w| w == kept),
+                "{kept} in {cmd}"
+            );
+        }
+        assert!(cmd.starts_with("rm -rf "));
+        let plan = plan_commands(&c, RUN, REL, REV, &FunctionalityConfig::default());
+        assert!(plan.contains(&cmd));
+        // The run's full builds and harness builds go; the cases stay.
+        let rm = super::super::lyrik_cexec::remove_builds_command(std::path::Path::new(
+            ".lyrik/state/runs/r1/staging/cexec",
+        ));
+        assert_eq!(
+            rm,
+            "rm -rf /workspace/.lyrik/state/runs/r1/staging/cexec/build \
+             /workspace/.lyrik/state/runs/r1/staging/cexec/build-asm \
+             /workspace/.lyrik/state/runs/r1/staging/cexec/case-*/run-*"
+        );
     }
 
     /// Test builds the free-space floor kept from starting leave the

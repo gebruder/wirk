@@ -1560,6 +1560,17 @@ The arms, in `arms` order:
   `target_tests` on the record carries the suite, the selection and how it
   was made, the commands, every test that ran on both builds with what it
   showed on each, and the regressions.
+
+  *Build output is scratch.* When the runner is done with a finding, it
+  removes that finding's baseline and patched test builds and its poisoned
+  copies, its revision's included, with one command in the finding's plan. When
+  the run's reproductions and fix records are all judged, it removes the full
+  builds and each case's harness build under `staging/cexec/`. What an arm
+  read stays: every command and its recorded output in `observed.json` and on
+  the session log, the copies' sources, the variants' and the cases' sources,
+  the rerun scripts, the patches, the verdicts and `findings.json`. Rerunning
+  a case's `rerun.sh` or a variant against the full build later means building
+  it again.
 - **Class report.** `class_open_sites` lists other sites with the same
   invariant pattern unguarded: `count`, `locations`, and `unverified` for
   sites whose quoted line is not in the file they name. A fix closes one

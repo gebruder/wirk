@@ -12,6 +12,10 @@ tagged.
 
 ### Changed
 
+- Lyrik removes a finding's test builds and poisoned copies once the fix
+  step's runner is done with it, and the run's full reproduction builds once
+  every reproduction and fix record is judged; commands, their output,
+  sources, patches and verdicts stay ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - A Lyrik full build or test build starts only with `build_space_floor_gb` of
   disk free (default 20 GB); below it the step is recorded as not run with the
   reason, the run summary names it, and the run continues
