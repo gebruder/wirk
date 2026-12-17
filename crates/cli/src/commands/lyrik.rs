@@ -675,7 +675,7 @@ pub async fn run(
                 // the fixture except for the run_id value, so the slice's
                 // reproduction acceptance check passes.
                 let rewritten = rewrite_top_level_run_id(&body, run_id)?;
-                std::fs::write(&findings_dest, rewritten)
+                super::lyrik_disk::write_record(&findings_dest, rewritten)
                     .with_context(|| format!("write {}", findings_dest.display()))?;
                 audit.emit(
                     "lyrik.dispatch",
@@ -942,7 +942,7 @@ fn carry_settled_findings(
     {
         merged.insert("carried".into(), serde_json::json!(keys.len()));
     }
-    std::fs::write(findings, serde_json::to_string_pretty(&body)?)
+    super::lyrik_disk::write_record(findings, serde_json::to_string_pretty(&body)?)
         .with_context(|| format!("write {}", findings.display()))?;
     Ok(keys)
 }
@@ -1566,7 +1566,7 @@ fn write_empty_findings(path: &Path, run_id: &str, extras: &Extras) -> Result<()
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(&body)?)
+    super::lyrik_disk::write_record(path, serde_json::to_string_pretty(&body)?)
         .with_context(|| format!("write empty findings to {}", path.display()))?;
     Ok(())
 }
@@ -3100,7 +3100,7 @@ async fn dispatch_via_agent_runtime(
         && let Ok(mut body) = serde_json::from_str::<serde_json::Value>(&text)
     {
         body["cost"] = cost;
-        std::fs::write(expected_findings, serde_json::to_string_pretty(&body)?)
+        super::lyrik_disk::write_record(expected_findings, serde_json::to_string_pretty(&body)?)
             .with_context(|| format!("write {}", expected_findings.display()))?;
     }
     // remove_dir succeeds only if empty — exactly the semantics we
@@ -7360,7 +7360,7 @@ fn write_findings_with_funnel(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    std::fs::write(dest, serde_json::to_string_pretty(&body)?)
+    super::lyrik_disk::write_record(dest, serde_json::to_string_pretty(&body)?)
         .with_context(|| format!("write {}", dest.display()))?;
     if !mismatches.is_empty() {
         audit.emit(
@@ -8033,7 +8033,7 @@ fn aggregate_findings(source: &Path, dest: &Path, run_id: &str) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    std::fs::write(dest, serde_json::to_string_pretty(&body)?)
+    super::lyrik_disk::write_record(dest, serde_json::to_string_pretty(&body)?)
         .with_context(|| format!("write {}", dest.display()))?;
     std::fs::remove_dir_all(source)
         .with_context(|| format!("remove staging dir {}", source.display()))?;

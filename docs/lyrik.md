@@ -717,6 +717,13 @@ disagreement is recorded on the finding as `scoring_disagreement: true`.
 
 ## Staged results and truncation
 
+**Records are written whole or not at all.** The runner writes
+`findings.json`, each fix directory's `observed.json` and the list of executed
+reproductions into a temporary file beside the record and renames it over the
+record. A write the disk cannot take (no space left) fails with that reason in
+the run's output and leaves the record as it was: never a truncated file that
+parses as a result.
+
 **A walk's results are its staged records, not its last reply.** Each walk
 writes every finding to its own `staging/<walk>/findings/finding-NNN.json` when
 the finding is established, and ends with a summary of a few lines. The runner

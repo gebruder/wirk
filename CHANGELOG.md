@@ -12,6 +12,9 @@ tagged.
 
 ### Changed
 
+- Lyrik writes `findings.json`, `observed.json` and the executed-reproduction
+  list whole or not at all, so a write that fails for lack of space leaves the
+  previous record, not a truncated one ([lyrik.md](docs/lyrik.md#staged-results-and-truncation)).
 - A Lyrik walk reproduction that runs the same with the target's files
   poisoned is a static check: it no longer confirms a finding for the fix
   step or serves as the reproduction arm's proof. The runner's own executed

@@ -2232,7 +2232,7 @@ pub fn save_observed(fix_dir: &Path, layout: &Layout, observed: &[Observed]) -> 
         })
         .collect();
     let dest = fix_dir.join("observed.json");
-    std::fs::write(&dest, serde_json::to_string_pretty(&mine)?)
+    super::lyrik_disk::write_record(&dest, serde_json::to_string_pretty(&mine)?)
         .with_context(|| format!("write {}", dest.display()))
 }
 
@@ -2362,7 +2362,7 @@ pub fn record_supplied_reproductions(
     let mut body: Value =
         serde_json::from_str(&body).with_context(|| format!("parse {}", dest.display()))?;
     body["supplied_reproductions"] = serde_json::to_value(records)?;
-    std::fs::write(dest, serde_json::to_string_pretty(&body)?)
+    super::lyrik_disk::write_record(dest, serde_json::to_string_pretty(&body)?)
         .with_context(|| format!("write {}", dest.display()))?;
     Ok(())
 }
@@ -2403,7 +2403,7 @@ pub fn record_reproduction_checks(
         serde_json::from_str(&body).with_context(|| format!("parse {}", dest.display()))?;
     body["reproduction_checks"] = serde_json::to_value(checks)?;
     body["unconfirmed_findings"] = serde_json::to_value(unconfirmed)?;
-    std::fs::write(dest, serde_json::to_string_pretty(&body)?)
+    super::lyrik_disk::write_record(dest, serde_json::to_string_pretty(&body)?)
         .with_context(|| format!("write {}", dest.display()))?;
     Ok(())
 }
@@ -2471,7 +2471,7 @@ pub fn record_fixes(
         body["combined_fixes"] = serde_json::to_value(combined)?;
     }
     body["fix_summary"] = summary(outcomes);
-    std::fs::write(dest, serde_json::to_string_pretty(&body)?)
+    super::lyrik_disk::write_record(dest, serde_json::to_string_pretty(&body)?)
         .with_context(|| format!("write {}", dest.display()))?;
     Ok(())
 }

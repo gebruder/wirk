@@ -3515,7 +3515,7 @@ pub async fn run(
 
 /// Write the run's executed reproductions to `staging/executed.json`.
 pub fn write_executed(run_dir: &Path, executed: &[Executed]) {
-    let _ = std::fs::write(
+    let _ = super::lyrik_disk::write_record(
         run_dir.join("staging").join(EXECUTED_FILE),
         serde_json::to_string_pretty(executed).unwrap_or_default(),
     );
