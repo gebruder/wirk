@@ -1439,6 +1439,26 @@ The arms, in `arms` order:
   whose patched run says neither is `inconclusive`. A patched run counts only
   if the patch was in the copy when it ran.
 
+  *Memory-safety findings.* For a finding of a memory-safety class (use
+  after free, double free, an overflow or out-of-bounds access, a null
+  dereference, integer overflow, uninitialized memory and the like), a
+  variant shows the defect only with a sanitizer report of a kind that fits
+  the finding (`heap-use-after-free` for a use after free, `attempting
+  double-free` for a double free, a buffer overflow or ASan's SEGV on a guard
+  page for an overread, a null-pointer report for a null dereference) that
+  has at least one frame from code built from the target in one of its
+  stacks: a source path in a copy or in the full build, a relative path that
+  exists in the target, or a file the build generated from a cited one (the
+  assembly from a perlasm file). Frames in a harness's own sources or in a
+  system library do not count. An exit code or the harness's own assertion
+  decides nothing for these findings. A variant without such a report in the
+  baseline is unqualified with the reason: no sanitizer report, a report of
+  another kind, or a report with no frame from the target. With the patch in,
+  a qualified variant is held when the fitting report is gone, open when it
+  is still there, and inconclusive when it did not reach its attack. The
+  report is read from the one the run record kept before the output was cut
+  to size. Every other class keeps the rule above.
+
   *The cap.* At most `fix_variant_cap` qualified variants count per fix
   record (default 6; set it in the data directory's `lyrik.json`). They count
   in the order they qualified on the baseline, and the rest are `over_cap`.

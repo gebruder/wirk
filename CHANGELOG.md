@@ -12,6 +12,11 @@ tagged.
 
 ### Changed
 
+- For a Lyrik memory-safety finding, a variant shows the defect only with a
+  sanitizer report of a fitting kind that has a frame from the target's code;
+  an exit code or the harness's own assertion decides nothing, and after the
+  patch the variant is held when that report is gone and open when it is
+  still there ([lyrik.md](docs/lyrik.md#defender-fix-step)).
 - An `exec` run in the sandbox records any sanitizer report it printed under
   `sandbox.sanitizer_report`, taken from the whole output before `output` is
   cut to 32 KB, so a late report is never lost; Lyrik's exec rows carry it

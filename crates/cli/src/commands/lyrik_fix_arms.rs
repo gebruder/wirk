@@ -1583,13 +1583,14 @@ pub fn counted<'s>(
     layouts: &[&Layout],
     specs: &'s [VariantSpec],
     cap: usize,
+    memory: Option<&MemoryRule>,
 ) -> Vec<&'s VariantSpec> {
     let Some(home) = layouts.first() else {
         return Vec::new();
     };
     let mut q: Vec<(usize, &VariantSpec)> = specs
         .iter()
-        .filter(|s| qualifies(log, layouts, s))
+        .filter(|s| qualifies(log, layouts, s, memory))
         .map(|s| {
             let seq = match log.run(&home.in_copy("baseline", &s.command)) {
                 Run::Done { seq, .. } => seq,
@@ -1614,14 +1615,31 @@ pub fn execution_in(log: &Log, layouts: &[&Layout], command: &str) -> Execution 
 
 /// Whether `spec` qualifies on the baseline: shown there, by a harness
 /// the poisoned copy shows runs the target's code.
-pub fn qualifies(log: &Log, layouts: &[&Layout], spec: &VariantSpec) -> bool {
+pub fn qualifies(
+    log: &Log,
+    layouts: &[&Layout],
+    spec: &VariantSpec,
+    memory: Option<&MemoryRule>,
+) -> bool {
     let Some(home) = layouts.first() else {
         return false;
     };
-    let base_run = log.run(&home.in_copy("baseline", &spec.command));
-    let contract = asserts(&[&base_run]);
-    poc_under(&base_run, contract) == Poc::Shown
-        && execution_in(log, layouts, &spec.command) == Execution::Executed
+    let base_cmd = home.in_copy("baseline", &spec.command);
+    let shown = match memory {
+        Some(m) => {
+            let rows = log.runs(&base_cmd);
+            rows.iter()
+                .rev()
+                .find(|o| o.reached)
+                .or(rows.last())
+                .is_some_and(|o| m.read(report_text(o)) == ReportReading::Fits)
+        }
+        None => {
+            let base_run = log.run(&base_cmd);
+            poc_under(&base_run, asserts(&[&base_run])) == Poc::Shown
+        }
+    };
+    shown && execution_in(log, layouts, &spec.command) == Execution::Executed
 }
 
 fn poc_word(p: &Poc) -> String {
@@ -2019,8 +2037,201 @@ pub fn variant_arm(
             patched_run: &|command, contract| patched_poc(log, layout, command, contract),
             execution: &|spec| execution_of(log, layout, &spec.command),
             phase: &|_| Phase::BeforePatch,
+            memory: None,
+            patch_in: &|seq| patch_in_at(log, layout, seq),
         },
     )
+}
+
+/// How a memory-safety finding's variants are read: only a sanitizer report
+/// of a kind that fits the finding, with a frame from code built from the
+/// target, shows the defect. An exit code or the harness's own assertion
+/// decides nothing.
+#[derive(Debug, Clone)]
+pub struct MemoryRule {
+    /// What a fitting report says.
+    pub marks: Vec<&'static str>,
+    /// The target's copy on the host, to tell a frame's relative source
+    /// path is the target's.
+    pub source_root: std::path::PathBuf,
+    /// The stems of the finding's cited files: a generated file built from
+    /// one (`aes-cfb-avx512.s` from `aes-cfb-avx512.pl`) is the target's.
+    pub stems: Vec<String>,
+}
+
+/// What a run's sanitizer output shows under a [`MemoryRule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportReading {
+    /// A report of a fitting kind with a frame from the target's code.
+    Fits,
+    NoReport,
+    OtherKind,
+    NoTargetFrame,
+}
+
+impl ReportReading {
+    /// Why a variant with this reading does not qualify.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Fits => "",
+            Self::NoReport => {
+                "no sanitizer report: for a memory-safety finding an exit code or the \
+                 harness's own assertion shows nothing"
+            }
+            Self::OtherKind => "a sanitizer report of a kind that does not fit the finding",
+            Self::NoTargetFrame => "a sanitizer report with no frame from the target's code",
+        }
+    }
+}
+
+const SANITIZER_MARKS: &[&str] = &[
+    "ERROR: AddressSanitizer",
+    "ERROR: LeakSanitizer",
+    ": runtime error: ",
+    "WARNING: MemorySanitizer",
+    "WARNING: ThreadSanitizer",
+    "SUMMARY: AddressSanitizer",
+];
+
+impl MemoryRule {
+    /// The rule for a finding of a memory-safety class, by the class its
+    /// stable id or framing gives. `None` for every other class.
+    pub fn for_finding(finding: &Value, stable_id: &str, source_root: &Path) -> Option<Self> {
+        let mut classes: Vec<String> = vec![stable_id.split("::").next().unwrap_or("").to_string()];
+        match finding.get("framing") {
+            Some(Value::Array(a)) => {
+                classes.extend(a.iter().filter_map(Value::as_str).map(str::to_string))
+            }
+            Some(Value::String(f)) => classes.push(f.clone()),
+            _ => {}
+        }
+        let class = classes
+            .into_iter()
+            .find(|c| super::lyrik_cexec::MEMORY_SAFETY_CLASSES.contains(&c.as_str()))?;
+        let overflow = vec![
+            "buffer-overflow",
+            "out of bounds",
+            "out-of-bounds",
+            "AddressSanitizer: SEGV",
+            "unknown-crash",
+        ];
+        let marks = match class.as_str() {
+            "use_after_free" | "dangling_reference" => vec![
+                "heap-use-after-free",
+                "stack-use-after-return",
+                "stack-use-after-scope",
+                "use-after-poison",
+            ],
+            "double_free" => vec!["attempting double-free", "attempting free on address"],
+            "null_dereference" | "null_pointer_dereference" => vec![
+                "null pointer",
+                "SEGV on unknown address 0x000000000",
+                "SEGV on unknown address (nil)",
+            ],
+            "integer_overflow" | "integer_underflow" => vec![
+                "integer overflow",
+                "shift exponent",
+                "implicit conversion",
+                "negation of",
+            ],
+            "uninitialized_memory" => vec!["use-of-uninitialized-value"],
+            "memory_safety" | "memory_corruption" | "type_confusion" => {
+                vec!["ERROR: AddressSanitizer", ": runtime error: "]
+            }
+            _ => overflow,
+        };
+        let stems = ["location", "origin"]
+            .iter()
+            .filter_map(|k| site(finding, k))
+            .filter_map(|s| {
+                Path::new(&s.file)
+                    .file_stem()
+                    .map(|x| x.to_string_lossy().into_owned())
+            })
+            .collect();
+        Some(Self {
+            marks,
+            source_root: source_root.to_path_buf(),
+            stems,
+        })
+    }
+
+    /// Whether a frame's source path is the target's code.
+    fn target_source(&self, src: &str) -> bool {
+        let path = src.split(':').next().unwrap_or(src);
+        if path.contains("/variants/")
+            || path.contains("/harness/")
+            || path.contains("/relocation/")
+        {
+            return false;
+        }
+        if path.contains("/staging/cexec/build") {
+            return true;
+        }
+        if let Some(i) = ["/baseline/", "/patched/", "/poisoned/"]
+            .iter()
+            .find_map(|c| path.find(c).filter(|_| path.contains("/staging/fix/")))
+        {
+            return i > 0;
+        }
+        if path.starts_with('/') {
+            return false;
+        }
+        let mut rel = path;
+        while let Some(r) = rel.strip_prefix("../") {
+            rel = r;
+        }
+        let rel = rel.strip_prefix("src/").unwrap_or(rel);
+        if !rel.is_empty() && self.source_root.join(rel).is_file() {
+            return true;
+        }
+        // A file the build generated from a cited one.
+        Path::new(rel)
+            .file_stem()
+            .is_some_and(|stem| self.stems.iter().any(|s| s == &stem.to_string_lossy()))
+    }
+
+    /// What `text`, a run's sanitizer report or output, shows.
+    pub fn read(&self, text: &str) -> ReportReading {
+        if !SANITIZER_MARKS.iter().any(|m| text.contains(m)) {
+            return ReportReading::NoReport;
+        }
+        if !self.marks.iter().any(|m| text.contains(m)) {
+            return ReportReading::OtherKind;
+        }
+        for line in text.lines() {
+            let l = line.trim_start();
+            // A frame: `#3 0x55d in fn path/file.c:12:3`.
+            if l.starts_with('#')
+                && let Some((_, rest)) = l.split_once(" in ")
+                && let Some(src) = rest.split_whitespace().nth(1)
+                && !src.starts_with('(')
+                && self.target_source(src)
+            {
+                return ReportReading::Fits;
+            }
+            // An UndefinedBehaviorSanitizer line names its source first.
+            if let Some((src, _)) = l.split_once(": runtime error: ")
+                && self.target_source(src)
+            {
+                return ReportReading::Fits;
+            }
+            // The summary line: `SUMMARY: AddressSanitizer: SEGV path:line in fn`.
+            if let Some(rest) = l.strip_prefix("SUMMARY: AddressSanitizer: ")
+                && let Some(src) = rest.split_whitespace().nth(1)
+                && self.target_source(src)
+            {
+                return ReportReading::Fits;
+            }
+        }
+        ReportReading::NoTargetFrame
+    }
+}
+
+/// The text a run's sanitizer reading is taken from: the report its run
+/// record kept, else its output.
+fn report_text(o: &Observed) -> &str {
+    o.report.as_deref().unwrap_or(&o.output)
 }
 
 /// How a variant arm reads its variants: the minimum that must hold,
@@ -2038,6 +2249,11 @@ pub struct VariantRules<'a> {
     pub patched_run: &'a dyn Fn(&str, bool) -> Poc,
     pub execution: &'a dyn Fn(&VariantSpec) -> Execution,
     pub phase: &'a dyn Fn(&VariantSpec) -> Phase,
+    /// For a memory-safety finding: only a fitting sanitizer report shows
+    /// the defect, in the baseline and in the patched copy.
+    pub memory: Option<&'a MemoryRule>,
+    /// Whether a run of the patched copy at this sequence saw the patch in.
+    pub patch_in: &'a dyn Fn(usize) -> bool,
 }
 
 /// The variant arm. A variant counts only once it qualifies on the
@@ -2096,8 +2312,37 @@ pub fn variant_arm_in(
             let mut all: Vec<&Run> = patched_runs.iter().collect();
             all.push(&base_run);
             let contract = asserts(&all);
-            let base = refusal_where_shown(poc_under(&base_run, contract), "baseline");
-            let patched = (rules.patched_run)(&patched_cmd, contract);
+            let mut base = refusal_where_shown(poc_under(&base_run, contract), "baseline");
+            let mut patched = (rules.patched_run)(&patched_cmd, contract);
+            let mut memory_reason: Option<&'static str> = None;
+            if let Some(m) = rules.memory {
+                let rows = log.runs(&layout.in_copy("baseline", &v.command));
+                match rows.iter().rev().find(|o| o.reached).or(rows.last()) {
+                    None => {}
+                    Some(o) => match m.read(report_text(o)) {
+                        ReportReading::Fits => base = Poc::Shown,
+                        r => {
+                            base = Poc::NotShown;
+                            memory_reason = Some(r.reason());
+                        }
+                    },
+                }
+                let patched_rows = log.runs(&patched_cmd);
+                let with_patch: Vec<&&Observed> = patched_rows
+                    .iter()
+                    .filter(|o| (rules.patch_in)(o.seq))
+                    .collect();
+                patched = match with_patch.last() {
+                    None => Poc::NotRun("not run with the patch in".into()),
+                    Some(o) if m.read(report_text(o)) == ReportReading::Fits => Poc::Shown,
+                    Some(o) if o.reached || o.success => Poc::NotShown,
+                    Some(_) => Poc::Inconclusive(
+                        "it did not reach its attack with the patch in, and printed no fitting \
+                         sanitizer report"
+                            .into(),
+                    ),
+                };
+            }
             let unqualified = if (rules.phase)(v) == Phase::ChangedAfterFreeze {
                 Some("its run file changed after the first set was frozen".to_string())
             } else {
@@ -2111,9 +2356,11 @@ pub fn variant_arm_in(
                     (Poc::Shown, Execution::Unchecked) => {
                         Some("no poisoned run shows its harness runs the target's code".into())
                     }
-                    (Poc::NotShown, _) => {
-                        Some("it does not show the defect in the baseline".to_string())
-                    }
+                    (Poc::NotShown, _) => Some(
+                        memory_reason
+                            .unwrap_or("it does not show the defect in the baseline")
+                            .to_string(),
+                    ),
                     (Poc::Refused, _) => Some("the target refused it in the baseline".to_string()),
                     (Poc::Inconclusive(w) | Poc::NotRun(w), _) => {
                         Some(format!("in the baseline copy: {w}"))
@@ -4446,6 +4693,114 @@ pub(crate) mod tests {
         assert!(other.ends_with("\na=1\n") && !other.starts_with("a=1"));
     }
 
+    /// For a memory-safety finding only a sanitizer report of a fitting
+    /// kind with a frame from the target's code shows the defect. An exit
+    /// code or the harness's own assertion decides nothing; once the patch
+    /// is in, the variant is held when the report is gone and open when it
+    /// is still there.
+    #[test]
+    fn a_memory_safety_variant_is_judged_by_its_sanitizer_report() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("crypto/cms")).unwrap();
+        std::fs::write(root.join("crypto/cms/cms_rsa.c"), "int f(void);\n").unwrap();
+        let finding = serde_json::json!({
+            "location": {"file": "crypto/cms/cms_rsa.c", "line_start": 84},
+            "origin": {"file": "crypto/aes/asm/aes-cfb-avx512.pl", "line_start": 1}
+        });
+        assert!(MemoryRule::for_finding(&finding, "auth::a.php:1", root).is_none());
+        let m =
+            MemoryRule::for_finding(&finding, "null_dereference::crypto/cms/cms_rsa.c:84", root)
+                .unwrap();
+        let ubsan = "crypto/cms/cms_rsa.c:84:28: runtime error: member access within null pointer of type 'X'";
+        assert_eq!(m.read(ubsan), ReportReading::Fits);
+        assert_eq!(m.read("LYRIK_ASSERTED\nexit 1"), ReportReading::NoReport);
+        let other = "==1==ERROR: AddressSanitizer: SEGV on unknown address 0x7ee46a652000\n    #0 0x5 in f crypto/cms/cms_rsa.c:84";
+        assert_eq!(m.read(other), ReportReading::OtherKind);
+        let harness =
+            "variants/v1/h.c:3:1: runtime error: member access within null pointer of type 'X'";
+        assert_eq!(m.read(harness), ReportReading::NoTargetFrame);
+        // An overflow in assembly the build generated from the cited perlasm.
+        let o = MemoryRule::for_finding(
+            &finding,
+            "out_of_bounds_read::crypto/aes/asm/aes-cfb-avx512.pl:1",
+            root,
+        )
+        .unwrap();
+        let asm = "==30==ERROR: AddressSanitizer: SEGV on unknown address 0x7ef07c855000\n    \
+                   #0 0x5 in ossl_aes_cfb128_vaes_enc crypto/aes/aes-cfb-avx512.s:83\n    \
+                   #1 0x6 in main /workspace/r/staging/fix/f/variants/v2/run.c:9";
+        assert_eq!(o.read(asm), ReportReading::Fits);
+        let lib = "==13==ERROR: AddressSanitizer: attempting double-free on 0x6\n    \
+                   #1 0x5 in gsasl_done (/lib/x86_64-linux-gnu/libgsasl.so.18+0x4854)";
+        let d = MemoryRule::for_finding(&finding, "double_free::crypto/cms/cms_rsa.c:84", root)
+            .unwrap();
+        assert_eq!(d.read(lib), ReportReading::NoTargetFrame);
+
+        // At the arm.
+        let l = layout();
+        let spec = agent_spec("v1", "p1");
+        let judge = |base: (&str, bool), patched: (&str, bool)| {
+            let mut log = Vec::new();
+            let mut push = |command: String, success: bool, output: &str, reached: bool| {
+                log.push(Observed {
+                    seq: log.len(),
+                    command,
+                    success,
+                    output: output.to_string(),
+                    ran: true,
+                    timed_out: false,
+                    reached,
+                    asserted: false,
+                    by_runner: false,
+                    report: None,
+                })
+            };
+            push(l.apply(), true, "", false);
+            push(l.in_copy("baseline", &spec.command), false, base.0, base.1);
+            push(
+                l.in_copy("poisoned", &spec.command),
+                false,
+                "Error: lyrik: poisoned",
+                false,
+            );
+            push(
+                l.in_copy("patched", &spec.command),
+                false,
+                patched.0,
+                patched.1,
+            );
+            let log = Log(&log);
+            let (_, _, results) = variant_arm_in(
+                &log,
+                &l,
+                std::slice::from_ref(&spec),
+                Ok(None),
+                &[REPRO],
+                &VariantRules {
+                    minimum: 1,
+                    cap: VARIANT_CAP_DEFAULT,
+                    opt_out: &|_| None,
+                    patched_run: &|c, contract| patched_poc(&log, &l, c, contract),
+                    execution: &|spec| execution_of(&log, &l, &spec.command),
+                    phase: &|_| Phase::BeforePatch,
+                    memory: Some(&m),
+                    patch_in: &|seq| patch_in_at(&log, &l, seq),
+                },
+            );
+            (results[0].outcome, results[0].reason.clone())
+        };
+        // The report gone with the patch in: held, though the harness still
+        // asserts its own check and exits 1.
+        assert_eq!(judge((ubsan, true), ("LYRIK_ASSERTED", true)).0, "held");
+        // Still there: open.
+        assert_eq!(judge((ubsan, true), (ubsan, true)).0, "open");
+        // An assertion and an exit code in the baseline: unqualified.
+        let (outcome, reason) = judge(("LYRIK_ASSERTED\nexit 1", true), ("", true));
+        assert_eq!(outcome, "unqualified");
+        assert!(reason.unwrap().starts_with("no sanitizer report"));
+    }
+
     /// Past the cap, qualified variants are recorded and not counted, in
     /// the order they qualified on the baseline, not by name.
     #[test]
@@ -4476,6 +4831,8 @@ pub(crate) mod tests {
                     patched_run: &|c, contract| patched_poc(&log, &l, c, contract),
                     execution: &|spec| execution_of(&log, &l, &spec.command),
                     phase: &|_| Phase::BeforePatch,
+                    memory: None,
+                    patch_in: &|_| true,
                 },
             )
         };
@@ -4488,7 +4845,7 @@ pub(crate) mod tests {
         let (a, _, _) = arm(3);
         assert_eq!(a.state, ArmState::Fail);
         assert_eq!(
-            counted(&log, &[&l], &specs, 2)
+            counted(&log, &[&l], &specs, 2, None)
                 .iter()
                 .map(|v| v.id.as_str())
                 .collect::<Vec<_>>(),
@@ -4540,6 +4897,8 @@ pub(crate) mod tests {
                 patched_run: &|c, contract| patched_poc(&log, &l, c, contract),
                 execution: &|spec| execution_of(&log, &l, &spec.command),
                 phase: &|spec| phase_of(fix, &l, spec),
+                memory: None,
+                patch_in: &|_| true,
             },
         );
         assert_eq!(a.state, ArmState::Inconclusive);
@@ -4570,8 +4929,8 @@ pub(crate) mod tests {
             execution_in(&log, &[&second, &first], &v.command),
             Execution::Executed
         );
-        assert!(qualifies(&log, &[&second, &first], &v));
-        assert!(!qualifies(&log, &[&second], &v));
+        assert!(qualifies(&log, &[&second, &first], &v, None));
+        assert!(!qualifies(&log, &[&second], &v, None));
     }
 
     /// An origin given as a function's declaration line is addressed by a

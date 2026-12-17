@@ -587,6 +587,16 @@ pub fn poison_files(confirmed: &Confirmed, shape: &arms::PatchShape) -> Vec<Stri
 /// than the patch requires have run in both copies.
 pub const MORE_VARIANT_ASKS: usize = 2;
 
+/// The memory-safety reading for a finding's variants, when its class is
+/// one: read against the run's shared baseline copy.
+pub fn memory_rule(confirmed: &Confirmed, run_dir: &Path) -> Option<arms::MemoryRule> {
+    arms::MemoryRule::for_finding(
+        &confirmed.finding,
+        &confirmed.stable_id,
+        &run_dir.join("staging/fix/_shared/baseline"),
+    )
+}
+
 /// The variants of a fix directory that qualified on the baseline and
 /// count, at most `cap`, by id.
 pub fn qualified_variants(
@@ -601,7 +611,8 @@ pub fn qualified_variants(
     let own = layout_for(confirmed, run_id, rel_dir);
     let first = first_round_dir(rel_dir).map(|d| layout_for(confirmed, run_id, d));
     let layouts: Vec<&Layout> = std::iter::once(&own).chain(first.as_ref()).collect();
-    arms::counted(&arms::Log(observed), &layouts, &specs, cap)
+    let memory = memory_rule(confirmed, run_dir);
+    arms::counted(&arms::Log(observed), &layouts, &specs, cap, memory.as_ref())
         .into_iter()
         .map(|v| v.id.clone())
         .collect()
@@ -681,6 +692,8 @@ pub fn shown_variants(
             patched_run: &|c, contract| arms::patched_poc(&log, &layout, c, contract),
             execution: &|spec| arms::execution_in(&log, &[&layout, &first], &spec.command),
             phase: &|spec| arms::phase_of(&run_dir.join(first_dir), &first, spec),
+            memory: memory_rule(confirmed, run_dir).as_ref(),
+            patch_in: &|seq| arms::patch_in_at(&log, &layout, seq),
         },
     );
     results
@@ -1192,6 +1205,13 @@ pub fn judge_combined(input: &CombinedInput) -> CombinedOutcome {
                         },
                     )
                 },
+                memory: input
+                    .members
+                    .iter()
+                    .find_map(|m| memory_rule(m.confirmed, input.run_dir))
+                    .as_ref(),
+                // The combined copy only ever holds the patches.
+                patch_in: &|_| true,
             },
         );
         let functionality = arms::combined_functionality_arm(
@@ -1854,6 +1874,8 @@ pub fn judge(input: &JudgeInput) -> FixOutcome {
             // Checked once, where the variant qualified.
             execution: &|spec| arms::execution_in(&log, &[&layout, &first_layout], &spec.command),
             phase: &|spec| arms::phase_of(&input.run_dir.join(first_dir), &first_layout, spec),
+            memory: memory_rule(input.confirmed, input.run_dir).as_ref(),
+            patch_in: &|seq| arms::patch_in_at(&log, &layout, seq),
         },
     );
     // Short of the variants the patch requires: say how often the variant

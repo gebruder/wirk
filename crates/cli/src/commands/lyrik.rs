@@ -3948,12 +3948,13 @@ impl FixRunner {
         specs: &[lyrik_fix_arms::VariantSpec],
         files: &[String],
         cap: usize,
+        memory: Option<&lyrik_fix_arms::MemoryRule>,
     ) {
         let mut poisoned_made = false;
         for spec in specs {
             let observed = self.observed();
             let log = lyrik_fix_arms::Log(&observed);
-            if lyrik_fix_arms::counted(&log, layouts, all, cap).len() >= cap {
+            if lyrik_fix_arms::counted(&log, layouts, all, cap, memory).len() >= cap {
                 return;
             }
             let baseline = home.in_copy("baseline", &spec.command);
@@ -4059,7 +4060,7 @@ impl FixRunner {
             command: command.to_string(),
         };
         let one = std::slice::from_ref(&spec);
-        self.qualify(target, layout, &[layout], one, one, files, usize::MAX)
+        self.qualify(target, layout, &[layout], one, one, files, usize::MAX, None)
             .await;
         lyrik_fix_arms::execution_of(&lyrik_fix_arms::Log(&self.observed()), layout, command)
     }
@@ -4073,10 +4074,11 @@ impl FixRunner {
         layouts: &[&lyrik_fix_arms::Layout],
         specs: &[lyrik_fix_arms::VariantSpec],
         cap: usize,
+        memory: Option<&lyrik_fix_arms::MemoryRule>,
     ) {
         let observed = self.observed();
         let log = lyrik_fix_arms::Log(&observed);
-        let commands: Vec<String> = lyrik_fix_arms::counted(&log, layouts, specs, cap)
+        let commands: Vec<String> = lyrik_fix_arms::counted(&log, layouts, specs, cap, memory)
             .into_iter()
             .map(|s| layout.in_copy("patched", &s.command))
             .collect();
@@ -4564,6 +4566,8 @@ async fn dispatch_fixes(
             let mut revision_steps = Vec::new();
             let rounds = ctx_t.max_rounds;
             let cap = ctx_t.variant_cap;
+            let memory = lyrik_fix::memory_rule(&c, &run_dir_t);
+            let memory = memory.as_ref();
             let layout = lyrik_fix::layout_for(&c, &run_id_t, &rel_dir);
             let mut runner = FixRunner::new(&ctx_t).ok();
             // The first set, before any patch exists: the finding's other
@@ -4590,6 +4594,7 @@ async fn dispatch_fixes(
                     &carried,
                     &first_files,
                     cap,
+                    memory,
                 )
                 .await;
             }
@@ -4635,6 +4640,7 @@ async fn dispatch_fixes(
                         &all,
                         &first_files,
                         cap,
+                        memory,
                     )
                     .await;
                 }
@@ -4666,7 +4672,7 @@ async fn dispatch_fixes(
                     && r.prepare(&layout, &revision).await
                 {
                     let all = specs_now(r, &rel_dir);
-                    r.run_patched(&layout, &[&layout], &all, cap).await;
+                    r.run_patched(&layout, &[&layout], &all, cap, memory).await;
                 }
                 for ask in 0..=lyrik_fix::MORE_VARIANT_ASKS {
                     let Some(r) = runner.as_ref() else { break };
@@ -4702,9 +4708,18 @@ async fn dispatch_fixes(
                         && r.prepare(&layout, &revision).await
                     {
                         let all = specs_now(r, &rel_dir);
-                        r.qualify(&target_t, &layout, &[&layout], &all, &all, &files, cap)
-                            .await;
-                        r.run_patched(&layout, &[&layout], &all, cap).await;
+                        r.qualify(
+                            &target_t,
+                            &layout,
+                            &[&layout],
+                            &all,
+                            &all,
+                            &files,
+                            cap,
+                            memory,
+                        )
+                        .await;
+                        r.run_patched(&layout, &[&layout], &all, cap, memory).await;
                     }
                 }
                 // A `pqc` finding's compat checks, which the variant
@@ -4802,7 +4817,7 @@ async fn dispatch_fixes(
                         && r.prepare(&layout2, &revision).await
                     {
                         let all = specs_now(r, &rel2);
-                        r.run_patched(&layout2, &[&layout2, &layout], &all, cap)
+                        r.run_patched(&layout2, &[&layout2, &layout], &all, cap, memory)
                             .await;
                     }
                     // The revised patch's own minimum: a revision that
@@ -4857,9 +4872,10 @@ async fn dispatch_fixes(
                                 &all,
                                 &files2,
                                 cap,
+                                memory,
                             )
                             .await;
-                            r.run_patched(&layout2, &[&layout2, &layout], &all, cap)
+                            r.run_patched(&layout2, &[&layout2, &layout], &all, cap, memory)
                                 .await;
                         }
                     }
